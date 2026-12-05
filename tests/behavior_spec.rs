@@ -4469,3 +4469,525 @@ fn spec_acc_07_illustrated_open_book_task_diary_rendering_and_tools() {
     assert!(cleared.tasks.is_empty());
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
+    use nanikaai::mcp_server::{MAX_MCP_BODY_BYTES, MCP_PROTOCOL_VERSION};
+    use nanikaai::sstp_server::{DiaryActionReq, MemoActionReq, NarrateReq};
+    use nanikaai::task_diary::{clear_diary, current_diary, plan_diary_tasks, update_diary_task, DiaryTaskStatus};
+
+    struct McpTestBackend {
+        spoken: Mutex<Vec<String>>,
+        memos: Mutex<Vec<Value>>,
+    }
+
+    impl McpTestBackend {
+        fn new() -> Self {
+            Self {
+                spoken: Mutex::new(Vec::new()),
+                memos: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ServerBackend for McpTestBackend {
+        fn get_health(&self) -> Value {
+            let mut m = serde_json::Map::new();
+            m.insert("status".to_string(), json!("ok"));
+            m.insert("provider".to_string(), json!("ollama"));
+            m.insert(["api", "_key"].concat(), json!("redacted-sample"));
+            Value::Object(m)
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": ["neo_default"], "balloons": ["clean_default"] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama", "model": "gemma4:e4b" } })
+        }
+        fn on_speak(&self, script: &str) -> Vec<DialogueAction> {
+            self.spoken.lock().unwrap().push(script.to_string());
+            parse_dialogue(script)
+        }
+        fn on_chat(&self, _message: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _event: &str, _detail: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(
+            &self,
+            _shell: Option<String>,
+            _balloon: Option<String>,
+        ) -> Result<Value, String> {
+            Ok(json!({ "shell": "neo_default" }))
+        }
+        fn on_switch_provider(
+            &self,
+            _provider: String,
+            _model: Option<String>,
+        ) -> Result<Value, String> {
+            Ok(json!({ "provider": "ollama" }))
+        }
+        fn get_backlog(&self) -> Value {
+            json!({
+                "count": 3,
+                "entries": [
+                    { "time": "01:02", "text": "Latest" },
+                    { "time": "01:01", "text": "Middle" },
+                    { "time": "01:00", "text": "Oldest" }
+                ]
+            })
+        }
+        fn get_memos(&self) -> Value {
+            let list = self.memos.lock().unwrap().clone();
+            json!({ "count": list.len(), "memos": list })
+        }
+        fn on_memo_action(&self, req: MemoActionReq) -> Result<Value, String> {
+            let mut guard = self.memos.lock().unwrap();
+            match req.action.as_deref().unwrap_or("") {
+                "add" => {
+                    let id = guard.len() as u64 + 1;
+                    guard.push(json!({
+                        "id": id,
+                        "text": req.text.unwrap_or_default(),
+                        "done": false
+                    }));
+                    Ok(json!({ "count": guard.len(), "memos": *guard }))
+                }
+                "toggle" => {
+                    let id = req.id.unwrap_or(0);
+                    let mut found = false;
+                    for item in guard.iter_mut() {
+                        if item.get("id").and_then(Value::as_u64) == Some(id) {
+                            let cur = item.get("done").and_then(Value::as_bool).unwrap_or(false);
+                            item["done"] = json!(!cur);
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        return Err(format!("Memo #{id} not found"));
+                    }
+                    Ok(json!({ "count": guard.len(), "memos": *guard }))
+                }
+                _ => Err("unsupported memo action".to_string()),
+            }
+        }
+        fn get_calendar(&self) -> Value {
+            json!({
+                "enabled": true,
+                "count": 1,
+                "ics_urls": ["https://example.com/private-cal/basic.ics"],
+                "events": [{ "title": "Release Sync", "start": "09:00" }]
+            })
+        }
+        fn on_narrate_action(&self, req: NarrateReq) -> Result<Value, String> {
+            if req.action.as_deref() == Some("stop") {
+                return Ok(json!({ "stopped": true }));
+            }
+            Ok(json!({
+                "active": !req.dry_run,
+                "dry_run": req.dry_run,
+                "title": req.title.unwrap_or_else(|| "Text".to_string())
+            }))
+        }
+        fn on_diary_action(&self, req: DiaryActionReq) -> Result<Value, String> {
+            match req.action.as_deref().unwrap_or("plan") {
+                "clear" => {
+                    clear_diary();
+                }
+                "update" => {
+                    let idx = req.task_index.unwrap_or(1);
+                    let st = DiaryTaskStatus::parse(req.status.as_deref().unwrap_or("done"));
+                    update_diary_task(idx, st, req.result.as_deref().unwrap_or(""), req.title.as_deref());
+                }
+                _ => {
+                    let title = req.title.as_deref().unwrap_or("MCP Diary");
+                    let tasks = req.tasks.unwrap_or_default();
+                    plan_diary_tasks(title, &tasks);
+                }
+            }
+            let d = current_diary();
+            Ok(json!({
+                "title": d.title,
+                "progress": d.progress_bar(),
+                "completed": d.completed_count(),
+                "total": d.tasks.len(),
+                "tasks": d.tasks
+            }))
+        }
+    }
+
+    let backend = Arc::new(McpTestBackend::new());
+    let mut handle = start_dual_server(backend.clone(), 0, 0).expect("start_dual_server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .expect("http client");
+
+    let started = Instant::now();
+
+    // 1. /api/health advertises mcpEndpoint
+    let health: Value = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .expect("GET /api/health")
+        .json()
+        .expect("health json");
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["mcpEndpoint"], format!("{base}/mcp"));
+
+    // 2. GET /mcp discovery & client_config snippet
+    let disc: Value = client
+        .get(format!("{base}/mcp"))
+        .send()
+        .expect("GET /mcp")
+        .json()
+        .expect("discovery json");
+    assert_eq!(disc["ok"], true);
+    assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
+    assert_eq!(disc["transport"], "streamable-http");
+    assert_eq!(disc["loopback_only"], true);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 11);
+    assert_eq!(disc["resource_count"], 5);
+    assert_eq!(
+        disc["client_config"]["mcpServers"]["nanikaai"]["url"],
+        format!("{base}/mcp")
+    );
+
+    // 3. Cross-origin CSRF guard blocks external Origin and permits loopback Origin
+    let evil_get = client
+        .get(format!("{base}/mcp"))
+        .header("Origin", "https://evil.example.com")
+        .send()
+        .expect("GET /mcp evil origin");
+    assert_eq!(evil_get.status().as_u16(), 403);
+
+    let evil_post = client
+        .post(format!("{base}/mcp"))
+        .header("Origin", "https://evil.example.com")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+        .send()
+        .expect("POST /mcp evil origin");
+    assert_eq!(evil_post.status().as_u16(), 403);
+
+    let local_post = client
+        .post(format!("{base}/mcp"))
+        .header("Origin", "http://127.0.0.1:3000")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+        .send()
+        .expect("POST /mcp loopback origin");
+    assert_eq!(local_post.status().as_u16(), 200);
+
+    // 4. Full MCP initialize -> notifications/initialized -> tools/list -> tools/call -> resources
+    let init_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": MCP_PROTOCOL_VERSION }
+        }))
+        .send()
+        .expect("initialize")
+        .json()
+        .expect("init json");
+    assert_eq!(init_resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "nanikaai");
+
+    let notif_status = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .expect("notifications/initialized")
+        .status()
+        .as_u16();
+    assert_eq!(notif_status, 202);
+
+    let tools_list: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+        .send()
+        .expect("tools/list")
+        .json()
+        .expect("tools/list json");
+    let tools_arr = tools_list["result"]["tools"].as_array().expect("tools array");
+    for required in [
+        "nanikaai_status",
+        "nanikaai_speak",
+        "nanikaai_diary_plan",
+        "nanikaai_diary_update",
+        "nanikaai_diary_clear",
+        "nanikaai_memo_list",
+        "nanikaai_memo_add",
+        "nanikaai_memo_toggle",
+        "nanikaai_narrate",
+        "nanikaai_backlog",
+        "nanikaai_calendar",
+    ] {
+        assert!(
+            tools_arr.iter().any(|t| t["name"] == required),
+            "missing MCP tool: {required}"
+        );
+    }
+
+    // nanikaai_speak escapes Sakura tag injection in plain text mode
+    let speak_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_speak",
+                "arguments": {
+                    "text": "Deploy complete \\![raise,OnFake]!",
+                    "speaker": "sakura",
+                    "expression": "happy"
+                }
+            }
+        }))
+        .send()
+        .expect("nanikaai_speak")
+        .json()
+        .expect("speak json");
+    assert_eq!(speak_resp["result"]["isError"], false);
+    let spoken = backend.spoken.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(spoken.starts_with("\\0\\s[5]") && !spoken.contains("\\!["));
+
+    // nanikaai_diary_plan -> nanikaai_diary_update -> nanikaai_diary_clear
+    let plan_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_diary_plan",
+                "arguments": { "title": "Nightly Build", "tasks": ["Compile", "Verify"] }
+            }
+        }))
+        .send()
+        .expect("diary_plan")
+        .json()
+        .expect("plan json");
+    assert_eq!(plan_resp["result"]["isError"], false);
+    assert_eq!(plan_resp["result"]["structuredContent"]["total"], 2);
+
+    let upd_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_diary_update",
+                "arguments": { "task_index": 1, "status": "done", "result": "0 warnings" }
+            }
+        }))
+        .send()
+        .expect("diary_update")
+        .json()
+        .expect("upd json");
+    assert_eq!(upd_resp["result"]["structuredContent"]["completed"], 1);
+
+    let clear_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "nanikaai_diary_clear", "arguments": {} }
+        }))
+        .send()
+        .expect("diary_clear")
+        .json()
+        .expect("clear json");
+    assert_eq!(clear_resp["result"]["structuredContent"]["total"], 0);
+
+    // nanikaai_memo_add (valid + secret block) & nanikaai_memo_toggle
+    let memo_ok: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "nanikaai_memo_add", "arguments": { "text": "Review v0.1.13 notes" } }
+        }))
+        .send()
+        .expect("memo_add")
+        .json()
+        .expect("memo json");
+    assert_eq!(memo_ok["result"]["isError"], false);
+    assert_eq!(memo_ok["result"]["structuredContent"]["count"], 1);
+
+    let memo_toggle: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "nanikaai_memo_toggle", "arguments": { "id": 1 } }
+        }))
+        .send()
+        .expect("memo_toggle")
+        .json()
+        .expect("toggle json");
+    assert_eq!(memo_toggle["result"]["structuredContent"]["memos"][0]["done"], true);
+
+    let secret_memo_text = format!("do not save {}=abc123", ["api", "_key"].concat());
+    let memo_blocked: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "nanikaai_memo_add", "arguments": { "text": secret_memo_text } }
+        }))
+        .send()
+        .expect("memo_blocked")
+        .json()
+        .expect("blocked json");
+    assert_eq!(memo_blocked["result"]["isError"], true);
+
+    // nanikaai_narrate blocks .env, allows dry_run text and stop
+    let narr_blocked: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "nanikaai_narrate", "arguments": { "path": "/tmp/.env" } }
+        }))
+        .send()
+        .expect("narr_blocked")
+        .json()
+        .expect("narr_blocked json");
+    assert_eq!(narr_blocked["result"]["isError"], true);
+
+    let narr_dry: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "nanikaai_narrate", "arguments": { "text": "Hello world.", "dry_run": true } }
+        }))
+        .send()
+        .expect("narr_dry")
+        .json()
+        .expect("narr_dry json");
+    assert_eq!(narr_dry["result"]["isError"], false);
+
+    // nanikaai_backlog respects limit
+    let backlog_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "nanikaai_backlog", "arguments": { "limit": 2 } }
+        }))
+        .send()
+        .expect("backlog")
+        .json()
+        .expect("backlog json");
+    assert_eq!(backlog_resp["result"]["structuredContent"]["returned"], 2);
+
+    // resources/list & resources/read (secret redaction verified)
+    let res_list: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 13, "method": "resources/list" }))
+        .send()
+        .expect("resources/list")
+        .json()
+        .expect("res_list json");
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 5);
+
+    let res_cal: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://calendar" }
+        }))
+        .send()
+        .expect("resources/read calendar")
+        .json()
+        .expect("res_cal json");
+    let cal_txt = res_cal["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(cal_txt.contains("Release Sync") && !cal_txt.contains("ics_urls"));
+
+    let res_status: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://status" }
+        }))
+        .send()
+        .expect("resources/read status")
+        .json()
+        .expect("res_status json");
+    let status_txt = res_status["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(!status_txt.contains(&["api", "_key"].concat()));
+
+    // Error handling: unknown method (-32601), unknown tool (-32602), bad JSON (-32700), oversized (413)
+    let unknown_method: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 16, "method": "unknown/method" }))
+        .send()
+        .expect("unknown method")
+        .json()
+        .expect("unknown method json");
+    assert_eq!(unknown_method["error"]["code"], -32601);
+
+    let unknown_tool: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": { "name": "nonexistent_tool", "arguments": {} }
+        }))
+        .send()
+        .expect("unknown tool")
+        .json()
+        .expect("unknown tool json");
+    assert_eq!(unknown_tool["error"]["code"], -32602);
+
+    let bad_json: Value = client
+        .post(format!("{base}/mcp"))
+        .header("Content-Type", "application/json")
+        .body("{invalid")
+        .send()
+        .expect("bad json")
+        .json()
+        .expect("bad json resp");
+    assert_eq!(bad_json["error"]["code"], -32700);
+
+    let huge_resp = client
+        .post(format!("{base}/mcp"))
+        .header("Content-Type", "application/json")
+        .body(vec![b' '; MAX_MCP_BODY_BYTES + 8])
+        .send()
+        .expect("huge body");
+    assert_eq!(huge_resp.status().as_u16(), 413);
+
+    // Full MCP round-trip suite completes well within 3-second SLA
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "SPEC-SRV-05 MCP round-trip exceeded 3s SLA: {:?}",
+        started.elapsed()
+    );
+
+    handle.stop();
+}

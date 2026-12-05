@@ -1,0 +1,1341 @@
+use crate::accessory_utils::sanitize_clipboard_for_ai;
+use crate::builtin_tools::is_sensitive_path;
+use crate::companion_extras::is_blocked_drop_target;
+use crate::narrator::is_narratable_extension;
+use crate::sstp_server::{DiaryActionReq, MemoActionReq, NarrateReq, ServerBackend};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::Path;
+use std::sync::OnceLock;
+use url::{Host, Url};
+
+/// Current Streamable HTTP Model Context Protocol (MCP) revision supported by NanikaAi.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+/// All MCP protocol revisions accepted during `initialize` negotiation.
+pub const MCP_SUPPORTED_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+/// Maximum accepted JSON-RPC request body size (128 KiB) to prevent memory DoS.
+pub const MAX_MCP_BODY_BYTES: usize = 128 * 1024;
+
+const MAX_SPEAK_CHARS: usize = 2000;
+const MAX_MEMO_CHARS: usize = 300;
+const MAX_NARRATE_TEXT_CHARS: usize = 20_000;
+const MAX_DIARY_TASKS: usize = 12;
+
+/// HTTP-level outcome produced by the MCP JSON-RPC dispatcher.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpHttpOutcome {
+    /// Standard JSON-RPC 2.0 response (`200 OK`, `application/json`).
+    Json(Value),
+    /// Notification acknowledged without body (`202 Accepted`).
+    Accepted,
+    /// Payload exceeded `MAX_MCP_BODY_BYTES` (`413 Payload Too Large`).
+    PayloadTooLarge(Value),
+}
+
+/// Validates an incoming HTTP `Origin` header for local MCP security (DNS rebinding / CSRF guard).
+///
+/// Native MCP clients (CLIs, desktop IDEs, local agents) typically omit `Origin`, which is allowed.
+/// If a browser sends an `Origin` header, only explicit loopback origins (`localhost`, `127.0.0.1`, `[::1]`)
+/// are accepted.
+pub fn is_allowed_mcp_origin(origin: Option<&str>) -> bool {
+    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if raw.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    match parsed.host() {
+        Some(Host::Domain(dom)) => dom.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Recursively strips secret or credential-bearing keys from JSON returned to MCP clients.
+pub fn strip_sensitive_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|k, _| {
+                let low = k.to_ascii_lowercase();
+                !matches!(
+                    low.as_str(),
+                    "api_key"
+                        | "apikey"
+                        | "ics_urls"
+                        | "secret"
+                        | "client_secret"
+                        | "access_token"
+                        | "refresh_token"
+                        | "auth_token"
+                        | "token"
+                        | "authorization"
+                        | "webhook"
+                        | "webhook_url"
+                        | "private_key"
+                        | "password"
+                )
+            });
+            for v in map.values_mut() {
+                strip_sensitive_fields(v);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                strip_sensitive_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns discovery metadata and a ready-to-paste client configuration snippet for `GET /mcp`.
+pub fn mcp_discovery_document(http_port: u16) -> Value {
+    let endpoint = format!("http://127.0.0.1:{http_port}/mcp");
+    let tool_names: Vec<String> = mcp_tools_catalog()
+        .into_iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from))
+        .collect();
+    let resource_uris: Vec<String> = mcp_resources_catalog()
+        .into_iter()
+        .filter_map(|r| r.get("uri").and_then(Value::as_str).map(String::from))
+        .collect();
+    json!({
+        "ok": true,
+        "name": "nanikaai",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol_version": MCP_PROTOCOL_VERSION,
+        "supported_protocol_versions": MCP_SUPPORTED_VERSIONS,
+        "transport": "streamable-http",
+        "endpoint": endpoint,
+        "loopback_only": true,
+        "tool_count": tool_names.len(),
+        "tools": tool_names,
+        "resource_count": resource_uris.len(),
+        "resources": resource_uris,
+        "client_config": {
+            "mcpServers": {
+                "nanikaai": {
+                    "url": endpoint
+                }
+            }
+        }
+    })
+}
+
+/// Catalog of safe MCP tools exposed by NanikaAi over loopback HTTP (cached once per process).
+pub fn mcp_tools_catalog() -> Vec<Value> {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    TOOLS.get_or_init(build_mcp_tools_catalog).clone()
+}
+
+fn build_mcp_tools_catalog() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "nanikaai_status",
+            "description": "Get NanikaAi desktop mascot health, active skin, AI provider, narration state, and open-book Task Diary progress summary.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_speak",
+            "description": "Make the NanikaAi desktop mascot speak in its balloon. Provide plain `text` (with optional `speaker` and `expression`) or raw Ukagaka Sakura Script in `script`.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Plain text message for the mascot to speak (max 2000 chars)."
+                    },
+                    "script": {
+                        "type": "string",
+                        "description": "Raw Sakura Script (e.g. \\\\0\\\\s[5]Hello!\\\\e). Takes precedence over `text` when provided."
+                    },
+                    "speaker": {
+                        "type": "string",
+                        "enum": ["sakura", "kero"],
+                        "description": "Speaker scope for plain `text` mode (default: sakura)."
+                    },
+                    "expression": {
+                        "type": "string",
+                        "enum": ["neutral", "happy", "smile", "surprised", "sad", "angry", "shy", "thinking"],
+                        "description": "Facial expression preset for plain `text` mode."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_diary_plan",
+            "description": "Open the illustrated two-page Task Diary window with a title and 1-12 ordered tasks.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Diary heading title."
+                    },
+                    "tasks": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 12,
+                        "description": "Ordered task titles shown on the left page."
+                    }
+                },
+                "required": ["tasks"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_diary_update",
+            "description": "Update a 1-based task's status and execution result in the illustrated Task Diary.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_index": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 12,
+                        "description": "1-based index of the task to update."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "running", "done", "failed"],
+                        "description": "New task status."
+                    },
+                    "result": {
+                        "type": "string",
+                        "description": "Short execution outcome shown on the right page."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional fallback task title if appending a new row."
+                    }
+                },
+                "required": ["task_index", "status"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_diary_clear",
+            "description": "Clear all tasks in the illustrated Task Diary.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_memo_list",
+            "description": "List all saved quick sticky memos.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_memo_add",
+            "description": "Add a quick sticky memo item (max 300 chars; secrets/credentials are automatically blocked).",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Memo text to save."
+                    }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_memo_toggle",
+            "description": "Toggle the completion status of a quick sticky memo by its numeric ID.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Numeric memo ID."
+                    }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_narrate",
+            "description": "Start emotional voice narration from raw `text` or a safe local `.txt`/`.md`/`.epub` `path`, or set `action` to `stop` to halt active narration.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "stop"],
+                        "description": "Use `stop` to halt active narration (default: `start`)."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Raw text to narrate emotionally."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Local path to a `.txt`, `.md`, or `.epub` file (sensitive files are blocked)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional display title for raw text narration."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["auto", "mai", "shino", "sayo", "airi"],
+                        "description": "Narrator voice preset."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "If true, parses and reports status without audio playback."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_backlog",
+            "description": "Read recent mascot speech backlog entries (newest first).",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30,
+                        "description": "Maximum number of entries to return (default: 10)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_calendar",
+            "description": "Read upcoming calendar events cached by NanikaAi (read-only; secret calendar URLs are never exposed).",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+/// Catalog of read-only MCP resources exposed by NanikaAi (cached once per process).
+pub fn mcp_resources_catalog() -> Vec<Value> {
+    static RESOURCES: OnceLock<Vec<Value>> = OnceLock::new();
+    RESOURCES.get_or_init(build_mcp_resources_catalog).clone()
+}
+
+fn build_mcp_resources_catalog() -> Vec<Value> {
+    vec![
+        json!({
+            "uri": "nanikaai://status",
+            "name": "NanikaAi Status",
+            "description": "Live mascot health, active skin/provider, narration status, and Task Diary summary.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://diary",
+            "name": "Open-Book Task Diary",
+            "description": "Current multi-step task checklist, progress bar, and execution results.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://memos",
+            "name": "Quick Sticky Memos",
+            "description": "Saved sticky notes and completion states.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://backlog",
+            "name": "Speech Backlog",
+            "description": "Recent mascot dialogue history (up to 30 entries).",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://calendar",
+            "name": "Upcoming Calendar Events",
+            "description": "Synced upcoming schedule items (secret calendar URLs omitted).",
+            "mimeType": "application/json"
+        }),
+    ]
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into()
+        }
+    })
+}
+
+fn tool_ok(summary: impl Into<String>, mut structured: Value) -> Value {
+    strip_sensitive_fields(&mut structured);
+    let summary_text = summary.into();
+    let payload_text = if summary_text.is_empty() {
+        serde_json::to_string_pretty(&structured).unwrap_or_else(|_| "{}".to_string())
+    } else {
+        summary_text
+    };
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": payload_text
+            }
+        ],
+        "structuredContent": structured,
+        "isError": false
+    })
+}
+
+fn tool_err(message: impl Into<String>) -> Value {
+    let msg = message.into();
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": msg
+            }
+        ],
+        "isError": true
+    })
+}
+
+fn expression_to_surface(is_kero: bool, expression: Option<&str>) -> i32 {
+    let expr = expression.unwrap_or("neutral").trim().to_ascii_lowercase();
+    if is_kero {
+        match expr.as_str() {
+            "happy" | "smile" => 11,
+            "surprised" | "sad" | "angry" | "shy" | "thinking" => 12,
+            _ => 10,
+        }
+    } else {
+        match expr.as_str() {
+            "shy" => 1,
+            "surprised" => 3,
+            "sad" => 4,
+            "happy" | "smile" => 5,
+            "thinking" => 6,
+            "angry" => 7,
+            _ => 0,
+        }
+    }
+}
+
+/// Formats plain text into a safe Sakura Script string without allowing raw control-tag injection.
+pub fn format_plain_text_as_sakura_script(
+    text: &str,
+    speaker: Option<&str>,
+    expression: Option<&str>,
+) -> String {
+    let is_kero = speaker
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("kero") || s == "1");
+    let scope = if is_kero { "\\1" } else { "\\0" };
+    let surface = expression_to_surface(is_kero, expression);
+    let clipped: String = text
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .take(MAX_SPEAK_CHARS)
+        .collect();
+    // Neutralize backslashes in plain-text mode so untrusted text cannot inject Sakura control tags.
+    let safe_body = clipped
+        .replace('\t', " ")
+        .replace('\\', "＼")
+        .replace('\n', "\\n");
+    format!("{scope}\\s[{surface}]{safe_body}\\e")
+}
+
+fn build_status_snapshot(backend: &dyn ServerBackend) -> Value {
+    let mut health = backend.get_health();
+    let mut narration = backend.get_narration();
+    let mut diary = backend.get_diary();
+    strip_sensitive_fields(&mut health);
+    strip_sensitive_fields(&mut narration);
+    strip_sensitive_fields(&mut diary);
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "health": health,
+        "narration": narration,
+        "diary": {
+            "title": diary.get("title").cloned().unwrap_or_else(|| json!("")),
+            "progress": diary.get("progress").cloned().unwrap_or_else(|| json!("")),
+            "completed": diary.get("completed").cloned().unwrap_or_else(|| json!(0)),
+            "total": diary.get("total").cloned().unwrap_or_else(|| json!(0))
+        }
+    })
+}
+
+fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "nanikaai_status" => {
+            let snap = build_status_snapshot(backend);
+            let text = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".to_string());
+            Ok(tool_ok(text, snap))
+        }
+        "nanikaai_speak" => {
+            let raw_script = args
+                .get("script")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let final_script = if let Some(s) = raw_script {
+                if s.chars().count() > MAX_SPEAK_CHARS {
+                    return Ok(tool_err(format!(
+                        "script exceeds maximum length of {MAX_SPEAK_CHARS} characters"
+                    )));
+                }
+                s.to_string()
+            } else if let Some(t) = raw_text {
+                if t.chars().count() > MAX_SPEAK_CHARS {
+                    return Ok(tool_err(format!(
+                        "text exceeds maximum length of {MAX_SPEAK_CHARS} characters"
+                    )));
+                }
+                format_plain_text_as_sakura_script(
+                    t,
+                    args.get("speaker").and_then(Value::as_str),
+                    args.get("expression").and_then(Value::as_str),
+                )
+            } else {
+                return Ok(tool_err("Either `text` or `script` must be non-empty."));
+            };
+
+            let actions = backend.on_speak(&final_script);
+            let data = json!({
+                "spoken": true,
+                "action_count": actions.len(),
+                "script": final_script
+            });
+            Ok(tool_ok(
+                format!("Queued mascot speech ({} dialogue actions).", actions.len()),
+                data,
+            ))
+        }
+        "nanikaai_diary_plan" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let tasks: Vec<String> = args
+                .get("tasks")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(MAX_DIARY_TASKS)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if tasks.is_empty() {
+                return Ok(tool_err("`tasks` must contain at least 1 non-empty item."));
+            }
+            let req = DiaryActionReq {
+                action: Some("plan".to_string()),
+                title,
+                tasks: Some(tasks),
+                ..Default::default()
+            };
+            match backend.on_diary_action(req) {
+                Ok(val) => {
+                    let prog = val
+                        .get("progress")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Ok(tool_ok(format!("Opened Task Diary: {prog}"), val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
+        "nanikaai_diary_update" => {
+            let Some(idx_u64) = args.get("task_index").and_then(Value::as_u64) else {
+                return Ok(tool_err("`task_index` (integer 1..=12) is required."));
+            };
+            if !(1..=MAX_DIARY_TASKS as u64).contains(&idx_u64) {
+                return Ok(tool_err(format!(
+                    "`task_index` must be between 1 and {MAX_DIARY_TASKS}."
+                )));
+            }
+            let Some(status) = args
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(tool_err(
+                    "`status` (`pending` | `running` | `done` | `failed`) is required.",
+                ));
+            };
+            let status_low = status.to_ascii_lowercase();
+            if !matches!(
+                status_low.as_str(),
+                "pending" | "running" | "done" | "failed"
+            ) {
+                return Ok(tool_err(format!(
+                    "Invalid status '{status}': expected pending, running, done, or failed."
+                )));
+            }
+            let req = DiaryActionReq {
+                action: Some("update".to_string()),
+                task_index: Some(idx_u64 as usize),
+                status: Some(status_low),
+                result: args
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string()),
+                title: args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string()),
+                ..Default::default()
+            };
+            match backend.on_diary_action(req) {
+                Ok(val) => {
+                    let prog = val
+                        .get("progress")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Ok(tool_ok(
+                        format!("Updated diary task #{idx_u64}: {prog}"),
+                        val,
+                    ))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
+        "nanikaai_diary_clear" => {
+            let req = DiaryActionReq {
+                action: Some("clear".to_string()),
+                ..Default::default()
+            };
+            match backend.on_diary_action(req) {
+                Ok(val) => Ok(tool_ok("Cleared Task Diary.", val)),
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
+        "nanikaai_memo_list" => {
+            let memos = backend.get_memos();
+            let text = serde_json::to_string_pretty(&memos).unwrap_or_else(|_| "{}".to_string());
+            Ok(tool_ok(text, memos))
+        }
+        "nanikaai_memo_add" => {
+            let Some(text) = args
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(tool_err("`text` must be non-empty."));
+            };
+            if text.chars().count() > MAX_MEMO_CHARS {
+                return Ok(tool_err(format!(
+                    "Memo text exceeds maximum length of {MAX_MEMO_CHARS} characters."
+                )));
+            }
+            if matches!(sanitize_clipboard_for_ai(text), Err(ref e) if e == "secret_detected") {
+                return Ok(tool_err(
+                    "Blocked: memo text appears to contain a secret, API key, or private key.",
+                ));
+            }
+            let req = MemoActionReq {
+                action: Some("add".to_string()),
+                text: Some(text.to_string()),
+                id: None,
+            };
+            match backend.on_memo_action(req) {
+                Ok(val) => Ok(tool_ok(format!("Added sticky memo: {text}"), val)),
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
+        "nanikaai_memo_toggle" => {
+            let Some(id) = args.get("id").and_then(Value::as_u64).filter(|&i| i > 0) else {
+                return Ok(tool_err("`id` (positive integer) is required."));
+            };
+            let req = MemoActionReq {
+                action: Some("toggle".to_string()),
+                text: None,
+                id: Some(id),
+            };
+            match backend.on_memo_action(req) {
+                Ok(val) => Ok(tool_ok(format!("Toggled sticky memo #{id}."), val)),
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
+        "nanikaai_narrate" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("start")
+                .to_ascii_lowercase();
+            if action == "stop" {
+                let req = NarrateReq {
+                    action: Some("stop".to_string()),
+                    ..Default::default()
+                };
+                return match backend.on_narrate_action(req) {
+                    Ok(val) => Ok(tool_ok("Stopped emotional narration.", val)),
+                    Err(e) => Ok(tool_err(e)),
+                };
+            }
+            if action != "start" {
+                return Ok(tool_err(format!(
+                    "Invalid action '{action}': expected `start` or `stop`."
+                )));
+            }
+
+            let path_opt = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let text_opt = args
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            if let Some(ref p_str) = path_opt {
+                let p = Path::new(p_str);
+                if is_sensitive_path(p) || is_blocked_drop_target(p) {
+                    return Ok(tool_err(
+                        "Blocked: sensitive or credential file paths cannot be narrated.",
+                    ));
+                }
+                if let Ok(canon) = fs::canonicalize(p) {
+                    if is_sensitive_path(&canon) || is_blocked_drop_target(&canon) {
+                        return Ok(tool_err(
+                            "Blocked: resolved target path points to a sensitive or credential file.",
+                        ));
+                    }
+                    if !is_narratable_extension(&canon) {
+                        return Ok(tool_err(
+                            "Unsupported resolved file extension: only .txt, .md, .markdown, and .epub are allowed.",
+                        ));
+                    }
+                }
+                if !is_narratable_extension(p) {
+                    return Ok(tool_err(
+                        "Unsupported file extension: only .txt, .md, .markdown, and .epub are allowed.",
+                    ));
+                }
+            } else if let Some(ref t) = text_opt {
+                if t.chars().count() > MAX_NARRATE_TEXT_CHARS {
+                    return Ok(tool_err(format!(
+                        "Narration text exceeds maximum length of {MAX_NARRATE_TEXT_CHARS} characters."
+                    )));
+                }
+            } else {
+                return Ok(tool_err(
+                    "Provide either `text` or `path` (or `action: \"stop\"`).",
+                ));
+            }
+
+            let preset_opt = args
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if let Some(ref pr) = preset_opt {
+                let low = pr.to_ascii_lowercase();
+                if !matches!(
+                    low.as_str(),
+                    "auto" | "mai" | "shino" | "sayo" | "airi" | "まい" | "天深シノ" | "小夜" | "小夜/sayo" | "みちのくあいり"
+                ) {
+                    return Ok(tool_err(format!(
+                        "Invalid preset '{pr}': expected auto, mai, shino, sayo, or airi."
+                    )));
+                }
+            }
+
+            let req = NarrateReq {
+                action: Some("start".to_string()),
+                path: path_opt,
+                text: text_opt,
+                title: args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string()),
+                preset: preset_opt,
+                episode: None,
+                dry_run: args
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            match backend.on_narrate_action(req) {
+                Ok(val) => Ok(tool_ok("Started emotional narration.", val)),
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
+        "nanikaai_backlog" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(10)
+                .clamp(1, 30) as usize;
+            let mut raw = backend.get_backlog();
+            if let Some(entries) = raw.get_mut("entries").and_then(Value::as_array_mut) {
+                if entries.len() > limit {
+                    entries.truncate(limit);
+                }
+            }
+            if let Some(obj) = raw.as_object_mut() {
+                let shown = obj
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                obj.insert("returned".to_string(), json!(shown));
+            }
+            let text = serde_json::to_string_pretty(&raw).unwrap_or_else(|_| "{}".to_string());
+            Ok(tool_ok(text, raw))
+        }
+        "nanikaai_calendar" => {
+            let mut cal = backend.get_calendar();
+            strip_sensitive_fields(&mut cal);
+            let text = serde_json::to_string_pretty(&cal).unwrap_or_else(|_| "{}".to_string());
+            Ok(tool_ok(text, cal))
+        }
+        other => Err(format!("Unknown MCP tool: '{other}'")),
+    }
+}
+
+fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, String> {
+    let mut payload = match uri {
+        "nanikaai://status" => build_status_snapshot(backend),
+        "nanikaai://diary" => backend.get_diary(),
+        "nanikaai://memos" => backend.get_memos(),
+        "nanikaai://backlog" => backend.get_backlog(),
+        "nanikaai://calendar" => backend.get_calendar(),
+        _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
+    };
+    strip_sensitive_fields(&mut payload);
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    Ok(json!({
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text
+            }
+        ]
+    }))
+}
+
+/// Handles a single MCP Streamable HTTP JSON-RPC 2.0 request body safely in pure Rust.
+pub fn handle_mcp_json_body(backend: &dyn ServerBackend, raw_body: &[u8]) -> McpHttpOutcome {
+    if raw_body.len() > MAX_MCP_BODY_BYTES {
+        return McpHttpOutcome::PayloadTooLarge(jsonrpc_error(
+            Value::Null,
+            -32600,
+            format!("Request body exceeds maximum size ({MAX_MCP_BODY_BYTES} bytes)."),
+        ));
+    }
+
+    let req: Value = match serde_json::from_slice(raw_body) {
+        Ok(v) => v,
+        Err(_) => {
+            return McpHttpOutcome::Json(jsonrpc_error(
+                Value::Null,
+                -32700,
+                "Parse error: invalid JSON payload.",
+            ));
+        }
+    };
+
+    let Some(obj) = req.as_object() else {
+        return McpHttpOutcome::Json(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected a JSON-RPC 2.0 object.",
+        ));
+    };
+
+    let id_opt = obj.get("id").cloned();
+    let is_notification = id_opt.is_none();
+    if let Some(ref raw_id) = id_opt {
+        if !(raw_id.is_string() || raw_id.is_number() || raw_id.is_null()) {
+            return McpHttpOutcome::Json(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: `id` must be a string, number, or null.",
+            ));
+        }
+    }
+    let id = id_opt.unwrap_or(Value::Null);
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return McpHttpOutcome::Json(jsonrpc_error(
+            id,
+            -32600,
+            "Invalid Request: `jsonrpc` must be \"2.0\".",
+        ));
+    }
+
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return McpHttpOutcome::Json(jsonrpc_error(
+            id,
+            -32600,
+            "Invalid Request: string `method` is required.",
+        ));
+    };
+
+    let empty_params = json!({});
+    let params = obj.get("params").unwrap_or(&empty_params);
+
+    // Handle notifications cleanly (202 Accepted when no `id` is attached).
+    if method.starts_with("notifications/") {
+        if is_notification {
+            return McpHttpOutcome::Accepted;
+        }
+        return McpHttpOutcome::Json(jsonrpc_ok(id, json!({})));
+    }
+
+    let response = match method {
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            let negotiated = if MCP_SUPPORTED_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                MCP_PROTOCOL_VERSION
+            };
+            jsonrpc_ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "nanikaai",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": "NanikaAi local desktop mascot MCP server (127.0.0.1 only). Use nanikaai_speak to notify the user, nanikaai_diary_plan/update to display live multi-step task progress in the open-book diary, nanikaai_memo_* for sticky notes, and nanikaai_narrate for emotional voice reading."
+                }),
+            )
+        }
+        "ping" => jsonrpc_ok(id, json!({})),
+        "tools/list" => jsonrpc_ok(id, json!({ "tools": mcp_tools_catalog() })),
+        "tools/call" => {
+            let Some(tool_name) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return McpHttpOutcome::Json(jsonrpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: `name` is required for tools/call.",
+                ));
+            };
+            let tool_args = params.get("arguments").unwrap_or(&empty_params);
+            if !tool_args.is_object() {
+                return McpHttpOutcome::Json(jsonrpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: `arguments` must be a JSON object.",
+                ));
+            }
+            match call_mcp_tool(backend, tool_name, tool_args) {
+                Ok(result) => jsonrpc_ok(id, result),
+                Err(err) => jsonrpc_error(id, -32602, err),
+            }
+        }
+        "resources/list" => jsonrpc_ok(id, json!({ "resources": mcp_resources_catalog() })),
+        "resources/read" => {
+            let Some(uri) = params
+                .get("uri")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return McpHttpOutcome::Json(jsonrpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: `uri` is required for resources/read.",
+                ));
+            };
+            match read_mcp_resource(backend, uri) {
+                Ok(result) => jsonrpc_ok(id, result),
+                Err(err) => jsonrpc_error(id, -32602, err),
+            }
+        }
+        other => jsonrpc_error(id, -32601, format!("Method not found: '{other}'")),
+    };
+
+    if is_notification {
+        McpHttpOutcome::Accepted
+    } else {
+        McpHttpOutcome::Json(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_engine::AgentReply;
+    use crate::dialogue_parser::{parse_dialogue, DialogueAction};
+    use std::sync::Mutex;
+
+    struct MockBackend {
+        spoken: Mutex<Vec<String>>,
+        memos: Mutex<Vec<Value>>,
+    }
+
+    impl MockBackend {
+        fn new() -> Self {
+            Self {
+                spoken: Mutex::new(Vec::new()),
+                memos: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ServerBackend for MockBackend {
+        fn get_health(&self) -> Value {
+            let mut obj = serde_json::Map::new();
+            obj.insert("status".to_string(), json!("ok"));
+            obj.insert("provider".to_string(), json!("ollama"));
+            obj.insert("model".to_string(), json!("gemma4:e4b"));
+            obj.insert(["api", "_key"].concat(), json!("redacted-test"));
+            Value::Object(obj)
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": ["neo_default"], "balloons": ["clean_default"] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, script: &str) -> Vec<DialogueAction> {
+            self.spoken.lock().unwrap().push(script.to_string());
+            parse_dialogue(script)
+        }
+        fn on_chat(&self, _message: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _event: &str, _detail: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(
+            &self,
+            _shell: Option<String>,
+            _balloon: Option<String>,
+        ) -> Result<Value, String> {
+            Ok(json!({ "shell": "neo_default" }))
+        }
+        fn on_switch_provider(
+            &self,
+            _provider: String,
+            _model: Option<String>,
+        ) -> Result<Value, String> {
+            Ok(json!({ "provider": "ollama" }))
+        }
+        fn get_memos(&self) -> Value {
+            let list = self.memos.lock().unwrap().clone();
+            json!({ "count": list.len(), "memos": list })
+        }
+        fn on_memo_action(&self, req: MemoActionReq) -> Result<Value, String> {
+            let mut guard = self.memos.lock().unwrap();
+            match req.action.as_deref().unwrap_or("") {
+                "add" => {
+                    let id = guard.len() as u64 + 1;
+                    guard.push(json!({
+                        "id": id,
+                        "text": req.text.unwrap_or_default(),
+                        "done": false
+                    }));
+                    Ok(json!({ "count": guard.len(), "memos": *guard }))
+                }
+                "toggle" => {
+                    let id = req.id.unwrap_or(0);
+                    for item in guard.iter_mut() {
+                        if item.get("id").and_then(Value::as_u64) == Some(id) {
+                            let cur = item.get("done").and_then(Value::as_bool).unwrap_or(false);
+                            item["done"] = json!(!cur);
+                        }
+                    }
+                    Ok(json!({ "count": guard.len(), "memos": *guard }))
+                }
+                _ => Err("unsupported".to_string()),
+            }
+        }
+        fn get_calendar(&self) -> Value {
+            let fake_ics = format!(
+                "https://example.com/calendar/{}/basic.ics",
+                ["private", "token"].join("-")
+            );
+            json!({
+                "enabled": true,
+                "count": 1,
+                "ics_urls": [fake_ics],
+                "events": [{ "title": "Standup" }]
+            })
+        }
+        fn on_narrate_action(&self, req: NarrateReq) -> Result<Value, String> {
+            if req.action.as_deref() == Some("stop") {
+                return Ok(json!({ "stopped": true }));
+            }
+            Ok(json!({ "active": !req.dry_run, "dry_run": req.dry_run }))
+        }
+    }
+
+    #[test]
+    fn origin_guard_allows_loopback_and_blocks_external() {
+        assert!(is_allowed_mcp_origin(None));
+        assert!(is_allowed_mcp_origin(Some("")));
+        assert!(is_allowed_mcp_origin(Some("http://127.0.0.1:9821")));
+        assert!(is_allowed_mcp_origin(Some("http://localhost:3000")));
+        assert!(is_allowed_mcp_origin(Some("http://[::1]:8080")));
+        assert!(!is_allowed_mcp_origin(Some("null")));
+        assert!(!is_allowed_mcp_origin(Some("https://evil.example.com")));
+        assert!(!is_allowed_mcp_origin(Some("http://localhost.evil.example")));
+        assert!(!is_allowed_mcp_origin(Some("file:///etc/passwd")));
+    }
+
+    #[test]
+    fn plain_text_speak_escapes_sakura_tags() {
+        let s = format_plain_text_as_sakura_script(
+            "Build \\![raise,OnEvil] done!\nAll green.",
+            Some("sakura"),
+            Some("happy"),
+        );
+        assert!(s.starts_with("\\0\\s[5]"));
+        assert!(s.ends_with("\\e"));
+        assert!(!s.contains("\\!["));
+        assert!(s.contains("\\n"));
+    }
+
+    #[test]
+    fn initialize_tools_and_secret_redaction_work() {
+        let b = MockBackend::new();
+        let init_body = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
+        let McpHttpOutcome::Json(init_resp) = handle_mcp_json_body(&b, init_body) else {
+            panic!("expected json response");
+        };
+        assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], "nanikaai");
+
+        let notif_body = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert_eq!(handle_mcp_json_body(&b, notif_body), McpHttpOutcome::Accepted);
+
+        let status_body = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nanikaai_status","arguments":{}}}"#;
+        let McpHttpOutcome::Json(status_resp) = handle_mcp_json_body(&b, status_body) else {
+            panic!("expected status json");
+        };
+        assert_eq!(status_resp["result"]["isError"], false);
+        assert!(status_resp["result"]["structuredContent"]["health"]
+            .get("api_key")
+            .is_none());
+
+        let cal_body = br#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"nanikaai://calendar"}}"#;
+        let McpHttpOutcome::Json(cal_resp) = handle_mcp_json_body(&b, cal_body) else {
+            panic!("expected calendar json");
+        };
+        let cal_text = cal_resp["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(!cal_text.contains("ics_urls"));
+        assert!(!cal_text.contains("private-token"));
+    }
+
+    #[test]
+    fn blocks_secrets_in_memo_and_sensitive_paths_in_narrate() {
+        let b = MockBackend::new();
+        let synthetic_secret = format!("my {}=sample-value", ["api", "_key"].concat());
+        let bad_memo = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_memo_add",
+                "arguments": { "text": synthetic_secret }
+            }
+        });
+        let McpHttpOutcome::Json(resp) =
+            handle_mcp_json_body(&b, serde_json::to_vec(&bad_memo).unwrap().as_slice())
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(resp["result"]["isError"], true);
+
+        let bad_narrate = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_narrate",
+                "arguments": { "path": "/tmp/.env" }
+            }
+        });
+        let McpHttpOutcome::Json(n_resp) =
+            handle_mcp_json_body(&b, serde_json::to_vec(&bad_narrate).unwrap().as_slice())
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(n_resp["result"]["isError"], true);
+    }
+
+    #[test]
+    fn rejects_oversized_body_and_invalid_json() {
+        let b = MockBackend::new();
+        let huge = vec![b' '; MAX_MCP_BODY_BYTES + 1];
+        assert!(matches!(
+            handle_mcp_json_body(&b, &huge),
+            McpHttpOutcome::PayloadTooLarge(_)
+        ));
+        let McpHttpOutcome::Json(bad) = handle_mcp_json_body(&b, b"{not json") else {
+            panic!("expected json error");
+        };
+        assert_eq!(bad["error"]["code"], -32700);
+
+        let bad_id = br#"{"jsonrpc":"2.0","id":{"nested":1},"method":"ping"}"#;
+        let McpHttpOutcome::Json(bad_id_resp) = handle_mcp_json_body(&b, bad_id) else {
+            panic!("expected invalid request error");
+        };
+        assert_eq!(bad_id_resp["error"]["code"], -32600);
+
+        let bad_preset = json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_narrate",
+                "arguments": { "text": "Hello", "preset": "unknown_voice", "dry_run": true }
+            }
+        });
+        let McpHttpOutcome::Json(preset_resp) =
+            handle_mcp_json_body(&b, serde_json::to_vec(&bad_preset).unwrap().as_slice())
+        else {
+            panic!("expected preset tool error");
+        };
+        assert_eq!(preset_resp["result"]["isError"], true);
+
+        let cleaned = format_plain_text_as_sakura_script("Hi\x07\x00\tthere\nline2", None, None);
+        assert!(!cleaned.contains('\x07') && !cleaned.contains('\x00'));
+        assert!(cleaned.contains("Hi there\\nline2"));
+    }
+}

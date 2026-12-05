@@ -9214,7 +9214,6 @@ impl AppRuntime {
                                 dw.dragging_header = false;
                                 dw.resize_start_size = dw.win_size;
                                 dw.last_resize_redraw = Instant::now() - Duration::from_millis(60);
-                                let scale = dw.ws.window.scale_factor().max(1.0);
                                 if let Mouse::Position { x, y } = Mouse::get_mouse_position() {
                                     #[cfg(target_os = "macos")]
                                     {
@@ -9222,6 +9221,7 @@ impl AppRuntime {
                                     }
                                     #[cfg(not(target_os = "macos"))]
                                     {
+                                        let scale = dw.ws.window.scale_factor().max(1.0);
                                         dw.drag_start_cursor = (x as f64 / scale, y as f64 / scale);
                                     }
                                 }

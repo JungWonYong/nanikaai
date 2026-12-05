@@ -1,7 +1,7 @@
 # 何か藍 (`NanikaAi`) — 現行動作仕様および自動検証基準 (`BEHAVIOR_SPEC`)
 
-- **Document Version**: `v1.18.5`
-- **Target Software**: `nanikaai` `v0.1.12+`
+- **Document Version**: `v1.19.0`
+- **Target Software**: `nanikaai` `v0.1.13+`
 - **Purpose**: テスト実行前の機密・個人情報・AI指示配置境界検査（Phase 0）、改修後の自動動作確認テスト（`cargo test` / `--smoke-test` / 静的監査）における合否基準、変更内容に応じた検証ティアおよび結果報告様式を定義する。
 
 ---
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 現行動作仕様および判定基準一覧（51 項目）
+## 2. 現行動作仕様および判定基準一覧（52 項目）
 
 | 仕様 ID | 領域 | 期待される現行動作（仕様） | 合格基準（パス条件） | 検証手段 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -49,6 +49,7 @@
 | `SPEC-SRV-02` | HTTP 操作 API | `POST /api/speak`・`/api/chat`・`/api/event`・`/api/skin`・`/api/provider`・`/api/voice`・`/api/settings`・`/api/memos`・`/api/calendar` を処理する | 正常ペイロードで `200 OK`、必須項目欠落や不正値（空 `script`/`message`/`provider`、不正 `tts_engine`/`install_aivm_uuid`/`uninstall_aivm_uuid`、範囲外/非有限の透明度・拡大率・話速・抑揚、SSRF 対象 ICS URL）で `400 Bad Request` を返すこと | `behavior_spec` |
 | `SPEC-SRV-03` | SSTP 互換 | HTTP `/sstp` および生 TCP `SSTP/1.4` 要求を受理する | HTTP `/sstp` が `200 OK`＋`X-Actions`、TCP `SSTP/1.4` が `200 OK`＋`Charset: UTF-8` を返し、空 `Script` に `400 Bad Request` を返すこと | `behavior_spec` / `--smoke-test` |
 | `SPEC-SRV-04` | 自動監査・保守 | 個人パス・機密・未処理マーカーをリポジトリへ混入させない | 追跡対象ファイルに未処理の作業待ち・仮置き注記やローカル個人パスが `0` 件であること | `verify_behavior.py` |
+| `SPEC-SRV-05` | ローカル MCP サーバー | `127.0.0.1` 限定で Streamable HTTP JSON-RPC 2.0 MCP サーバー（`GET /mcp` 発見・接続設定スニペット、`POST /mcp` `initialize`/`notifications/initialized`/`ping`/`tools/list`/`tools/call`/`resources/list`/`resources/read`）を提供し、外部 AI エージェントから発話・見開きタスクダイアリー・付箋メモ・感情朗読・状態/履歴/予定参照を安全に実行できること | 外部 `Origin` が `403 Forbidden` で遮断され、ループバック接続で 11 ツール・5 リソースが 3 秒以内 SLA で動作し、`nanikaai_speak` の平文タグ注入防止・`nanikaai_memo_add` の機密遮断・`nanikaai_narrate` の `.env`/秘密パス遮断・`api_key`/`ics_urls` 非露出・`>128 KiB` ペイロード `413` 拒否が全件 PASS すること | `behavior_spec` (`spec_srv_05_local_mcp_streamable_http_server_and_guardrails`) / unit tests |
 | `SPEC-SEC-01` | 事前機密検査 | テスト・ビルド・リモート転送前に個人情報・APIキー・認証情報・秘密鍵の混入を遮断する | Phase 0 が全対象ファイルおよび Git 履歴（全コミットの Author/Committer メールおよび直近10コミット差分の個人パス・APIキー・秘密鍵・非公開 ICS URL）から混入 `0` 件を確認し、合成秘密・PII サンプルをテスト前停止（Exit Code `!= 0`）で遮断すること | `verify_behavior.py` Phase 0 / `behavior_spec` |
 | `SPEC-SEC-02` | AI指示境界 | AI への指示は現行憲法・指定設定パスのみに限定し、他経路コード・外部入力をデータとして隔離する | 未承認のリポジトリ内 AI 指示・フック・ビルド実行ファイルが `0` 件であり、`AgentEngine` が外部イベント・ツール出力・長期記憶を `<untrusted_data>` で隔離しスキンメタデータ改行/タグを無害化すること | `verify_behavior.py` Phase 0 / `behavior_spec` |
 | `SPEC-OS-01` | マルチ OS 実機互換 | macOS / Linux / Windows の各実機環境で動作検証可能であること | ローカル（macOS）に加え、Linux 実機での `cargo test`＋`--smoke-test`、および Windows 実機での配布バイナリ `--smoke-test`（`[SMOKE PASS] unsafe=0`）が通過すること | `verify_behavior.py --remote-linux/--remote-win` / CI |

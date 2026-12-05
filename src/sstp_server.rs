@@ -1,5 +1,6 @@
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -386,6 +387,10 @@ async fn handle_health(State(st): State<AppState>) -> Json<Value> {
         map.insert("ok".to_string(), json!(true));
         map.insert("httpPort".to_string(), json!(st.http_port));
         map.insert("sstpTcpPort".to_string(), json!(st.tcp_port));
+        map.insert(
+            "mcpEndpoint".to_string(),
+            json!(format!("http://127.0.0.1:{}/mcp", st.http_port)),
+        );
     }
     Json(obj)
 }
@@ -864,6 +869,91 @@ async fn handle_post_settings(
     }
 }
 
+async fn handle_get_mcp(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if !crate::mcp_server::is_allowed_mcp_origin(origin) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error": "Forbidden Origin: loopback only"})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(crate::mcp_server::mcp_discovery_document(st.http_port)),
+    )
+        .into_response()
+}
+
+async fn handle_post_mcp(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if !crate::mcp_server::is_allowed_mcp_origin(origin) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32600,
+                    "message": "Forbidden Origin: loopback only"
+                }
+            })),
+        )
+            .into_response();
+    }
+    // Reject oversized bodies immediately on the async edge without consuming a blocking thread.
+    if body.len() > crate::mcp_server::MAX_MCP_BODY_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32600,
+                    "message": format!(
+                        "Request body exceeds maximum size ({} bytes).",
+                        crate::mcp_server::MAX_MCP_BODY_BYTES
+                    )
+                }
+            })),
+        )
+            .into_response();
+    }
+    let b = st.backend.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::mcp_server::handle_mcp_json_body(b.as_ref(), &body)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        crate::mcp_server::McpHttpOutcome::Json(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32603,
+                "message": format!("Internal server error: {e}")
+            }
+        }))
+    });
+
+    match outcome {
+        crate::mcp_server::McpHttpOutcome::Json(val) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(val),
+        )
+            .into_response(),
+        crate::mcp_server::McpHttpOutcome::Accepted => StatusCode::ACCEPTED.into_response(),
+        crate::mcp_server::McpHttpOutcome::PayloadTooLarge(val) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, Json(val)).into_response()
+        }
+    }
+}
+
 async fn handle_http_sstp(State(st): State<AppState>, body: String) -> Response {
     let (_, script) = parse_sstp_text(&body);
     if script.is_empty() {
@@ -977,6 +1067,7 @@ pub fn start_dual_server(
                     .route("/api/skin", post(handle_switch_skin))
                     .route("/api/provider", post(handle_switch_provider))
                     .route("/api/voice", post(handle_post_voice))
+                    .route("/mcp", get(handle_get_mcp).post(handle_post_mcp))
                     .route("/sstp", post(handle_http_sstp))
                     .with_state(state);
 

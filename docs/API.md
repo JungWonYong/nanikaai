@@ -16,4 +16,22 @@ NanikaAi exposes a local **HTTP JSON API** (`127.0.0.1:9821`) and a classic **SS
 | Task Diary (Open Book) | `GET/POST /api/diary` | `{"action": "plan", "title": "Routine", "tasks": ["Step 1", "Step 2"]}` · `{"action": "update", "task_index": 1, "status": "done", "result": "OK"}` · `{"action": "resize", "width": 920, "height": 600}` |
 | Settings / Backlog | `GET/POST /api/settings` · `GET /api/backlog` | `{"ui_language": "auto", "router_model": "auto", "coding_model": "auto", "reasoning_model": "auto", "cloud_fallback": "gemini-paid"}` |
 | List skins / providers | `GET /api/skins` · `GET /api/providers` | `curl -s http://127.0.0.1:9821/api/providers` |
+| Local MCP Server (Streamable HTTP) | `GET http://127.0.0.1:9821/mcp` · `POST http://127.0.0.1:9821/mcp` | `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` (`127.0.0.1` only, Origin CSRF guard, 11 tools & 5 `nanikaai://` resources) |
 | Classic TCP `SSTP/1.4` | `127.0.0.1:9801` | `SEND SSTP/1.4` (`Charset: UTF-8`, `Script: ...`) |
+
+## Local MCP Server (`POST /mcp`)
+
+NanikaAi exposes a loopback-only (`127.0.0.1`) **Model Context Protocol (MCP) Streamable HTTP** endpoint (`protocolVersion: 2025-03-26`) so external AI agents (Antigravity, Claude Code, Cursor, VS Code, etc.) can notify the desktop mascot, update the illustrated open-book Task Diary, add sticky memos, start/stop emotional narration, or read status/backlog/calendar resources without exposing secrets.
+
+- **Discovery & ready-to-paste config**: `curl -s http://127.0.0.1:9821/mcp`
+- **Client configuration snippet**:
+
+```json
+{
+  "mcpServers": {
+    "nanikaai": {
+      "url": "http://127.0.0.1:9821/mcp"
+    }
+  }
+}
+```
