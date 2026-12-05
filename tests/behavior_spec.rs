@@ -2469,6 +2469,20 @@ fn spec_acc_01_quiet_mode_fullscreen_parsers_and_api() {
     }"#;
     assert!(parse_macos_spaces_fullscreen(fs_spaces));
 
+    let multi_mon_secondary_fs = r#"{
+        Monitors = (
+            {
+                "Current Space" = { ManagedSpaceID = 1; type = 0; };
+                "Display Identifier" = Main;
+            },
+            {
+                "Current Space" = { ManagedSpaceID = 99; type = 4; };
+                "Display Identifier" = "SECONDARY-MONITOR-UUID";
+            }
+        );
+    }"#;
+    assert!(!parse_macos_spaces_fullscreen(multi_mon_secondary_fs));
+
     assert_eq!(
         parse_xprop_active_window_id("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x2c00007"),
         Some("0x2c00007".to_string())

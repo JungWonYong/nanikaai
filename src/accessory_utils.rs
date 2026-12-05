@@ -53,61 +53,151 @@ pub fn effective_poll_interval_ms(
     }
 }
 
-/// Parse `defaults read com.apple.spaces` output and check if any active `"Current Space"`
-/// block has `type = 4` (macOS native fullscreen Space). Inactive historical spaces under
-/// `Spaces = ( ... )` are ignored.
-pub fn parse_macos_spaces_fullscreen(raw: &str) -> bool {
+/// Parse `defaults read com.apple.spaces` output and check if the active `"Current Space"`
+/// on the target display (e.g. `Some("Main")`) has `type = 4` (macOS native fullscreen Space).
+/// Inactive historical spaces under `Spaces = ( ... )` and fullscreen apps on OTHER monitors
+/// are ignored so NanikaAi does not disappear from the Main monitor when a secondary display
+/// is running a fullscreen app.
+pub fn parse_macos_spaces_fullscreen_for_display(
+    raw: &str,
+    target_display: Option<&str>,
+) -> bool {
+    let mut entries: Vec<(Option<String>, bool)> = Vec::new();
+    let mut in_monitors = false;
+    let mut paren_depth: usize = 0;
+    let mut mon_brace_depth: usize = 0;
     let mut in_current_space = false;
-    let mut brace_depth: usize = 0;
+    let mut mon_display_id: Option<String> = None;
+    let mut mon_current_is_fs: Option<bool> = None;
 
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
-        if !in_current_space {
-            if let Some(idx) = trimmed.find("\"Current Space\"") {
-                let after = &trimmed[idx + "\"Current Space\"".len()..];
-                if after.contains('=') && after.contains('{') {
-                    in_current_space = true;
-                    if let Some((_, rhs)) = after.split_once("type") {
-                        let rhs_t = rhs.trim_start_matches([' ', '=', ';']).trim();
-                        if rhs_t.starts_with('4') {
-                            return true;
-                        }
-                    }
-                    let opens = after.matches('{').count();
-                    let closes = after.matches('}').count();
-                    if closes >= opens {
-                        in_current_space = false;
-                        brace_depth = 0;
-                    } else {
-                        brace_depth = opens - closes;
+        let opens = trimmed.matches('{').count();
+        let closes = trimmed.matches('}').count();
+        let p_opens = trimmed.matches('(').count();
+        let p_closes = trimmed.matches(')').count();
+
+        if !in_monitors {
+            if let Some(idx) = trimmed.find("Monitors") {
+                let after = &trimmed[idx + "Monitors".len()..];
+                if after.contains('=') && after.contains('(') {
+                    in_monitors = true;
+                    let ao = after.matches('(').count();
+                    let ac = after.matches(')').count();
+                    paren_depth = ao.saturating_sub(ac);
+                    if paren_depth == 0 {
+                        in_monitors = false;
                     }
                 }
             }
             continue;
         }
 
-        if brace_depth == 1 {
+        if mon_brace_depth == 0 {
+            if paren_depth == 1 && opens > 0 {
+                mon_brace_depth = opens.saturating_sub(closes);
+                in_current_space = false;
+                mon_display_id = None;
+                mon_current_is_fs = None;
+                if mon_brace_depth == 0 {
+                    // Single-line monitor entry (uncommon, fall through)
+                }
+            }
+            paren_depth = paren_depth.saturating_add(p_opens).saturating_sub(p_closes);
+            if paren_depth == 0 {
+                in_monitors = false;
+            }
+            continue;
+        }
+
+        // Inside a monitor dictionary block (mon_brace_depth >= 1)
+        if !in_current_space && mon_brace_depth == 1 {
             if let Some((lhs, rhs)) = trimmed.split_once('=') {
-                if lhs.trim() == "type" {
-                    let val = rhs.trim().trim_end_matches(';').trim();
+                let key = lhs.trim().trim_matches('"');
+                if key == "Display Identifier" {
+                    let val = rhs.trim().trim_end_matches(';').trim().trim_matches('"');
+                    if !val.is_empty() {
+                        mon_display_id = Some(val.to_string());
+                    }
+                } else if key == "Current Space" {
+                    let after = rhs.trim();
+                    if after.contains('{') {
+                        if let Some((_, t_rhs)) = after.split_once("type") {
+                            let t_val = t_rhs
+                                .trim_start_matches([' ', '=', ';'])
+                                .split([';', '}', ' '])
+                                .next()
+                                .unwrap_or("")
+                                .trim();
+                            if t_val == "4" {
+                                mon_current_is_fs = Some(true);
+                            } else if !t_val.is_empty() {
+                                mon_current_is_fs.get_or_insert(false);
+                            }
+                        }
+                        if opens > closes {
+                            in_current_space = true;
+                        }
+                    }
+                }
+            }
+        } else if in_current_space && mon_brace_depth == 2 {
+            if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                if lhs.trim().trim_matches('"') == "type" {
+                    let val = rhs.trim().trim_end_matches(';').trim().trim_matches('"');
                     if val == "4" {
-                        return true;
+                        mon_current_is_fs = Some(true);
+                    } else if !val.is_empty() {
+                        mon_current_is_fs.get_or_insert(false);
                     }
                 }
             }
         }
 
-        let opens = trimmed.matches('{').count();
-        let closes = trimmed.matches('}').count();
-        brace_depth = brace_depth.saturating_add(opens);
-        if closes >= brace_depth {
+        mon_brace_depth = mon_brace_depth.saturating_add(opens).saturating_sub(closes);
+        if in_current_space && mon_brace_depth < 2 {
             in_current_space = false;
-            brace_depth = 0;
-        } else {
-            brace_depth -= closes;
+        }
+        paren_depth = paren_depth.saturating_add(p_opens).saturating_sub(p_closes);
+
+        if mon_brace_depth == 0 {
+            if let Some(is_fs) = mon_current_is_fs.take() {
+                entries.push((mon_display_id.take(), is_fs));
+            } else {
+                mon_display_id = None;
+            }
+            if paren_depth == 0 {
+                in_monitors = false;
+            }
         }
     }
-    false
+
+    if entries.is_empty() {
+        return false;
+    }
+
+    if let Some(target) = target_display {
+        if let Some((_, is_fs)) = entries.iter().find(|(id, _)| {
+            id.as_deref()
+                .map(|d| d.eq_ignore_ascii_case(target))
+                .unwrap_or(false)
+        }) {
+            return *is_fs;
+        }
+        // Fallback for synthetic fixtures without any "Display Identifier" field
+        if entries.iter().all(|(id, _)| id.is_none()) {
+            return entries.iter().any(|(_, fs)| *fs);
+        }
+        return false;
+    }
+
+    entries.iter().any(|(_, fs)| *fs)
+}
+
+/// Parse `defaults read com.apple.spaces` output and check if the primary (`Main`) display's
+/// active `"Current Space"` block has `type = 4` (macOS native fullscreen Space).
+pub fn parse_macos_spaces_fullscreen(raw: &str) -> bool {
+    parse_macos_spaces_fullscreen_for_display(raw, Some("Main"))
 }
 
 pub fn parse_xprop_active_window_id(raw: &str) -> Option<String> {
@@ -1251,6 +1341,44 @@ mod tests {
             );
         }"#;
         assert!(parse_macos_spaces_fullscreen(fullscreen));
+
+        // Multi-monitor: Main desktop is normal (type=0) while secondary monitor is fullscreen (type=4)
+        let multi_monitor = r#"{
+            SpacesDisplayConfiguration = {
+                "Management Data" = {
+                    Monitors = (
+                        {
+                            "Current Space" = {
+                                ManagedSpaceID = 1;
+                                type = 0;
+                                uuid = "";
+                            };
+                            "Display Identifier" = Main;
+                            Spaces = (
+                                { ManagedSpaceID = 1; type = 0; }
+                            );
+                        },
+                        {
+                            "Current Space" = {
+                                ManagedSpaceID = 1972;
+                                type = 4;
+                                uuid = "415BBF79";
+                            };
+                            "Display Identifier" = "C41EABBF-9ADA-4925-A3CE-E4D52313CF04";
+                            Spaces = (
+                                { ManagedSpaceID = 1939; type = 0; },
+                                { ManagedSpaceID = 1972; type = 4; }
+                            );
+                        }
+                    );
+                };
+            };
+        }"#;
+        assert!(!parse_macos_spaces_fullscreen(multi_monitor));
+        assert!(parse_macos_spaces_fullscreen_for_display(
+            multi_monitor,
+            Some("C41EABBF-9ADA-4925-A3CE-E4D52313CF04")
+        ));
     }
 
     #[test]
