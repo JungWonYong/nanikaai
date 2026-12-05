@@ -4290,6 +4290,71 @@ fn spec_comp_07_aivis_emotional_narration_epub_text_and_prosody() {
         assert_eq!(reloaded.kindle_voice_speaker, Some(201));
     }
 
+    // Kindle sentence-skip prevention v2: VLM model ranking, small-VLM vertical strip split,
+    // Retina-aware safe crop, unclosed quote recovery, and unpunctuated long-sentence splitting
+    {
+        use image::{DynamicImage, GrayImage, Luma};
+        use nanikaai::narrator::{
+            crop_kindle_window_content, detect_vertical_strip_split_x, is_small_kindle_vlm_model,
+            pick_preferred_kindle_vlm_model, reflow_kindle_ocr_lines,
+        };
+
+        assert_eq!(
+            pick_preferred_kindle_vlm_model(&[
+                "gemma4:e4b".to_string(),
+                "gemma4:31b".to_string(),
+                "llama3.1:8b".to_string(),
+            ]),
+            "gemma4:31b"
+        );
+        assert_eq!(
+            pick_preferred_kindle_vlm_model(&["llama3.1:8b".to_string()]),
+            "gemma4:e4b"
+        );
+        assert!(is_small_kindle_vlm_model("gemma4:e4b"));
+        assert!(!is_small_kindle_vlm_model("gemma4:31b"));
+
+        // Single vertical page (600x800) with columns on right & left of center whitespace gap (x=292..308)
+        let mut vpage = GrayImage::from_pixel(600, 800, Luma([250u8]));
+        for y in 80..720 {
+            for &col_x in &[80u32, 140, 200, 260, 340, 400, 460, 520] {
+                for dx in 0..16 {
+                    if (y + dx) % 3 != 0 {
+                        vpage.put_pixel(col_x + dx, y, Luma([25u8]));
+                    }
+                }
+            }
+        }
+        let split_x = detect_vertical_strip_split_x(&DynamicImage::ImageLuma8(vpage))
+            .expect("must find clean vertical whitespace split on dense single page");
+        assert!(
+            (270..=335).contains(&split_x),
+            "expected split_x near center gap, got {split_x}"
+        );
+
+        // Retina 2x browser capture (2400x1600 for logical 1200x800) keeps >= 75% of content area
+        let retina = DynamicImage::ImageLuma8(GrayImage::from_pixel(2400, 1600, Luma([245u8])));
+        let cropped = crop_kindle_window_content(&retina, Some((0, 0, 1200, 800)));
+        assert!(cropped.width() >= 2250 && cropped.width() < 2400);
+        assert!(cropped.height() >= 1250 && cropped.height() < 1600);
+
+        // Unclosed quote recovery: a dropped closing bracket must NOT glue the next dialogue block
+        let broken_quote = "「これは閉じ括弧が抜けた行\n「次のセリフは別段落になるべきです」";
+        let reflowed = reflow_kindle_ocr_lines(broken_quote);
+        assert_eq!(reflowed.lines().count(), 2, "reflowed={reflowed:?}");
+
+        // Long unpunctuated sentence (>110 chars) must split cleanly with zero dropped text
+        let long_unpunct = "朝早く起きて窓を開けると冷たい風が頬を撫で、遠くの山々にはまだ白い霧が立ち込めていて、鳥たちのさえずりが静かな住宅街に響き渡り、昨日の夜に読み終えた小説の余韻が胸の奥で静かに広がっていくのを感じながら熱いコーヒーをゆっくりと淹れて机の前に座った";
+        assert!(long_unpunct.chars().count() > 110);
+        let long_utts = build_utterances_from_text("long_test", long_unpunct);
+        assert!(
+            long_utts.len() >= 2,
+            "unpunctuated >110 char line must split into multiple chunks"
+        );
+        let rejoined: String = long_utts.iter().map(|u| u.text.as_str()).collect();
+        assert_eq!(rejoined, long_unpunct);
+    }
+
     let _ = srv.join();
     let _ = fs::remove_dir_all(&tmp);
 }

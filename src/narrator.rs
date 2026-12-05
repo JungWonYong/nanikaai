@@ -315,6 +315,43 @@ pub fn clean_text_for_tts(raw: &str) -> String {
     s.trim_start_matches('、').trim().to_string()
 }
 
+fn split_unpunctuated_chunk(text: &str, max_chars: usize) -> Vec<String> {
+    if text.chars().count() <= max_chars || max_chars == 0 {
+        return vec![text.to_string()];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let remaining = chars.len() - start;
+        if remaining <= max_chars {
+            let piece: String = chars[start..].iter().collect();
+            let t = piece.trim().to_string();
+            if !t.is_empty() {
+                out.push(t);
+            }
+            break;
+        }
+        let end_limit = start + max_chars;
+        // Prefer splitting at a natural clause boundary (`、`, `,`, space) in the second half of the window
+        let min_break = start + (max_chars / 2).max(1);
+        let mut cut = end_limit;
+        for idx in (min_break..end_limit).rev() {
+            if matches!(chars[idx], '、' | ',' | '，' | '　' | ' ' | '・' | '…') {
+                cut = idx + 1;
+                break;
+            }
+        }
+        let piece: String = chars[start..cut].iter().collect();
+        let t = piece.trim().to_string();
+        if !t.is_empty() {
+            out.push(t);
+        }
+        start = cut;
+    }
+    out
+}
+
 fn split_long_narration(text: &str, max_chars: usize) -> Vec<String> {
     if text.chars().count() <= max_chars {
         return vec![text.to_string()];
@@ -335,13 +372,21 @@ fn split_long_narration(text: &str, max_chars: usize) -> Vec<String> {
         sentences.push(cur.trim().to_string());
     }
     if sentences.is_empty() {
-        return vec![text.to_string()];
+        return split_unpunctuated_chunk(text, max_chars);
     }
 
     let mut chunks = Vec::new();
     let mut buf = String::new();
     for sent in sentences {
-        let combined_len = buf.chars().count() + sent.chars().count();
+        let sent_len = sent.chars().count();
+        if sent_len > max_chars {
+            if !buf.is_empty() {
+                chunks.push(std::mem::take(&mut buf));
+            }
+            chunks.extend(split_unpunctuated_chunk(&sent, max_chars));
+            continue;
+        }
+        let combined_len = buf.chars().count() + sent_len;
         if !buf.is_empty() && combined_len > max_chars {
             chunks.push(buf.clone());
             buf.clear();
@@ -1423,8 +1468,13 @@ pub fn reflow_kindle_ocr_lines(cleaned: &str) -> String {
             );
             let should_break =
                 (!in_jp_quote && !in_corner_quote && (ends_sentence || starts_new_block))
-                    || (starts_new_block && ends_sentence);
+                    || starts_new_block;
             if should_break {
+                if starts_new_block {
+                    // Guard against an OCR-dropped closing bracket gluing the rest of the page together
+                    in_jp_quote = false;
+                    in_corner_quote = false;
+                }
                 paragraphs.push(std::mem::take(&mut buf));
                 buf.push_str(line);
             } else {
@@ -1608,9 +1658,9 @@ pub fn turn_kindle_page(browser: &str, direction: KindlePageDirection) -> Result
         let safe_browser = browser.replace('"', "");
 
         // Strategy 1: Direct JavaScript page turn in Chrome/Safari (zero Accessibility permission needed!)
-        // Dispatch keyboard event strictly ONCE (never both document + activeElement, which double-turns pages).
+        // Click chevron only when visible; dispatch keyboard event strictly ONCE (never double-turns).
         let js_payload = format!(
-            "(function(){{var el=document.querySelector(\"{chevron_sel}\");if(el){{el.click();return \"CLICKED\";}}var ev=new KeyboardEvent(\"keydown\",{{key:\"{key_name}\",code:\"{key_name}\",keyCode:{key_num},which:{key_num},bubbles:true,cancelable:true}});var target=(document.activeElement&&document.activeElement!==document.body)?document.activeElement:document;target.dispatchEvent(ev);return \"KEY_DISPATCHED\";}})();"
+            "(function(){{var els=document.querySelectorAll(\"{chevron_sel}\");for(var i=0;i<els.length;i++){{var el=els[i];var st=window.getComputedStyle(el);if(el.offsetParent!==null&&st.visibility!==\"hidden\"&&st.display!==\"none\"){{el.click();return \"CLICKED\";}}}}var ev=new KeyboardEvent(\"keydown\",{{key:\"{key_name}\",code:\"{key_name}\",keyCode:{key_num},which:{key_num},bubbles:true,cancelable:true}});var target=(document.activeElement&&document.activeElement!==document.body)?document.activeElement:document;target.dispatchEvent(ev);return \"KEY_DISPATCHED\";}})();"
         );
         let js_escaped = js_payload.replace('\\', "\\\\").replace('"', "\\\"");
         let js_script = if safe_browser == "Safari" {
@@ -1720,16 +1770,19 @@ let items: [Item] = obs.compactMap { o in
 }
 let sorted: [Item]
 if dirMode == "rtl" {
-    // Vertical Japanese columns: cluster by midX (tolerance 0.032) right-to-left, then top-to-bottom within each column
+    // Vertical Japanese columns: cluster by midX with column-width-aware tolerance right-to-left, then top-to-bottom within each column
     let byX = items.sorted { $0.midX > $1.midX }
     var cols: [[Item]] = []
     for it in byX {
-        if var last = cols.last, let anchor = last.first, abs(anchor.midX - it.midX) <= 0.032 {
-            last.append(it)
-            cols[cols.count - 1] = last
-        } else {
-            cols.append([it])
+        if var last = cols.last, let anchor = last.first {
+            let tol = min(CGFloat(0.018), max(CGFloat(0.008), anchor.w * 0.65))
+            if abs(anchor.midX - it.midX) <= tol {
+                last.append(it)
+                cols[cols.count - 1] = last
+                continue
+            }
         }
+        cols.append([it])
     }
     sorted = cols.flatMap { col in col.sorted { $0.midY > $1.midY } }
 } else {
@@ -1849,12 +1902,199 @@ pub fn detect_spread_gutter_x(img: &image::DynamicImage) -> Option<u32> {
     }
 }
 
-/// Transcribe a single Kindle page image using local Ollama VLM (`gemma4:e4b` by default,
-/// overridable via `NANIKAAI_KINDLE_VLM_MODEL`). Uses `Lanczos3` crisp scaling (`<= 1600px`),
-/// JPEG quality 92, greedy decoding (`temperature: 0.0`), and explicit no-skip instructions.
-fn run_local_vlm_kindle_ocr_image(
+/// Select the highest-accuracy installed Google Gemma VLM from an Ollama model list.
+/// Larger Gemma VLMs (`gemma4:31b`, `gemma4:26b`, `gemma3:27b`) transcribe dense vertical
+/// Japanese book pages verbatim without column skipping, whereas tiny `e4b` models can drop columns.
+pub fn pick_preferred_kindle_vlm_model(installed: &[String]) -> String {
+    const PREFERENCE: &[&str] = &[
+        "gemma4:31b",
+        "gemma4:26b",
+        "gemma4:12b",
+        "gemma3:27b",
+        "gemma3:12b",
+        "gemma4:e4b",
+        "gemma4:latest",
+        "gemma3:4b",
+    ];
+    let lower_map: Vec<(String, &String)> = installed
+        .iter()
+        .map(|m| (m.trim().to_ascii_lowercase(), m))
+        .collect();
+    for pref in PREFERENCE {
+        if let Some((_, exact)) = lower_map
+            .iter()
+            .find(|(low, _)| low == pref || low.starts_with(&format!("{pref}-")))
+        {
+            return (*exact).clone();
+        }
+    }
+    "gemma4:e4b".to_string()
+}
+
+/// Returns true if the given VLM model name is a compact/small model (e.g., `e4b`, `e2b`, `4b`)
+/// that benefits from splitting a dense vertical Japanese page into narrower strips.
+pub fn is_small_kindle_vlm_model(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    low.contains(":e2b")
+        || low.contains(":e4b")
+        || low.contains(":4b")
+        || low.contains("-e4b")
+        || low.contains("-e2b")
+}
+
+fn select_best_kindle_vlm_model() -> String {
+    if let Ok(raw) = std::env::var("NANIKAAI_KINDLE_VLM_MODEL") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(client) = Client::builder()
+        .connect_timeout(Duration::from_millis(800))
+        .timeout(Duration::from_secs(2))
+        .build()
+    {
+        if let Ok(resp) = client.get("http://127.0.0.1:11434/api/tags").send() {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>() {
+                    if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+                        let names: Vec<String> = arr
+                            .iter()
+                            .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                            .collect();
+                        if !names.is_empty() {
+                            return pick_preferred_kindle_vlm_model(&names);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "gemma4:e4b".to_string()
+}
+
+/// Find a clean vertical whitespace column near the middle of a single vertical Japanese page
+/// (`band 35%..65%`) so compact VLMs (`e4b`) can transcribe fewer columns per pass without skipping.
+pub fn detect_vertical_strip_split_x(img: &image::DynamicImage) -> Option<u32> {
+    let gray = img.to_luma8();
+    let (w, h) = gray.dimensions();
+    if w < 480 || h < 240 {
+        return None;
+    }
+
+    let mut bg_samples: Vec<u8> = Vec::with_capacity(64);
+    let y_top = (h / 25).min(h - 1);
+    let y_bot = h.saturating_sub((h / 25).max(1));
+    let step_x = (w / 24).max(1);
+    let mut sx = w / 10;
+    while sx < w * 9 / 10 {
+        bg_samples.push(gray.get_pixel(sx, y_top)[0]);
+        bg_samples.push(gray.get_pixel(sx, y_bot)[0]);
+        sx += step_x;
+    }
+    bg_samples.sort_unstable();
+    let bg_luma = bg_samples.get(bg_samples.len() / 2).copied().unwrap_or(250);
+
+    let y0 = h / 12;
+    let y1 = h * 11 / 12;
+    let span_y = y1.saturating_sub(y0).max(1);
+    let col_ink_ratio = |x: u32| -> f32 {
+        let mut ink = 0u32;
+        for y in y0..y1 {
+            if gray.get_pixel(x, y)[0].abs_diff(bg_luma) > 28 {
+                ink += 1;
+            }
+        }
+        ink as f32 / span_y as f32
+    };
+
+    let band_start = w * 35 / 100;
+    let band_end = w * 65 / 100;
+    let center = w / 2;
+    let mut best_mid: Option<(u32, u32, u32)> = None; // (len, dist_from_center, mid)
+    let mut cur_start = 0u32;
+    let mut cur_len = 0u32;
+
+    for x in band_start..band_end {
+        if col_ink_ratio(x) < 0.005 {
+            if cur_len == 0 {
+                cur_start = x;
+            }
+            cur_len += 1;
+            let mid = cur_start + cur_len / 2;
+            let dist = mid.abs_diff(center);
+            let better = match best_mid {
+                None => true,
+                Some((bl, bd, _)) => cur_len > bl + 2 || (cur_len >= bl.saturating_sub(2) && dist < bd),
+            };
+            if better {
+                best_mid = Some((cur_len, dist, mid));
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+
+    let (best_len, _, split_x) = best_mid?;
+    if best_len < 4 {
+        return None;
+    }
+    let has_ink = |xs: u32, xe: u32| -> bool {
+        let step = ((xe - xs) / 40).max(1);
+        let mut x = xs;
+        while x < xe {
+            if col_ink_ratio(x) >= 0.02 {
+                return true;
+            }
+            x += step;
+        }
+        false
+    };
+    if has_ink(w / 20, split_x.saturating_sub(2)) && has_ink((split_x + 2).min(w), w * 19 / 20) {
+        Some(split_x)
+    } else {
+        None
+    }
+}
+
+/// Crop browser toolbar, Kindle top header, footer, and chevron margins from a captured browser
+/// window image using safe Retina-aware proportional margins that avoid clipping body text.
+pub fn crop_kindle_window_content(
+    img: &image::DynamicImage,
+    logical_bounds: Option<(i32, i32, i32, i32)>,
+) -> image::DynamicImage {
+    let (pw, ph) = (img.width(), img.height());
+    if pw < 320 || ph < 240 {
+        return img.clone();
+    }
+    let scale = logical_bounds
+        .and_then(|(x1, _, x2, _)| {
+            let lw = (x2 - x1).max(1) as f32;
+            let s = pw as f32 / lw;
+            if (0.5..=4.0).contains(&s) {
+                Some(s)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1.0);
+
+    let top = ((110.0 * scale).round() as u32).min(ph * 12 / 100);
+    let bottom = ((56.0 * scale).round() as u32).min(ph * 7 / 100);
+    let side = ((24.0 * scale).round() as u32).min(pw * 3 / 100);
+    let cw = pw.saturating_sub(side * 2).max(200).min(pw);
+    let ch = ph.saturating_sub(top + bottom).max(180).min(ph.saturating_sub(top));
+    img.crop_imm(side.min(pw.saturating_sub(cw)), top, cw, ch)
+}
+
+/// Transcribe a single Kindle page image using the best installed local Ollama VLM
+/// (`gemma4:31b` preferred over `gemma4:e4b`, overridable via `NANIKAAI_KINDLE_VLM_MODEL`).
+/// Uses `Lanczos3` crisp scaling (`<= 1600px`), JPEG quality 92, greedy decoding (`temperature: 0.0`),
+/// and explicit no-skip instructions.
+fn run_local_vlm_kindle_ocr_image_with_model(
     img: &image::DynamicImage,
     direction: KindlePageDirection,
+    vlm_model: &str,
 ) -> Result<String, String> {
     let resized = if img.width() > 1600 || img.height() > 1600 {
         img.resize(1600, 1600, image::imageops::FilterType::Lanczos3)
@@ -1878,15 +2118,9 @@ fn run_local_vlm_kindle_ocr_image(
         }
     };
 
-    let vlm_model = std::env::var("NANIKAAI_KINDLE_VLM_MODEL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "gemma4:e4b".to_string());
-
     let client = Client::builder()
-        .connect_timeout(Duration::from_millis(1200))
-        .timeout(Duration::from_secs(45))
+        .connect_timeout(Duration::from_millis(1500))
+        .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| e.to_string())?;
     let payload = json!({
@@ -1898,6 +2132,7 @@ fn run_local_vlm_kindle_ocr_image(
         }],
         "stream": false,
         "think": false,
+        "keep_alive": "10m",
         "options": { "temperature": 0.0, "num_ctx": 6144, "num_predict": 2048 }
     });
     let resp = client
@@ -1922,94 +2157,245 @@ fn run_local_vlm_kindle_ocr_image(
     Ok(text)
 }
 
-/// Transcribe a captured Kindle page image using local Ollama VLM (`gemma4:e4b`).
-/// Automatically detects 2-page spreads via center whitespace gutter and OCRs each half
-/// in reading order (Right->Left for RTL, Left->Right for LTR) to prevent column skipping.
-fn run_local_vlm_kindle_ocr(
-    image_path: &Path,
+fn run_local_vlm_kindle_ocr_single_page(
+    page_img: &image::DynamicImage,
     direction: KindlePageDirection,
+    vlm_model: &str,
 ) -> Result<String, String> {
-    let raw_bytes = fs::read(image_path).map_err(|e| format!("OCR画像読込エラー: {e}"))?;
-    let img = image::load_from_memory(&raw_bytes).map_err(|e| format!("画像デコードエラー: {e}"))?;
-    if let Some(gutter_x) = detect_spread_gutter_x(&img) {
-        let (w, h) = (img.width(), img.height());
-        let left_half = img.crop_imm(0, 0, gutter_x, h);
-        let right_half = img.crop_imm(gutter_x, 0, w.saturating_sub(gutter_x), h);
-        let ordered = match direction {
-            KindlePageDirection::Rtl => [right_half, left_half],
-            KindlePageDirection::Ltr => [left_half, right_half],
-        };
-        let mut parts = Vec::with_capacity(2);
-        for half in &ordered {
-            if let Ok(t) = run_local_vlm_kindle_ocr_image(half, direction) {
-                if !t.trim().is_empty() {
-                    parts.push(t);
+    if direction == KindlePageDirection::Rtl && is_small_kindle_vlm_model(vlm_model) {
+        if let Some(split_x) = detect_vertical_strip_split_x(page_img) {
+            let (w, h) = (page_img.width(), page_img.height());
+            let right_strip = page_img.crop_imm(split_x, 0, w.saturating_sub(split_x), h);
+            let left_strip = page_img.crop_imm(0, 0, split_x, h);
+            let mut parts = Vec::with_capacity(2);
+            for strip in [&right_strip, &left_strip] {
+                if let Ok(t) = run_local_vlm_kindle_ocr_image_with_model(strip, direction, vlm_model) {
+                    if !t.trim().is_empty() {
+                        parts.push(t);
+                    }
                 }
             }
-        }
-        if !parts.is_empty() {
-            return Ok(parts.join("\n"));
+            if !parts.is_empty() {
+                return Ok(parts.join("\n"));
+            }
         }
     }
-    run_local_vlm_kindle_ocr_image(&img, direction)
+    run_local_vlm_kindle_ocr_image_with_model(page_img, direction, vlm_model)
 }
 
-/// Capture the visible Kindle browser content region into a short-lived temp PNG, run local OCR
-/// (local VLM `gemma4:e4b` for vertical Japanese `Rtl` books; Apple Vision OCR with VLM fallback for `Ltr`),
-/// and delete the temp PNG immediately (zero persistent book text/image storage).
+#[cfg(target_os = "macos")]
+fn find_kindle_browser_window_id(
+    browser: &str,
+    bounds: Option<(i32, i32, i32, i32)>,
+) -> Option<u32> {
+    let swift_code = r#"
+import Foundation
+import CoreGraphics
+
+guard CommandLine.arguments.count >= 2 else { exit(2) }
+let targetOwner = CommandLine.arguments[1]
+let targetX = CommandLine.arguments.count >= 6 ? Double(CommandLine.arguments[2]) : nil
+let targetY = CommandLine.arguments.count >= 6 ? Double(CommandLine.arguments[3]) : nil
+let targetW = CommandLine.arguments.count >= 6 ? Double(CommandLine.arguments[4]) : nil
+let targetH = CommandLine.arguments.count >= 6 ? Double(CommandLine.arguments[5]) : nil
+
+let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { exit(0) }
+
+var bestId: UInt32? = nil
+var bestScore: Double = Double.greatestFiniteMagnitude
+for w in list {
+    guard let owner = w[kCGWindowOwnerName as String] as? String, owner == targetOwner else { continue }
+    let layer = (w[kCGWindowLayer as String] as? Int) ?? -1
+    if layer != 0 { continue }
+    guard let wid = w[kCGWindowNumber as String] as? UInt32,
+          let b = w[kCGWindowBounds as String] as? [String: Any],
+          let x = b["X"] as? Double,
+          let y = b["Y"] as? Double,
+          let width = b["Width"] as? Double,
+          let height = b["Height"] as? Double,
+          width >= 300, height >= 240 else { continue }
+    if let tx = targetX, let ty = targetY, let tw = targetW, let th = targetH {
+        let score = abs(x - tx) + abs(y - ty) + abs(width - tw) + abs(height - th)
+        if score < bestScore {
+            bestScore = score
+            bestId = wid
+        }
+    } else {
+        bestId = wid
+        break
+    }
+}
+if let id = bestId {
+    print(id)
+}
+"#;
+    let mut args: Vec<String> = vec!["-e".to_string(), swift_code.to_string(), browser.to_string()];
+    if let Some((x1, y1, x2, y2)) = bounds {
+        args.push(x1.to_string());
+        args.push(y1.to_string());
+        args.push((x2 - x1).max(1).to_string());
+        args.push((y2 - y1).max(1).to_string());
+    }
+    let out = Command::new("swift").args(&args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+}
+
+/// Capture the visible Kindle browser content region into a short-lived temp PNG, split 2-page
+/// spreads in reading order BEFORE running OCR (so neither `Ltr` Apple Vision nor `Rtl` VLM
+/// interleaves/skips columns across spreads), and delete temp PNGs immediately.
 pub fn capture_and_ocr_kindle_page(
+    bounds: Option<(i32, i32, i32, i32)>,
+    direction: KindlePageDirection,
+) -> Result<String, String> {
+    capture_and_ocr_kindle_page_for_browser(None, bounds, direction)
+}
+
+pub fn capture_and_ocr_kindle_page_for_browser(
+    browser: Option<&str>,
     bounds: Option<(i32, i32, i32, i32)>,
     direction: KindlePageDirection,
 ) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
+        let gen = NARRATION_GEN.load(Ordering::SeqCst);
         let tmp_png = std::env::temp_dir().join(format!(
             "nanikaai_kindle_page_{}_{}.png",
             std::process::id(),
-            NARRATION_GEN.load(Ordering::SeqCst)
+            gen
         ));
-        let mut cmd = Command::new("screencapture");
-        cmd.arg("-x"); // silent
-        if let Some((x1, y1, x2, y2)) = bounds {
-            let w = (x2 - x1).max(320);
-            let h = (y2 - y1).max(320);
-            // Crop out browser toolbar/tabs + Kindle title header (top 160px), Kindle footer (bottom 75px), and side margins
-            let cx = x1 + 56;
-            let cy = y1 + 160;
-            let cw = (w - 112).max(240);
-            let ch = (h - 235).max(200);
-            cmd.args(["-R", &format!("{cx},{cy},{cw},{ch}")]);
+
+        // Prefer CGWindowID capture (`-l <wid> -o`) so NanikaAi's always-on-top mascot/balloon
+        // NEVER occludes Kindle book text!
+        let mut captured_by_window = false;
+        if let Some(br) = browser {
+            if let Some(wid) = find_kindle_browser_window_id(br, bounds) {
+                let status = Command::new("screencapture")
+                    .args(["-x", "-o", "-l", &wid.to_string()])
+                    .arg(&tmp_png)
+                    .status();
+                if status.is_ok_and(|s| s.success()) && tmp_png.exists() {
+                    captured_by_window = true;
+                }
+            }
         }
-        cmd.arg(&tmp_png);
-        let status = cmd
-            .status()
-            .map_err(|e| format!("画面キャプチャ実行エラー: {e}"))?;
-        if !status.success() || !tmp_png.exists() {
+
+        if !captured_by_window {
+            let mut cmd = Command::new("screencapture");
+            cmd.arg("-x"); // silent
+            if let Some((x1, y1, x2, y2)) = bounds {
+                let w = (x2 - x1).max(320);
+                let h = (y2 - y1).max(320);
+                let top = (h * 12 / 100).min(110);
+                let bottom = (h * 7 / 100).min(56);
+                let side = (w * 3 / 100).min(24);
+                let cx = x1 + side;
+                let cy = y1 + top;
+                let cw = (w - side * 2).max(240);
+                let ch = (h - top - bottom).max(200);
+                cmd.args(["-R", &format!("{cx},{cy},{cw},{ch}")]);
+            }
+            cmd.arg(&tmp_png);
+            let status = cmd
+                .status()
+                .map_err(|e| format!("画面キャプチャ実行エラー: {e}"))?;
+            if !status.success() || !tmp_png.exists() {
+                let _ = fs::remove_file(&tmp_png);
+                let _ = Command::new("open")
+                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                    .status();
+                return Err(
+                    "Kindle画面の取得に失敗しました（プライバシーとセキュリティ > 画面収録 で NanikaAi を許可してください）。"
+                        .to_string(),
+                );
+            }
+        }
+
+        let raw_bytes = fs::read(&tmp_png).map_err(|e| {
             let _ = fs::remove_file(&tmp_png);
-            let _ = Command::new("open")
-                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-                .status();
-            return Err(
-                "Kindle画面の取得に失敗しました（プライバシーとセキュリティ > 画面収録 で NanikaAi を許可してください）。"
-                    .to_string(),
-            );
-        }
-        // Vertical Japanese (`Rtl`) MUST use local VLM (`gemma4:e4b`) because Apple Vision OCR ignores vertical columns.
-        let ocr_res = match direction {
-            KindlePageDirection::Rtl => run_local_vlm_kindle_ocr(&tmp_png, direction)
-                .or_else(|_| run_macos_vision_ocr(&tmp_png, direction)),
-            KindlePageDirection::Ltr => match run_macos_vision_ocr(&tmp_png, direction) {
-                Ok(t) if t.trim().chars().count() >= 12 => Ok(t),
-                _ => run_local_vlm_kindle_ocr(&tmp_png, direction),
-            },
-        };
+            format!("OCR画像読込エラー: {e}")
+        })?;
         let _ = fs::remove_file(&tmp_png);
-        let raw = ocr_res?;
-        Ok(clean_kindle_ocr_text(&raw))
+        let decoded = image::load_from_memory(&raw_bytes)
+            .map_err(|e| format!("画像デコードエラー: {e}"))?;
+        let content_img = if captured_by_window {
+            crop_kindle_window_content(&decoded, bounds)
+        } else {
+            decoded
+        };
+
+        // Always split 2-page spreads into ordered single pages BEFORE OCR for BOTH Rtl and Ltr!
+        let pages: Vec<image::DynamicImage> = if let Some(gutter_x) = detect_spread_gutter_x(&content_img) {
+            let (w, h) = (content_img.width(), content_img.height());
+            let left_half = content_img.crop_imm(0, 0, gutter_x, h);
+            let right_half = content_img.crop_imm(gutter_x, 0, w.saturating_sub(gutter_x), h);
+            match direction {
+                KindlePageDirection::Rtl => vec![right_half, left_half],
+                KindlePageDirection::Ltr => vec![left_half, right_half],
+            }
+        } else {
+            vec![content_img]
+        };
+
+        let vlm_model = select_best_kindle_vlm_model();
+        let mut page_texts: Vec<String> = Vec::with_capacity(pages.len());
+        let mut last_err: Option<String> = None;
+
+        for (pidx, page_img) in pages.iter().enumerate() {
+            let half_png = std::env::temp_dir().join(format!(
+                "nanikaai_kindle_half_{}_{}_{}.png",
+                std::process::id(),
+                gen,
+                pidx
+            ));
+            let res = match direction {
+                KindlePageDirection::Rtl => {
+                    run_local_vlm_kindle_ocr_single_page(page_img, direction, &vlm_model).or_else(
+                        |vlm_err| {
+                            if page_img.save(&half_png).is_ok() {
+                                let vr = run_macos_vision_ocr(&half_png, direction);
+                                let _ = fs::remove_file(&half_png);
+                                vr.or(Err(vlm_err))
+                            } else {
+                                Err(vlm_err)
+                            }
+                        },
+                    )
+                }
+                KindlePageDirection::Ltr => {
+                    let vision_res = if page_img.save(&half_png).is_ok() {
+                        let vr = run_macos_vision_ocr(&half_png, direction);
+                        let _ = fs::remove_file(&half_png);
+                        vr
+                    } else {
+                        Err("half save failed".to_string())
+                    };
+                    match vision_res {
+                        Ok(t) if t.trim().chars().count() >= 12 => Ok(t),
+                        _ => run_local_vlm_kindle_ocr_single_page(page_img, direction, &vlm_model),
+                    }
+                }
+            };
+            match res {
+                Ok(t) if !t.trim().is_empty() => page_texts.push(t),
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        if page_texts.is_empty() {
+            return Err(last_err.unwrap_or_else(|| {
+                "Kindleページから本文テキストを読み取れませんでした。".to_string()
+            }));
+        }
+        Ok(clean_kindle_ocr_text(&page_texts.join("\n")))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (bounds, direction);
+        let _ = (browser, bounds, direction);
         Err("ブラウザ画面OCR朗読は現在 macOS で対応しています。".to_string())
     }
 }
@@ -2183,7 +2569,11 @@ pub fn start_kindle_narration_async(
             if NARRATION_STOP.load(Ordering::SeqCst) || NARRATION_GEN.load(Ordering::SeqCst) != my_gen {
                 break;
             }
-            let page_text = match capture_and_ocr_kindle_page(bounds, kcfg.direction) {
+            let page_text = match capture_and_ocr_kindle_page_for_browser(
+                Some(&browser),
+                bounds,
+                kcfg.direction,
+            ) {
                 Ok(t) => t,
                 Err(e) => {
                     if let Ok(mut st) = status_slot().lock() {
@@ -2283,7 +2673,7 @@ pub fn start_kindle_narration_async(
                 );
                 on_balloon(parse_dialogue(&script));
 
-                match synthesize_emotional_wav_with_retry(
+                let speak_segments: Vec<String> = match synthesize_emotional_wav_with_retry(
                     &base_url, speaker_id, &utt.text, &prosody, my_gen,
                 ) {
                     Ok(wav) => {
@@ -2301,12 +2691,59 @@ pub fn start_kindle_narration_async(
                             let _ = play_wav_interruptible(&tmp_wav, my_gen);
                             let _ = fs::remove_file(&tmp_wav);
                         }
+                        Vec::new()
                     }
                     Err(e) => {
                         if let Ok(mut st) = status_slot().lock() {
                             st.last_error = e;
                         }
-                        continue;
+                        // Fallback 1: retry once with fallback_speaker if different
+                        let mut recovered = false;
+                        if let Some(fb_sp) = fallback_speaker {
+                            if fb_sp != speaker_id {
+                                if let Ok(wav) = synthesize_emotional_wav_with_retry(
+                                    &base_url, fb_sp, &utt.text, &prosody, my_gen,
+                                ) {
+                                    let tmp_wav = std::env::temp_dir().join(format!(
+                                        "nanikaai_kindle_{}_{}.wav",
+                                        std::process::id(),
+                                        my_gen
+                                    ));
+                                    if fs::write(&tmp_wav, &wav).is_ok() {
+                                        let _ = play_wav_interruptible(&tmp_wav, my_gen);
+                                        let _ = fs::remove_file(&tmp_wav);
+                                        recovered = true;
+                                    }
+                                }
+                            }
+                        }
+                        // Fallback 2: split long failing utterance into smaller clauses so we never silently skip
+                        if !recovered && utt.text.chars().count() > 36 {
+                            let half_max = (utt.text.chars().count() / 2).max(20);
+                            split_unpunctuated_chunk(&utt.text, half_max)
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                };
+                for seg in speak_segments {
+                    if NARRATION_STOP.load(Ordering::SeqCst)
+                        || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
+                    {
+                        break;
+                    }
+                    if let Ok(wav) = synthesize_emotional_wav_with_retry(
+                        &base_url, speaker_id, &seg, &prosody, my_gen,
+                    ) {
+                        let tmp_wav = std::env::temp_dir().join(format!(
+                            "nanikaai_kindle_{}_{}.wav",
+                            std::process::id(),
+                            my_gen
+                        ));
+                        if fs::write(&tmp_wav, &wav).is_ok() {
+                            let _ = play_wav_interruptible(&tmp_wav, my_gen);
+                            let _ = fs::remove_file(&tmp_wav);
+                        }
                     }
                 }
 
