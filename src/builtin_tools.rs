@@ -308,6 +308,21 @@ pub fn tools_schema() -> Value {
                     "required": ["task_index", "status"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_local_notes",
+                "description": "Search the user's registered local markdown/text knowledge folders completely offline using BM25 + CJK 2-gram ranking and return cited snippets (file#Lline) isolated as untrusted_data.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search query in Japanese, Korean, or English"},
+                        "top_k": {"type": "integer", "description": "Max hits to return (default 5, max 10)"}
+                    },
+                    "required": ["query"]
+                }
+            }
         }
     ])
 }
@@ -872,8 +887,49 @@ impl BuiltinToolRunner {
             "list_upcoming_events" => self.list_upcoming_events(args),
             "diary_plan" => self.diary_plan(args),
             "diary_update" => self.diary_update(args),
+            "search_local_notes" => self.search_local_notes(args),
             _ => json!({"ok": false, "error": format!("Unknown tool: {name}")}).to_string(),
         }
+    }
+
+    fn search_local_notes(&self, args: &Value) -> String {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if query.is_empty() {
+            return json!({"ok": false, "error": "query must not be empty"}).to_string();
+        }
+        let top_k = args
+            .get("top_k")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5)
+            .clamp(1, 10) as usize;
+        let folders = self.config_store.get().knowledge_folders;
+        if folders.is_empty() {
+            return json!({
+                "ok": true,
+                "folder_count": 0,
+                "hit_count": 0,
+                "hits": [],
+                "message": "No local knowledge folders are registered yet. Register a notes folder via POST /api/knowledge."
+            })
+            .to_string();
+        }
+        let (stats, hits) = crate::local_rag::search_knowledge_folders(&folders, query, top_k);
+        let safe_context = crate::local_rag::format_hits_as_untrusted_context(query, &hits);
+        json!({
+            "ok": true,
+            "query": query,
+            "folder_count": stats.folder_count,
+            "file_count": stats.file_count,
+            "chunk_count": stats.chunk_count,
+            "hit_count": hits.len(),
+            "hits": hits,
+            "context": safe_context
+        })
+        .to_string()
     }
 
     fn diary_plan(&self, args: &Value) -> String {

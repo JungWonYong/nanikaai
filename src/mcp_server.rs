@@ -2,7 +2,9 @@ use crate::accessory_utils::sanitize_clipboard_for_ai;
 use crate::builtin_tools::is_sensitive_path;
 use crate::companion_extras::is_blocked_drop_target;
 use crate::narrator::is_narratable_extension;
-use crate::sstp_server::{DiaryActionReq, MemoActionReq, NarrateReq, ServerBackend};
+use crate::sstp_server::{
+    DiaryActionReq, KnowledgeActionReq, MemoActionReq, NarrateReq, ServerBackend,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -402,6 +404,33 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_knowledge_search",
+            "description": "Search the user's registered local markdown/text knowledge folders completely offline (BM25 + CJK 2-gram) and return cited snippets (file#Lline) with secrets filtered out.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query in Japanese, Korean, or English (max 300 chars)."
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10,
+                        "description": "Maximum number of cited snippets to return (default: 5)."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -441,6 +470,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://calendar",
             "name": "Upcoming Calendar Events",
             "description": "Synced upcoming schedule items (secret calendar URLs omitted).",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://knowledge",
+            "name": "Offline Local Knowledge Base",
+            "description": "Summary of registered local markdown/text knowledge folders, indexed file list, and chunk counts.",
             "mimeType": "application/json"
         }),
     ]
@@ -911,6 +946,39 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
             let text = serde_json::to_string_pretty(&cal).unwrap_or_else(|_| "{}".to_string());
             Ok(tool_ok(text, cal))
         }
+        "nanikaai_knowledge_search" => {
+            let Some(query) = args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(tool_err("`query` must be non-empty."));
+            };
+            if query.chars().count() > 300 {
+                return Ok(tool_err("`query` exceeds maximum length of 300 characters."));
+            }
+            let top_k = args
+                .get("top_k")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .clamp(1, 10) as usize;
+            let req = KnowledgeActionReq {
+                action: Some("search".to_string()),
+                folder: None,
+                query: Some(query.to_string()),
+                top_k: Some(top_k),
+            };
+            match backend.on_knowledge_action(req) {
+                Ok(mut val) => {
+                    strip_sensitive_fields(&mut val);
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -922,6 +990,27 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://memos" => backend.get_memos(),
         "nanikaai://backlog" => backend.get_backlog(),
         "nanikaai://calendar" => backend.get_calendar(),
+        "nanikaai://knowledge" => {
+            let mut k = backend.get_knowledge();
+            // Redact raw OS home paths from MCP resource output; expose folder basenames only.
+            if let Some(obj) = k.as_object_mut() {
+                if let Some(raw_folders) = obj.remove("folders").and_then(|v| v.as_array().cloned()) {
+                    let names: Vec<String> = raw_folders
+                        .into_iter()
+                        .filter_map(|v| {
+                            v.as_str().and_then(|s| {
+                                Path::new(s)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(String::from)
+                            })
+                        })
+                        .collect();
+                    obj.insert("folder_names".to_string(), json!(names));
+                }
+            }
+            k
+        }
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

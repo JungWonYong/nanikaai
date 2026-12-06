@@ -93,6 +93,18 @@ pub trait ServerBackend: Send + Sync + 'static {
     fn on_diary_action(&self, _req: DiaryActionReq) -> Result<Value, String> {
         Err("diary not supported".to_string())
     }
+    fn get_knowledge(&self) -> Value {
+        json!({
+            "folder_count": 0,
+            "folders": [],
+            "file_count": 0,
+            "chunk_count": 0,
+            "indexed_files": []
+        })
+    }
+    fn on_knowledge_action(&self, _req: KnowledgeActionReq) -> Result<Value, String> {
+        Err("local knowledge base not supported".to_string())
+    }
 }
 
 #[derive(Clone)]
@@ -160,6 +172,18 @@ pub struct DiaryActionReq {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct KnowledgeActionReq {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -763,6 +787,40 @@ async fn handle_get_diary(State(st): State<AppState>) -> Json<Value> {
     Json(obj)
 }
 
+async fn handle_get_knowledge(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_knowledge())
+        .await
+        .unwrap_or_else(|_| json!({ "folder_count": 0, "folders": [], "file_count": 0, "chunk_count": 0 }));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_knowledge(
+    State(st): State<AppState>,
+    Json(req): Json<KnowledgeActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_knowledge_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -1060,6 +1118,7 @@ pub fn start_dual_server(
                     .route("/api/narrate/kindle", post(handle_post_narrate_kindle))
                     .route("/api/narrate/stop", post(handle_post_narrate_stop))
                     .route("/api/diary", get(handle_get_diary).post(handle_post_diary))
+                    .route("/api/knowledge", get(handle_get_knowledge).post(handle_post_knowledge))
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))
                     .route("/api/chat", post(handle_chat))

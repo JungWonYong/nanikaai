@@ -77,6 +77,7 @@ pub const SAFE_PRE_ROUTE_TOOLS: &[&str] = &[
     "list_reminders",
     "list_upcoming_events",
     "memory_search",
+    "search_local_notes",
     "calculate",
     "check_ollama_models",
     "web_search",

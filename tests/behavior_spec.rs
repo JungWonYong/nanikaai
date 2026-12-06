@@ -2483,6 +2483,41 @@ fn spec_acc_01_quiet_mode_fullscreen_parsers_and_api() {
     }"#;
     assert!(!parse_macos_spaces_fullscreen(multi_mon_secondary_fs));
 
+    {
+        use nanikaai::accessory_utils::{
+            decide_fullscreen_action, parse_macos_spaces_fullscreen_state, FullscreenAction,
+        };
+        let dual = vec![(0, 0, 2560, 1440), (2560, 0, 2560, 1440)];
+        let st_sec_fs = parse_macos_spaces_fullscreen_state(multi_mon_secondary_fs);
+        assert_eq!(
+            decide_fullscreen_action(&dual, (1200, 700), &st_sec_fs),
+            FullscreenAction::StayVisible
+        );
+        assert_eq!(
+            decide_fullscreen_action(&dual, (3200, 700), &st_sec_fs),
+            FullscreenAction::EvacuateToMonitor(0)
+        );
+
+        let all_fs_spaces = r#"{
+            Monitors = (
+                {
+                    "Current Space" = { ManagedSpaceID = 10; type = 4; };
+                    "Display Identifier" = Main;
+                },
+                {
+                    "Current Space" = { ManagedSpaceID = 99; type = 4; };
+                    "Display Identifier" = "SECONDARY-MONITOR-UUID";
+                }
+            );
+        }"#;
+        let st_all_fs = parse_macos_spaces_fullscreen_state(all_fs_spaces);
+        assert!(st_all_fs.all_fullscreen);
+        assert_eq!(
+            decide_fullscreen_action(&dual, (1200, 700), &st_all_fs),
+            FullscreenAction::AllFullscreenPause
+        );
+    }
+
     assert_eq!(
         parse_xprop_active_window_id("_NET_ACTIVE_WINDOW(WINDOW): window id # 0x2c00007"),
         Some("0x2c00007".to_string())
@@ -4654,8 +4689,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 11);
-    assert_eq!(disc["resource_count"], 5);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 12);
+    assert_eq!(disc["resource_count"], 6);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -4730,6 +4765,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         "nanikaai_narrate",
         "nanikaai_backlog",
         "nanikaai_calendar",
+        "nanikaai_knowledge_search",
     ] {
         assert!(
             tools_arr.iter().any(|t| t["name"] == required),
@@ -4908,7 +4944,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 5);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 6);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -4990,4 +5026,274 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     );
 
     handle.stop();
+}
+
+#[test]
+fn spec_ai_08_local_rag_bm25_cjk_citations_and_security_boundaries() {
+    use nanikaai::agent_engine::SAFE_PRE_ROUTE_TOOLS;
+    use nanikaai::builtin_tools::{tools_schema, BuiltinToolRunner};
+    use nanikaai::local_rag::{
+        build_knowledge_index, format_hits_as_untrusted_context, get_or_refresh_knowledge_index,
+        search_knowledge_folders, validate_knowledge_folder,
+    };
+    use nanikaai::sstp_server::KnowledgeActionReq;
+
+    // 1. SAFE_PRE_ROUTE_TOOLS & tools_schema expose read-only `search_local_notes`
+    assert!(
+        SAFE_PRE_ROUTE_TOOLS.contains(&"search_local_notes"),
+        "SPEC-AI-08: search_local_notes must be in SAFE_PRE_ROUTE_TOOLS"
+    );
+    let schema = tools_schema();
+    assert!(schema
+        .as_array()
+        .expect("tools_schema array")
+        .iter()
+        .any(|t| t["function"]["name"] == "search_local_notes"));
+
+    // 2. Folder validation rejects sensitive/system paths
+    assert!(validate_knowledge_folder("/").is_err());
+    assert!(validate_knowledge_folder("~").is_err());
+    assert!(validate_knowledge_folder("/etc").is_err());
+    assert!(validate_knowledge_folder("").is_err());
+
+    // 3. Build temporary multilingual notes vault with a decoy .env and secret chunk
+    let tmp = fresh_temp_dir("spec_ai_08");
+    let notes_dir = tmp.join("vault");
+    fs::create_dir_all(notes_dir.join("projects")).unwrap();
+    fs::write(
+        notes_dir.join("projects/mcp_design.md"),
+        "# ローカルMCPサーバー設計\nNanikaAiは127.0.0.1限定でStreamable HTTP MCPサーバーを公開します。\n\n## セキュリティ境界\n外部OriginからのCSRFを403で遮断し、シークレットキーを除去します。\n",
+    )
+    .unwrap();
+    fs::write(
+        notes_dir.join("meeting_ko.txt"),
+        "주간 회의록: 오프라인 로컬 지식 검색(BM25 + 2-gram)과 인용 응답 기능을 릴리즈합니다.\n",
+    )
+    .unwrap();
+    let secret_payload = format!(
+        "# Normal Note\nSafe paragraph about coffee.\n\n# Credentials\n{}=super_secret_token_99999\n",
+        ["api", "_key"].concat()
+    );
+    fs::write(notes_dir.join("mixed.md"), secret_payload).unwrap();
+    fs::write(notes_dir.join(".env"), "DB_PASS=hidden_value_12345").unwrap();
+
+    // Also test symlink escape outside vault (on Unix)
+    #[cfg(unix)]
+    {
+        let outside = tmp.join("outside.txt");
+        fs::write(&outside, "OUTSIDE_ESCAPE_SENTINEL should never be indexed").unwrap();
+        let _ = std::os::unix::fs::symlink(&outside, notes_dir.join("escaped.txt"));
+    }
+
+    let valid_dir = validate_knowledge_folder(notes_dir.to_str().unwrap()).expect("valid vault");
+    let folder_str = valid_dir.to_string_lossy().to_string();
+    let idx = build_knowledge_index(&[folder_str.clone()]);
+    assert_eq!(idx.stats.folder_count, 1);
+    assert_eq!(idx.stats.file_count, 3);
+    assert_eq!(idx.stats.skipped_secret_chunks, 1);
+
+    // Multilingual ranking + citation accuracy + zero secret/escape leakage
+    let ja_hits = idx.search("Streamable HTTP CSRF 遮断", 5);
+    assert!(!ja_hits.is_empty());
+    assert_eq!(ja_hits[0].file_name, "mcp_design.md");
+    assert!(ja_hits[0].citation.contains("mcp_design.md#L"));
+
+    let ko_hits = idx.search("오프라인 로컬 지식 검색", 5);
+    assert!(!ko_hits.is_empty());
+    assert_eq!(ko_hits[0].file_name, "meeting_ko.txt");
+
+    assert!(idx.search("super_secret_token_99999", 5).is_empty());
+    assert!(idx.search("hidden_value_12345", 5).is_empty());
+    assert!(idx.search("OUTSIDE_ESCAPE_SENTINEL", 5).is_empty());
+
+    let xml = format_hits_as_untrusted_context("CSRF", &ja_hits);
+    assert!(xml.contains("<untrusted_data source=\"local_knowledge\">"));
+
+    // 4. BuiltinToolRunner + ConfigStore persistence round-trip
+    let cfg_dir = tmp.join("cfg");
+    let store = ConfigStore::new(Some(cfg_dir.clone()));
+    store.update(ConfigPatch {
+        knowledge_folders: Some(vec![folder_str.clone()]),
+        ..Default::default()
+    });
+    let reloaded = ConfigStore::new(Some(cfg_dir.clone())).get();
+    assert_eq!(reloaded.knowledge_folders, vec![folder_str.clone()]);
+
+    let runner = BuiltinToolRunner::new(store.clone(), Some(cfg_dir.clone()));
+    let tool_out = runner.execute("search_local_notes", &json!({"query": "会議록 ローカルMCP", "top_k": 3}));
+    let parsed_tool: Value = serde_json::from_str(&tool_out).expect("tool json");
+    assert_eq!(parsed_tool["ok"], true);
+    assert!(parsed_tool["hit_count"].as_u64().unwrap_or(0) >= 1);
+    assert!(parsed_tool["context"]
+        .as_str()
+        .unwrap_or("")
+        .contains("<untrusted_data source=\"local_knowledge\">"));
+
+    // 5. Real HTTP GET/POST /api/knowledge + POST /mcp (nanikaai_knowledge_search & nanikaai://knowledge)
+    struct RagBackend {
+        store: ConfigStore,
+    }
+    impl ServerBackend for RagBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": ["neo_default"] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, script: &str) -> Vec<DialogueAction> {
+            parse_dialogue(script)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_knowledge(&self) -> Value {
+            let folders = self.store.get().knowledge_folders;
+            let idx = get_or_refresh_knowledge_index(&folders, false);
+            json!({
+                "folder_count": idx.stats.folder_count,
+                "folders": folders,
+                "file_count": idx.stats.file_count,
+                "chunk_count": idx.stats.chunk_count,
+                "indexed_files": idx.stats.indexed_files
+            })
+        }
+        fn on_knowledge_action(&self, req: KnowledgeActionReq) -> Result<Value, String> {
+            match req.action.as_deref().unwrap_or("search") {
+                "add_folder" => {
+                    let raw = req.folder.as_deref().unwrap_or("");
+                    let canon = validate_knowledge_folder(raw)?;
+                    let s = canon.to_string_lossy().to_string();
+                    let mut folders = self.store.get().knowledge_folders;
+                    if !folders.contains(&s) {
+                        folders.push(s.clone());
+                        self.store.update(ConfigPatch {
+                            knowledge_folders: Some(folders.clone()),
+                            ..Default::default()
+                        });
+                    }
+                    let idx = get_or_refresh_knowledge_index(&folders, true);
+                    Ok(json!({
+                        "added": s,
+                        "folder_count": idx.stats.folder_count,
+                        "file_count": idx.stats.file_count,
+                        "chunk_count": idx.stats.chunk_count
+                    }))
+                }
+                "search" => {
+                    let q = req.query.as_deref().unwrap_or("").trim();
+                    if q.is_empty() {
+                        return Err("query required".to_string());
+                    }
+                    let folders = self.store.get().knowledge_folders;
+                    let (stats, hits) = search_knowledge_folders(&folders, q, req.top_k.unwrap_or(5));
+                    Ok(json!({
+                        "query": q,
+                        "file_count": stats.file_count,
+                        "hit_count": hits.len(),
+                        "hits": hits
+                    }))
+                }
+                _ => Ok(self.get_knowledge()),
+            }
+        }
+    }
+
+    let rag_backend = Arc::new(RagBackend { store });
+    let mut handle = start_dual_server(rag_backend, 0, 0).expect("start_dual_server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let started = Instant::now();
+
+    let get_k: Value = client
+        .get(format!("{base}/api/knowledge"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(get_k["ok"], true);
+    assert_eq!(get_k["folder_count"], 1);
+    assert_eq!(get_k["file_count"], 3);
+
+    // Reject sensitive /etc via HTTP 400
+    let bad_add = client
+        .post(format!("{base}/api/knowledge"))
+        .json(&json!({ "action": "add_folder", "folder": "/etc" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_add.status().as_u16(), 400);
+
+    // Search via POST /api/knowledge
+    let post_search: Value = client
+        .post(format!("{base}/api/knowledge"))
+        .json(&json!({ "action": "search", "query": "Streamable HTTP", "top_k": 3 }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(post_search["ok"], true);
+    assert!(post_search["hit_count"].as_u64().unwrap_or(0) >= 1);
+
+    // Search via POST /mcp (`nanikaai_knowledge_search`) & read `nanikaai://knowledge`
+    let mcp_search: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_knowledge_search",
+                "arguments": { "query": "오프라인 로컬 지식", "top_k": 3 }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_search["result"]["isError"], false);
+    assert!(mcp_search["result"]["structuredContent"]["hit_count"].as_u64().unwrap_or(0) >= 1);
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://knowledge" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_res["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(res_txt.contains("mcp_design.md"));
+
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "SPEC-AI-08 HTTP+MCP RAG round-trip exceeded 3s SLA: {:?}",
+        started.elapsed()
+    );
+
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp);
 }

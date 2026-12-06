@@ -53,29 +53,96 @@ pub fn effective_poll_interval_ms(
     }
 }
 
-/// Parse `defaults read com.apple.spaces` output and check if the active `"Current Space"`
-/// on the target display (e.g. `Some("Main")`) has `type = 4` (macOS native fullscreen Space).
-/// Inactive historical spaces under `Spaces = ( ... )` and fullscreen apps on OTHER monitors
-/// are ignored so NanikaAi does not disappear from the Main monitor when a secondary display
-/// is running a fullscreen app.
-pub fn parse_macos_spaces_fullscreen_for_display(
-    raw: &str,
-    target_display: Option<&str>,
-) -> bool {
-    let mut entries: Vec<(Option<String>, bool)> = Vec::new();
+/// Per-display fullscreen status parsed from OS display/space metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorFullscreenEntry {
+    pub display_id: Option<String>,
+    pub is_fullscreen: bool,
+    /// Optional logical `(x, y, width, height)` rect from macOS `TileLayoutManager -> "Layout Rect"`.
+    pub layout_rect: Option<(i32, i32, u32, u32)>,
+}
+
+/// Multi-monitor aware fullscreen snapshot returned by the background OS probe.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FullscreenMonitorState {
+    pub any_fullscreen: bool,
+    pub all_fullscreen: bool,
+    pub monitors: Vec<MonitorFullscreenEntry>,
+}
+
+impl FullscreenMonitorState {
+    pub fn from_single_bool(fs: bool) -> Self {
+        Self {
+            any_fullscreen: fs,
+            all_fullscreen: fs,
+            monitors: Vec::new(),
+        }
+    }
+}
+
+/// Action taken by the GUI when fullscreen state changes across one or more monitors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullscreenAction {
+    /// Current monitor is not fullscreen: keep visible and keep chatting normally.
+    StayVisible,
+    /// Current monitor is fullscreen, and another monitor (`target_idx`) is NOT fullscreen:
+    /// evacuate characters to `target_idx` while keeping them visible and chatting.
+    EvacuateToMonitor(usize),
+    /// All monitors (or the sole monitor) are in fullscreen mode: hide (if enabled) and pause auto-talk.
+    AllFullscreenPause,
+}
+
+fn count_unquoted_delims(s: &str) -> (usize, usize, usize, usize) {
+    let (mut opens, mut closes, mut p_opens, mut p_closes) = (0, 0, 0, 0);
+    let mut in_quote = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quote {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if !in_quote {
+            match ch {
+                '{' => opens += 1,
+                '}' => closes += 1,
+                '(' => p_opens += 1,
+                ')' => p_closes += 1,
+                _ => {}
+            }
+        }
+    }
+    (opens, closes, p_opens, p_closes)
+}
+
+/// Parse `defaults read com.apple.spaces` output into per-monitor active `"Current Space"`
+/// fullscreen entries (ignoring disconnected displays without `"Current Space"` and inactive
+/// entries under `Spaces = ( ... )`).
+pub fn parse_macos_spaces_fullscreen_state(raw: &str) -> FullscreenMonitorState {
+    let mut entries: Vec<MonitorFullscreenEntry> = Vec::new();
     let mut in_monitors = false;
     let mut paren_depth: usize = 0;
     let mut mon_brace_depth: usize = 0;
     let mut in_current_space = false;
+    let mut in_layout_rect = false;
+    let mut layout_rect_depth: usize = 0;
+    let mut lr_x: Option<i32> = None;
+    let mut lr_y: Option<i32> = None;
+    let mut lr_w: Option<u32> = None;
+    let mut lr_h: Option<u32> = None;
     let mut mon_display_id: Option<String> = None;
     let mut mon_current_is_fs: Option<bool> = None;
 
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
-        let opens = trimmed.matches('{').count();
-        let closes = trimmed.matches('}').count();
-        let p_opens = trimmed.matches('(').count();
-        let p_closes = trimmed.matches(')').count();
+        let (opens, closes, p_opens, p_closes) = count_unquoted_delims(trimmed);
 
         if !in_monitors {
             if let Some(idx) = trimmed.find("Monitors") {
@@ -97,11 +164,14 @@ pub fn parse_macos_spaces_fullscreen_for_display(
             if paren_depth == 1 && opens > 0 {
                 mon_brace_depth = opens.saturating_sub(closes);
                 in_current_space = false;
+                in_layout_rect = false;
+                layout_rect_depth = 0;
+                lr_x = None;
+                lr_y = None;
+                lr_w = None;
+                lr_h = None;
                 mon_display_id = None;
                 mon_current_is_fs = None;
-                if mon_brace_depth == 0 {
-                    // Single-line monitor entry (uncommon, fall through)
-                }
             }
             paren_depth = paren_depth.saturating_add(p_opens).saturating_sub(p_closes);
             if paren_depth == 0 {
@@ -141,20 +211,48 @@ pub fn parse_macos_spaces_fullscreen_for_display(
                     }
                 }
             }
-        } else if in_current_space && mon_brace_depth == 2 {
-            if let Some((lhs, rhs)) = trimmed.split_once('=') {
-                if lhs.trim().trim_matches('"') == "type" {
-                    let val = rhs.trim().trim_end_matches(';').trim().trim_matches('"');
-                    if val == "4" {
-                        mon_current_is_fs = Some(true);
-                    } else if !val.is_empty() {
-                        mon_current_is_fs.get_or_insert(false);
+        } else if in_current_space {
+            if mon_brace_depth == 2 {
+                if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                    if lhs.trim().trim_matches('"') == "type" {
+                        let val = rhs.trim().trim_end_matches(';').trim().trim_matches('"');
+                        if val == "4" {
+                            mon_current_is_fs = Some(true);
+                        } else if !val.is_empty() {
+                            mon_current_is_fs.get_or_insert(false);
+                        }
+                    }
+                }
+            } else if !in_layout_rect && mon_brace_depth >= 3 {
+                if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                    if lhs.trim().trim_matches('"') == "Layout Rect"
+                        && rhs.contains('{')
+                        && opens > closes
+                    {
+                        in_layout_rect = true;
+                        layout_rect_depth = mon_brace_depth + opens - closes;
+                    }
+                }
+            } else if in_layout_rect && mon_brace_depth == layout_rect_depth {
+                if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                    let k = lhs.trim().trim_matches('"');
+                    let v = rhs.trim().trim_end_matches(';').trim().trim_matches('"');
+                    match k {
+                        "X" => lr_x = v.parse::<f64>().ok().map(|f| f.round() as i32),
+                        "Y" => lr_y = v.parse::<f64>().ok().map(|f| f.round() as i32),
+                        "Width" => lr_w = v.parse::<f64>().ok().map(|f| f.max(0.0).round() as u32),
+                        "Height" => lr_h = v.parse::<f64>().ok().map(|f| f.max(0.0).round() as u32),
+                        _ => {}
                     }
                 }
             }
         }
 
         mon_brace_depth = mon_brace_depth.saturating_add(opens).saturating_sub(closes);
+        if in_layout_rect && mon_brace_depth < layout_rect_depth {
+            in_layout_rect = false;
+            layout_rect_depth = 0;
+        }
         if in_current_space && mon_brace_depth < 2 {
             in_current_space = false;
         }
@@ -162,9 +260,21 @@ pub fn parse_macos_spaces_fullscreen_for_display(
 
         if mon_brace_depth == 0 {
             if let Some(is_fs) = mon_current_is_fs.take() {
-                entries.push((mon_display_id.take(), is_fs));
+                let layout_rect = match (lr_x.take(), lr_y.take(), lr_w.take(), lr_h.take()) {
+                    (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => Some((x, y, w, h)),
+                    _ => None,
+                };
+                entries.push(MonitorFullscreenEntry {
+                    display_id: mon_display_id.take(),
+                    is_fullscreen: is_fs,
+                    layout_rect,
+                });
             } else {
                 mon_display_id = None;
+                lr_x = None;
+                lr_y = None;
+                lr_w = None;
+                lr_h = None;
             }
             if paren_depth == 0 {
                 in_monitors = false;
@@ -172,26 +282,43 @@ pub fn parse_macos_spaces_fullscreen_for_display(
         }
     }
 
-    if entries.is_empty() {
+    let any_fullscreen = entries.iter().any(|e| e.is_fullscreen);
+    let all_fullscreen = !entries.is_empty() && entries.iter().all(|e| e.is_fullscreen);
+    FullscreenMonitorState {
+        any_fullscreen,
+        all_fullscreen,
+        monitors: entries,
+    }
+}
+
+/// Parse `defaults read com.apple.spaces` output and check if the active `"Current Space"`
+/// on the target display (e.g. `Some("Main")`) has `type = 4` (macOS native fullscreen Space).
+pub fn parse_macos_spaces_fullscreen_for_display(
+    raw: &str,
+    target_display: Option<&str>,
+) -> bool {
+    let state = parse_macos_spaces_fullscreen_state(raw);
+    if state.monitors.is_empty() {
         return false;
     }
 
     if let Some(target) = target_display {
-        if let Some((_, is_fs)) = entries.iter().find(|(id, _)| {
-            id.as_deref()
+        if let Some(entry) = state.monitors.iter().find(|e| {
+            e.display_id
+                .as_deref()
                 .map(|d| d.eq_ignore_ascii_case(target))
                 .unwrap_or(false)
         }) {
-            return *is_fs;
+            return entry.is_fullscreen;
         }
         // Fallback for synthetic fixtures without any "Display Identifier" field
-        if entries.iter().all(|(id, _)| id.is_none()) {
-            return entries.iter().any(|(_, fs)| *fs);
+        if state.monitors.iter().all(|e| e.display_id.is_none()) {
+            return state.any_fullscreen;
         }
         return false;
     }
 
-    entries.iter().any(|(_, fs)| *fs)
+    state.any_fullscreen
 }
 
 /// Parse `defaults read com.apple.spaces` output and check if the primary (`Main`) display's
@@ -224,6 +351,29 @@ pub fn parse_windows_quns_is_fullscreen(raw: &str) -> bool {
         .parse::<u32>()
         .map(|v| matches!(v, 2 | 3 | 4))
         .unwrap_or(false)
+}
+
+/// Probe per-monitor fullscreen status on macOS (or global fullscreen status on Windows/Linux).
+pub fn probe_fullscreen_monitor_state() -> FullscreenMonitorState {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("defaults")
+            .args(["read", "com.apple.spaces"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                return parse_macos_spaces_fullscreen_state(&txt);
+            }
+        }
+        FullscreenMonitorState::default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        FullscreenMonitorState::from_single_bool(probe_fullscreen_app_active())
+    }
 }
 
 pub fn probe_fullscreen_app_active() -> bool {
@@ -1270,6 +1420,39 @@ pub fn apply_os_autostart(enabled: bool, exe_path: &Path) -> Result<String, Stri
     }
 }
 
+pub fn find_monitor_index_for_pos(
+    monitors: &[(i32, i32, u32, u32)],
+    current_pos: (i32, i32),
+) -> Option<usize> {
+    if monitors.is_empty() {
+        return None;
+    }
+    Some(
+        monitors
+            .iter()
+            .position(|&(mx, my, mw, mh)| {
+                current_pos.0 >= mx
+                    && current_pos.0 < mx.saturating_add(mw as i32)
+                    && current_pos.1 >= my
+                    && current_pos.1 < my.saturating_add(mh as i32)
+            })
+            .unwrap_or_else(|| {
+                monitors
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, &(mx, my, mw, mh))| {
+                        let cx = mx as i64 + (mw as i64) / 2;
+                        let cy = my as i64 + (mh as i64) / 2;
+                        let dx = cx - current_pos.0 as i64;
+                        let dy = cy - current_pos.1 as i64;
+                        dx * dx + dy * dy
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            }),
+    )
+}
+
 pub fn select_next_monitor_index(
     monitors: &[(i32, i32, u32, u32)],
     current_pos: (i32, i32),
@@ -1277,29 +1460,116 @@ pub fn select_next_monitor_index(
     if monitors.len() < 2 {
         return None;
     }
-    let idx = monitors
-        .iter()
-        .position(|&(mx, my, mw, mh)| {
-            current_pos.0 >= mx
-                && current_pos.0 < mx.saturating_add(mw as i32)
-                && current_pos.1 >= my
-                && current_pos.1 < my.saturating_add(mh as i32)
-        })
-        .unwrap_or_else(|| {
-            monitors
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, &(mx, my, mw, mh))| {
-                    let cx = mx as i64 + (mw as i64) / 2;
-                    let cy = my as i64 + (mh as i64) / 2;
-                    let dx = cx - current_pos.0 as i64;
-                    let dy = cy - current_pos.1 as i64;
-                    dx * dx + dy * dy
-                })
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        });
+    let idx = find_monitor_index_for_pos(monitors, current_pos).unwrap_or(0);
     Some((idx + 1) % monitors.len())
+}
+
+/// Map `FullscreenMonitorState` entries onto `winit` logical monitor rectangles.
+pub fn resolve_monitor_fullscreen_flags(
+    mon_rects: &[(i32, i32, u32, u32)],
+    fs_state: &FullscreenMonitorState,
+) -> Vec<bool> {
+    let n = mon_rects.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if fs_state.monitors.is_empty() {
+        let fs = fs_state.all_fullscreen || fs_state.any_fullscreen;
+        return vec![fs; n];
+    }
+
+    let mut flags: Vec<Option<bool>> = vec![None; n];
+    let mut used_entry = vec![false; fs_state.monitors.len()];
+
+    // Pass 1: Match primary monitor (origin 0,0) with `"Display Identifier" = Main`
+    if let Some((ei, entry)) = fs_state.monitors.iter().enumerate().find(|(_, e)| {
+        e.display_id
+            .as_deref()
+            .map(|d| d.eq_ignore_ascii_case("Main"))
+            .unwrap_or(false)
+    }) {
+        if let Some(mi) = mon_rects.iter().position(|&(mx, my, _, _)| mx == 0 && my == 0) {
+            flags[mi] = Some(entry.is_fullscreen);
+            used_entry[ei] = true;
+        }
+    }
+
+    // Pass 2: Match entries that carry an explicit `TileLayoutManager -> "Layout Rect"`
+    for (ei, entry) in fs_state.monitors.iter().enumerate() {
+        if used_entry[ei] {
+            continue;
+        }
+        if let Some((lx, ly, lw, lh)) = entry.layout_rect {
+            if let Some(mi) = mon_rects.iter().enumerate().find_map(|(i, &(mx, my, mw, mh))| {
+                if flags[i].is_some() {
+                    return None;
+                }
+                let close = (mx - lx).abs() <= 64
+                    && (my - ly).abs() <= 64
+                    && (mw as i32 - lw as i32).abs() <= 64
+                    && (mh as i32 - lh as i32).abs() <= 64;
+                if close { Some(i) } else { None }
+            }) {
+                flags[mi] = Some(entry.is_fullscreen);
+                used_entry[ei] = true;
+            }
+        }
+    }
+
+    // Pass 3: Bind remaining unmatched monitors in order to remaining active entries
+    let mut remaining_entries = fs_state
+        .monitors
+        .iter()
+        .enumerate()
+        .filter_map(|(ei, e)| if used_entry[ei] { None } else { Some(e.is_fullscreen) });
+    for slot in &mut flags {
+        if slot.is_none() {
+            *slot = Some(remaining_entries.next().unwrap_or(false));
+        }
+    }
+
+    flags.into_iter().map(|v| v.unwrap_or(false)).collect()
+}
+
+/// Decide how NanikaAi should react to the current fullscreen state:
+/// - Multi-monitor with at least one non-fullscreen monitor:
+///   - If current monitor is NOT fullscreen -> `StayVisible`.
+///   - If current monitor IS fullscreen -> `EvacuateToMonitor(non_fs_idx)`.
+/// - All monitors are fullscreen (or single monitor is fullscreen) -> `AllFullscreenPause`.
+pub fn decide_fullscreen_action(
+    mon_rects: &[(i32, i32, u32, u32)],
+    cur_center: (i32, i32),
+    fs_state: &FullscreenMonitorState,
+) -> FullscreenAction {
+    if !fs_state.any_fullscreen && !fs_state.all_fullscreen {
+        return FullscreenAction::StayVisible;
+    }
+    if mon_rects.is_empty() {
+        return if fs_state.all_fullscreen || fs_state.any_fullscreen {
+            FullscreenAction::AllFullscreenPause
+        } else {
+            FullscreenAction::StayVisible
+        };
+    }
+
+    let flags = resolve_monitor_fullscreen_flags(mon_rects, fs_state);
+    if flags.iter().all(|&f| f) {
+        return FullscreenAction::AllFullscreenPause;
+    }
+
+    let cur_idx = find_monitor_index_for_pos(mon_rects, cur_center).unwrap_or(0);
+    if !flags[cur_idx] {
+        return FullscreenAction::StayVisible;
+    }
+
+    let n = flags.len();
+    for offset in 1..n {
+        let candidate = (cur_idx + offset) % n;
+        if !flags[candidate] {
+            return FullscreenAction::EvacuateToMonitor(candidate);
+        }
+    }
+    FullscreenAction::AllFullscreenPause
 }
 
 #[cfg(test)]
@@ -1379,6 +1649,112 @@ mod tests {
             multi_monitor,
             Some("C41EABBF-9ADA-4925-A3CE-E4D52313CF04")
         ));
+    }
+
+    #[test]
+    fn multi_monitor_fullscreen_evacuation_and_all_fullscreen_pause() {
+        let two_mons = vec![(0, 0, 2560, 1440), (2560, 0, 2560, 1440)];
+
+        // 1) Main normal (type=0), Secondary fullscreen (type=4 with Layout Rect)
+        let secondary_fs_raw = r#"{
+            Monitors = (
+                {
+                    "Current Space" = { ManagedSpaceID = 1; type = 0; };
+                    "Display Identifier" = Main;
+                },
+                {
+                    "Current Space" = {
+                        ManagedSpaceID = 1972;
+                        TileLayoutManager = {
+                            "Layout Rect" = {
+                                Height = 1440;
+                                Width = 2560;
+                                X = 2560;
+                                Y = 0;
+                            };
+                            TileSpaces = (
+                                {
+                                    name = "(4) Unbalanced { title (demo";
+                                    type = 5;
+                                }
+                            );
+                        };
+                        type = 4;
+                    };
+                    "Display Identifier" = "C41EABBF-9ADA-4925-A3CE-E4D52313CF04";
+                }
+            );
+        }"#;
+        let st_sec = parse_macos_spaces_fullscreen_state(secondary_fs_raw);
+        assert!(st_sec.any_fullscreen && !st_sec.all_fullscreen);
+        assert_eq!(st_sec.monitors.len(), 2);
+        assert_eq!(st_sec.monitors[1].layout_rect, Some((2560, 0, 2560, 1440)));
+        // Character on Main -> stays visible on Main
+        assert_eq!(
+            decide_fullscreen_action(&two_mons, (1200, 900), &st_sec),
+            FullscreenAction::StayVisible
+        );
+        // Character on Secondary (fullscreen) -> evacuates to Main (index 0)
+        assert_eq!(
+            decide_fullscreen_action(&two_mons, (3200, 900), &st_sec),
+            FullscreenAction::EvacuateToMonitor(0)
+        );
+
+        // 2) Main fullscreen, Secondary normal -> character on Main evacuates to Secondary (index 1)
+        let main_fs_raw = r#"{
+            Monitors = (
+                {
+                    "Current Space" = { ManagedSpaceID = 42; type = 4; };
+                    "Display Identifier" = Main;
+                },
+                {
+                    "Current Space" = { ManagedSpaceID = 1939; type = 0; };
+                    "Display Identifier" = "C41EABBF-9ADA-4925-A3CE-E4D52313CF04";
+                }
+            );
+        }"#;
+        let st_main = parse_macos_spaces_fullscreen_state(main_fs_raw);
+        assert!(st_main.any_fullscreen && !st_main.all_fullscreen);
+        assert_eq!(
+            decide_fullscreen_action(&two_mons, (1200, 900), &st_main),
+            FullscreenAction::EvacuateToMonitor(1)
+        );
+        assert_eq!(
+            decide_fullscreen_action(&two_mons, (3200, 900), &st_main),
+            FullscreenAction::StayVisible
+        );
+
+        // 3) ALL monitors fullscreen -> pause auto-talk & hide
+        let all_fs_raw = r#"{
+            Monitors = (
+                {
+                    "Current Space" = { ManagedSpaceID = 42; type = 4; };
+                    "Display Identifier" = Main;
+                },
+                {
+                    "Current Space" = { ManagedSpaceID = 1972; type = 4; };
+                    "Display Identifier" = "C41EABBF-9ADA-4925-A3CE-E4D52313CF04";
+                }
+            );
+        }"#;
+        let st_all = parse_macos_spaces_fullscreen_state(all_fs_raw);
+        assert!(st_all.any_fullscreen && st_all.all_fullscreen);
+        assert_eq!(
+            decide_fullscreen_action(&two_mons, (1200, 900), &st_all),
+            FullscreenAction::AllFullscreenPause
+        );
+        assert_eq!(
+            decide_fullscreen_action(&two_mons, (3200, 900), &st_all),
+            FullscreenAction::AllFullscreenPause
+        );
+
+        // 4) Single monitor fullscreen -> AllFullscreenPause
+        let one_mon = vec![(0, 0, 2560, 1440)];
+        let st_single = FullscreenMonitorState::from_single_bool(true);
+        assert_eq!(
+            decide_fullscreen_action(&one_mon, (1200, 900), &st_single),
+            FullscreenAction::AllFullscreenPause
+        );
     }
 
     #[test]

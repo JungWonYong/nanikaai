@@ -14,9 +14,10 @@ NanikaAi exposes a local **HTTP JSON API** (`127.0.0.1:9821`) and a classic **SS
 | Voices / TTS | `GET /api/voices` · `POST /api/voice` | `{"tts_engine": "auto", "kero_voice_archetype": "boy"}` |
 | Emotional Narration | `GET/POST /api/narrate` · `POST /api/narrate/kindle` · `POST /api/narrate/stop` | `{"path": "/path/to/novel.epub"}` or `{"direction": "rtl", "max_pages": 50}` |
 | Task Diary (Open Book) | `GET/POST /api/diary` | `{"action": "plan", "title": "Routine", "tasks": ["Step 1", "Step 2"]}` · `{"action": "update", "task_index": 1, "status": "done", "result": "OK"}` · `{"action": "resize", "width": 920, "height": 600}` |
+| Local Knowledge RAG (Offline) | `GET/POST /api/knowledge` | `{"action": "add_folder", "folder": "~/Notes"}` · `{"action": "search", "query": "design notes", "top_k": 5}` · `{"action": "reindex"}` |
 | Settings / Backlog | `GET/POST /api/settings` · `GET /api/backlog` | `{"ui_language": "auto", "router_model": "auto", "coding_model": "auto", "reasoning_model": "auto", "cloud_fallback": "gemini-paid"}` |
 | List skins / providers | `GET /api/skins` · `GET /api/providers` | `curl -s http://127.0.0.1:9821/api/providers` |
-| Local MCP Server (Streamable HTTP) | `GET http://127.0.0.1:9821/mcp` · `POST http://127.0.0.1:9821/mcp` | `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` (`127.0.0.1` only, Origin CSRF guard, 11 tools & 5 `nanikaai://` resources) |
+| Local MCP Server (Streamable HTTP) | `GET http://127.0.0.1:9821/mcp` · `POST http://127.0.0.1:9821/mcp` | `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` (`127.0.0.1` only, Origin CSRF guard, 12 tools & 6 `nanikaai://` resources) |
 | Classic TCP `SSTP/1.4` | `127.0.0.1:9801` | `SEND SSTP/1.4` (`Charset: UTF-8`, `Script: ...`) |
 
 ## Local MCP Server (`POST /mcp`)

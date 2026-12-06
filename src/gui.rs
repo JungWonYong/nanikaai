@@ -3511,7 +3511,7 @@ enum UserEvent {
     },
     RefreshMenus,
     SystemProbeUpdate {
-        fullscreen: bool,
+        fullscreen: crate::accessory_utils::FullscreenMonitorState,
         battery: crate::accessory_utils::BatteryStatus,
     },
     TriggerSmokeStep,
@@ -4103,6 +4103,156 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(resp)
     }
+
+    fn get_knowledge(&self) -> Value {
+        let folders = self.config_store.get().knowledge_folders;
+        let idx = crate::local_rag::get_or_refresh_knowledge_index(&folders, false);
+        json!({
+            "folder_count": idx.stats.folder_count,
+            "folders": folders,
+            "file_count": idx.stats.file_count,
+            "chunk_count": idx.stats.chunk_count,
+            "skipped_secret_chunks": idx.stats.skipped_secret_chunks,
+            "skipped_files": idx.stats.skipped_files,
+            "indexed_files": idx.stats.indexed_files,
+        })
+    }
+
+    fn on_knowledge_action(
+        &self,
+        req: crate::sstp_server::KnowledgeActionReq,
+    ) -> Result<Value, String> {
+        let act = req
+            .action
+            .as_deref()
+            .unwrap_or(if req.query.is_some() {
+                "search"
+            } else if req.folder.is_some() {
+                "add_folder"
+            } else {
+                "status"
+            })
+            .trim()
+            .to_ascii_lowercase();
+
+        match act.as_str() {
+            "status" => Ok(self.get_knowledge()),
+            "reindex" => {
+                let folders = self.config_store.get().knowledge_folders;
+                let idx = crate::local_rag::get_or_refresh_knowledge_index(&folders, true);
+                Ok(json!({
+                    "reindexed": true,
+                    "folder_count": idx.stats.folder_count,
+                    "folders": folders,
+                    "file_count": idx.stats.file_count,
+                    "chunk_count": idx.stats.chunk_count,
+                    "skipped_secret_chunks": idx.stats.skipped_secret_chunks,
+                    "indexed_files": idx.stats.indexed_files,
+                }))
+            }
+            "add_folder" => {
+                let raw = req
+                    .folder
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "folder is required".to_string())?;
+                let canon = crate::local_rag::validate_knowledge_folder(raw)?;
+                let canon_str = canon.to_string_lossy().to_string();
+                let mut folders = self.config_store.get().knowledge_folders;
+                if !folders.contains(&canon_str) {
+                    if folders.len() >= crate::local_rag::MAX_KNOWLEDGE_FOLDERS {
+                        return Err(format!(
+                            "Maximum {} knowledge folders allowed.",
+                            crate::local_rag::MAX_KNOWLEDGE_FOLDERS
+                        ));
+                    }
+                    folders.push(canon_str.clone());
+                    let _ = self.config_store.update(ConfigPatch {
+                        knowledge_folders: Some(folders.clone()),
+                        ..Default::default()
+                    });
+                }
+                let idx = crate::local_rag::get_or_refresh_knowledge_index(&folders, true);
+                Ok(json!({
+                    "added": canon_str,
+                    "folder_count": idx.stats.folder_count,
+                    "folders": folders,
+                    "file_count": idx.stats.file_count,
+                    "chunk_count": idx.stats.chunk_count,
+                    "skipped_secret_chunks": idx.stats.skipped_secret_chunks,
+                    "indexed_files": idx.stats.indexed_files,
+                }))
+            }
+            "remove_folder" => {
+                let raw = req
+                    .folder
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "folder is required".to_string())?;
+                let canon_opt = crate::local_rag::validate_knowledge_folder(raw)
+                    .ok()
+                    .or_else(|| std::fs::canonicalize(raw).ok())
+                    .map(|p| p.to_string_lossy().to_string());
+                let mut folders = self.config_store.get().knowledge_folders;
+                let before = folders.len();
+                folders.retain(|f| f != raw && canon_opt.as_deref() != Some(f.as_str()));
+                let removed = folders.len() < before;
+                let _ = self.config_store.update(ConfigPatch {
+                    knowledge_folders: Some(folders.clone()),
+                    ..Default::default()
+                });
+                let idx = crate::local_rag::get_or_refresh_knowledge_index(&folders, true);
+                Ok(json!({
+                    "removed": removed,
+                    "folder_count": idx.stats.folder_count,
+                    "folders": folders,
+                    "file_count": idx.stats.file_count,
+                    "chunk_count": idx.stats.chunk_count,
+                }))
+            }
+            "clear_folders" => {
+                let _ = self.config_store.update(ConfigPatch {
+                    knowledge_folders: Some(Vec::new()),
+                    ..Default::default()
+                });
+                let _ = crate::local_rag::get_or_refresh_knowledge_index(&[], true);
+                Ok(json!({
+                    "cleared": true,
+                    "folder_count": 0,
+                    "folders": [],
+                    "file_count": 0,
+                    "chunk_count": 0,
+                }))
+            }
+            "search" => {
+                let query = req
+                    .query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "query is required".to_string())?;
+                if query.chars().count() > 300 {
+                    return Err("query exceeds maximum length of 300 characters".to_string());
+                }
+                let top_k = req.top_k.unwrap_or(5).clamp(1, 10);
+                let folders = self.config_store.get().knowledge_folders;
+                let (stats, hits) = crate::local_rag::search_knowledge_folders(&folders, query, top_k);
+                Ok(json!({
+                    "query": query,
+                    "folder_count": stats.folder_count,
+                    "file_count": stats.file_count,
+                    "chunk_count": stats.chunk_count,
+                    "hit_count": hits.len(),
+                    "hits": hits,
+                }))
+            }
+            other => Err(format!(
+                "Invalid knowledge action '{other}': expected status, add_folder, remove_folder, clear_folders, reindex, or search."
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -4243,6 +4393,8 @@ struct AppRuntime {
     initialized: bool,
     characters_hidden_by_user: bool,
     hidden_by_fullscreen: bool,
+    paused_by_all_fullscreen: bool,
+    last_fullscreen_state: crate::accessory_utils::FullscreenMonitorState,
     dock_left_edge: bool,
     pomodoro: crate::accessory_utils::PomodoroTimer,
     backlog: crate::accessory_utils::DialogueBacklog,
@@ -4734,6 +4886,10 @@ impl AppRuntime {
             map.insert(
                 "hidden_by_fullscreen".to_string(),
                 json!(self.hidden_by_fullscreen),
+            );
+            map.insert(
+                "paused_by_all_fullscreen".to_string(),
+                json!(self.paused_by_all_fullscreen),
             );
             map.insert(
                 "on_battery".to_string(),
@@ -5453,19 +5609,40 @@ impl AppRuntime {
         }
     }
 
-    fn move_to_next_monitor_or_edge(&mut self) {
-        let (sak_w, sak_h, sak_full_feet, sak_foot_off, sak_pos) = match self.sakura {
-            Some(ref mut s) => {
-                s.sync_pos_from_window();
-                (
-                    s.win_size.0 as f64,
-                    s.win_size.1 as f64,
-                    s.is_full_feet(),
-                    s.foot_bottom_offset_logical(),
-                    s.logical_pos,
-                )
-            }
-            None => return,
+    fn collect_available_monitor_rects(&self) -> Vec<(i32, i32, u32, u32)> {
+        self.sakura
+            .as_ref()
+            .map(|s| {
+                s.ws.window
+                    .available_monitors()
+                    .map(|m| {
+                        let sc = m.scale_factor().max(1.0);
+                        let p = m.position().to_logical::<i32>(sc);
+                        let sz = m.size().to_logical::<u32>(sc);
+                        (p.x, p.y, sz.width, sz.height)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn move_characters_to_monitor(
+        &mut self,
+        mon_rects: &[(i32, i32, u32, u32)],
+        target_idx: usize,
+        show_feedback: bool,
+    ) -> bool {
+        let Some(&(mx_i, my_i, mw_u, mh_u)) = mon_rects.get(target_idx) else {
+            return false;
+        };
+        let (sak_w, sak_h, sak_full_feet, sak_foot_off) = match self.sakura {
+            Some(ref s) => (
+                s.win_size.0 as f64,
+                s.win_size.1 as f64,
+                s.is_full_feet(),
+                s.foot_bottom_offset_logical(),
+            ),
+            None => return false,
         };
         let (kero_w, kero_h, kero_full_feet, kero_foot_off) = self
             .kero
@@ -5480,22 +5657,126 @@ impl AppRuntime {
             })
             .unwrap_or((200.0, 250.0, true, 8.0));
 
-        let mon_rects: Vec<(i32, i32, u32, u32)> = self
-            .sakura
-            .as_ref()
-            .map(|s| {
-                s.ws.window
-                    .available_monitors()
-                    .map(|m| {
-                        let sc = m.scale_factor().max(1.0);
-                        let p = m.position().to_logical::<i32>(sc);
-                        let sz = m.size().to_logical::<u32>(sc);
-                        (p.x, p.y, sz.width, sz.height)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mx = mx_i as f64;
+        let my = my_i as f64;
+        let mw = mw_u as f64;
+        let mh = mh_u as f64;
+        let sak_x = (mx + mw - sak_w - 28.0).max(mx + 12.0);
+        let sak_floor_y = if sak_full_feet {
+            my + mh - 24.0
+        } else {
+            my + mh - 16.0
+        };
+        let sak_y = (sak_floor_y - sak_h + if sak_full_feet { sak_foot_off } else { 0.0 })
+            .clamp(my + 24.0, (my + mh - sak_h).max(my + 24.0));
+        if let Some(ref mut s) = self.sakura {
+            s.set_logical_pos(sak_x, sak_y);
+        }
+        let kero_x = (sak_x - kero_w - 24.0).max(mx + 12.0);
+        let kero_y = (sak_floor_y - kero_h + if kero_full_feet { kero_foot_off } else { 0.0 })
+            .clamp(my + 24.0, (my + mh - kero_h).max(my + 24.0));
+        if let Some(ref mut k) = self.kero {
+            k.set_logical_pos(kero_x, kero_y);
+        }
+        self.reposition_balloon(Scope::Sakura);
+        self.reposition_balloon(Scope::Kero);
+        if show_feedback {
+            let msg = format!("{}{}", self.ui_strings().status_monitor_moved_prefix, target_idx + 1);
+            self.apply_status_feedback(msg);
+        }
+        true
+    }
 
+    fn apply_fullscreen_monitor_state(&mut self) {
+        let cfg_now = self.config_store.get();
+        if !cfg_now.auto_hide_on_fullscreen {
+            let changed = self.hidden_by_fullscreen || self.paused_by_all_fullscreen;
+            self.hidden_by_fullscreen = false;
+            self.paused_by_all_fullscreen = false;
+            if changed {
+                self.apply_visibility_state();
+            }
+            return;
+        }
+
+        let mon_rects = self.collect_available_monitor_rects();
+        let cur_center = match self.sakura {
+            Some(ref mut s) => {
+                s.sync_pos_from_window();
+                (
+                    (s.logical_pos.0 + s.win_size.0 as f64 * 0.5).round() as i32,
+                    (s.logical_pos.1 + s.win_size.1 as f64 * 0.5).round() as i32,
+                )
+            }
+            None => (0, 0),
+        };
+        let is_dragging = self.sakura.as_ref().is_some_and(|s| s.dragging)
+            || self.kero.as_ref().is_some_and(|k| k.dragging);
+
+        match crate::accessory_utils::decide_fullscreen_action(
+            &mon_rects,
+            cur_center,
+            &self.last_fullscreen_state,
+        ) {
+            crate::accessory_utils::FullscreenAction::StayVisible => {
+                let changed = self.hidden_by_fullscreen || self.paused_by_all_fullscreen;
+                self.hidden_by_fullscreen = false;
+                self.paused_by_all_fullscreen = false;
+                if changed {
+                    self.apply_visibility_state();
+                }
+            }
+            crate::accessory_utils::FullscreenAction::EvacuateToMonitor(target_idx) => {
+                if !is_dragging {
+                    self.move_characters_to_monitor(&mon_rects, target_idx, false);
+                }
+                let changed = self.hidden_by_fullscreen || self.paused_by_all_fullscreen;
+                self.hidden_by_fullscreen = false;
+                self.paused_by_all_fullscreen = false;
+                if changed {
+                    self.apply_visibility_state();
+                }
+            }
+            crate::accessory_utils::FullscreenAction::AllFullscreenPause => {
+                let changed = !self.hidden_by_fullscreen || !self.paused_by_all_fullscreen;
+                self.hidden_by_fullscreen = true;
+                self.paused_by_all_fullscreen = true;
+                self.pending_auto_talk_actions = None;
+                self.auto_talk_last = Instant::now();
+                if changed {
+                    self.apply_visibility_state();
+                }
+            }
+        }
+    }
+
+    fn move_to_next_monitor_or_edge(&mut self) {
+        let (sak_w, sak_h, sak_full_feet, sak_foot_off, sak_pos) = match self.sakura {
+            Some(ref mut s) => {
+                s.sync_pos_from_window();
+                (
+                    s.win_size.0 as f64,
+                    s.win_size.1 as f64,
+                    s.is_full_feet(),
+                    s.foot_bottom_offset_logical(),
+                    s.logical_pos,
+                )
+            }
+            None => return,
+        };
+        let (kero_h, kero_full_feet, kero_foot_off) = self
+            .kero
+            .as_ref()
+            .map(|k| {
+                (
+                    k.win_size.1 as f64,
+                    k.is_full_feet(),
+                    k.foot_bottom_offset_logical(),
+                )
+            })
+            .unwrap_or((250.0, true, 8.0));
+
+        let mon_rects = self.collect_available_monitor_rects();
         let cur_center = (
             (sak_pos.0 + sak_w * 0.5).round() as i32,
             (sak_pos.1 + sak_h * 0.5).round() as i32,
@@ -5503,32 +5784,7 @@ impl AppRuntime {
         if let Some(next_idx) =
             crate::accessory_utils::select_next_monitor_index(&mon_rects, cur_center)
         {
-            let (mx, my, mw, mh) = mon_rects[next_idx];
-            let mx = mx as f64;
-            let my = my as f64;
-            let mw = mw as f64;
-            let mh = mh as f64;
-            let sak_x = (mx + mw - sak_w - 28.0).max(mx + 12.0);
-            let sak_floor_y = if sak_full_feet {
-                my + mh - 24.0
-            } else {
-                my + mh - 16.0
-            };
-            let sak_y = (sak_floor_y - sak_h + if sak_full_feet { sak_foot_off } else { 0.0 })
-                .clamp(my + 24.0, (my + mh - sak_h).max(my + 24.0));
-            if let Some(ref mut s) = self.sakura {
-                s.set_logical_pos(sak_x, sak_y);
-            }
-            let kero_x = (sak_x - kero_w - 24.0).max(mx + 12.0);
-            let kero_y = (sak_floor_y - kero_h + if kero_full_feet { kero_foot_off } else { 0.0 })
-                .clamp(my + 24.0, (my + mh - kero_h).max(my + 24.0));
-            if let Some(ref mut k) = self.kero {
-                k.set_logical_pos(kero_x, kero_y);
-            }
-            self.reposition_balloon(Scope::Sakura);
-            self.reposition_balloon(Scope::Kero);
-            let msg = format!("{}{}", self.ui_strings().status_monitor_moved_prefix, next_idx + 1);
-            self.apply_status_feedback(msg);
+            self.move_characters_to_monitor(&mon_rects, next_idx, true);
             return;
         }
 
@@ -5876,10 +6132,7 @@ impl AppRuntime {
                     auto_hide_on_fullscreen: Some(next),
                     ..Default::default()
                 });
-                if !next {
-                    self.hidden_by_fullscreen = false;
-                }
-                self.apply_visibility_state();
+                self.apply_fullscreen_monitor_state();
             }
             SettingsAction::ToggleHideCharacters => {
                 self.characters_hidden_by_user = !self.characters_hidden_by_user;
@@ -11109,7 +11362,7 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
             let probe_proxy = self.proxy.clone();
             let probe_store = self.config_store.clone();
             std::thread::spawn(move || {
-                let mut last_fs: Option<bool> = None;
+                let mut last_fs: Option<crate::accessory_utils::FullscreenMonitorState> = None;
                 let mut last_batt: Option<crate::accessory_utils::BatteryStatus> = None;
                 let mut last_batt_poll = Instant::now() - Duration::from_secs(120);
                 let sleep_step = if cfg!(target_os = "windows") {
@@ -11120,17 +11373,17 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 loop {
                     let fs_enabled = probe_store.get().auto_hide_on_fullscreen;
                     let fs_now = if fs_enabled {
-                        crate::accessory_utils::probe_fullscreen_app_active()
+                        crate::accessory_utils::probe_fullscreen_monitor_state()
                     } else {
-                        false
+                        crate::accessory_utils::FullscreenMonitorState::default()
                     };
                     let mut batt_now = last_batt.clone().unwrap_or_default();
                     if last_batt_poll.elapsed() >= Duration::from_secs(60) {
                         batt_now = crate::accessory_utils::probe_battery_status();
                         last_batt_poll = Instant::now();
                     }
-                    if last_fs != Some(fs_now) || last_batt.as_ref() != Some(&batt_now) {
-                        last_fs = Some(fs_now);
+                    if last_fs.as_ref() != Some(&fs_now) || last_batt.as_ref() != Some(&batt_now) {
+                        last_fs = Some(fs_now.clone());
                         last_batt = Some(batt_now.clone());
                         if probe_proxy
                             .send_event(UserEvent::SystemProbeUpdate {
@@ -11409,11 +11662,13 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 }
                 if !updated_cfg.auto_hide_on_fullscreen {
                     self.hidden_by_fullscreen = false;
+                    self.paused_by_all_fullscreen = false;
                 }
                 if updated_autotalk {
                     self.auto_talk_last = Instant::now();
                 }
                 self.apply_live_settings();
+                self.apply_fullscreen_monitor_state();
                 self.apply_visibility_state();
                 self.redraw_settings_panel();
                 self.redraw_communicate_if_visible();
@@ -11422,11 +11677,8 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
             }
             UserEvent::SystemProbeUpdate { fullscreen, battery } => {
                 let cfg_now = self.config_store.get();
-                let target_fs_hide = cfg_now.auto_hide_on_fullscreen && fullscreen;
-                if self.hidden_by_fullscreen != target_fs_hide {
-                    self.hidden_by_fullscreen = target_fs_hide;
-                    self.apply_visibility_state();
-                }
+                self.last_fullscreen_state = fullscreen;
+                self.apply_fullscreen_monitor_state();
                 self.battery_status = battery.clone();
                 if !battery.on_battery {
                     self.low_battery_notified = false;
@@ -11436,6 +11688,7 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                             self.low_battery_notified = true;
                             if !cfg_now.quiet_mode
                                 && !self.characters_effectively_hidden()
+                                && !self.paused_by_all_fullscreen
                                 && !self.pomodoro.is_focusing()
                             {
                                 let script = crate::accessory_utils::build_low_battery_script(
@@ -11889,13 +12142,13 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
         let menu_open = self.menu.as_ref().is_some_and(|m| m.visible);
         let communicate_open = self.communicate.as_ref().is_some_and(|c| c.visible);
         let narration_active = crate::narrator::is_narration_active();
-        if narration_active {
+        if narration_active || self.paused_by_all_fullscreen {
             self.auto_talk_last = Instant::now();
             self.pending_auto_talk_actions = None;
         }
         let suppress_interruptions = should_suppress_interruptions_full(
             cfg_now.quiet_mode,
-            eff_hidden,
+            eff_hidden || self.paused_by_all_fullscreen,
             self.pomodoro.is_focusing(),
             menu_open,
             communicate_open,
@@ -12141,6 +12394,8 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
         initialized: false,
         characters_hidden_by_user: false,
         hidden_by_fullscreen: false,
+        paused_by_all_fullscreen: false,
+        last_fullscreen_state: crate::accessory_utils::FullscreenMonitorState::default(),
         dock_left_edge: false,
         pomodoro: crate::accessory_utils::PomodoroTimer::new(cfg.pomodoro_preset_idx),
         backlog: crate::accessory_utils::DialogueBacklog::default(),

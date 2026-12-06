@@ -588,6 +588,8 @@ pub struct AgentConfig {
     pub ghost_profiles: BTreeMap<String, ShellGhostProfile>,
     #[serde(default)]
     pub reminders: Vec<ReminderItem>,
+    #[serde(default)]
+    pub knowledge_folders: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -660,6 +662,7 @@ impl Default for AgentConfig {
             memories: Vec::new(),
             ghost_profiles: BTreeMap::new(),
             reminders: Vec::new(),
+            knowledge_folders: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -718,6 +721,7 @@ pub struct ConfigPatch {
     pub calendar_prep_mins: Option<u32>,
     pub calendar_remind_mins: Option<u32>,
     pub calendar_briefing_interval_mins: Option<u32>,
+    pub knowledge_folders: Option<Vec<String>>,
     pub macos_accept_first_mouse: Option<bool>,
     pub macos_window_shadow: Option<bool>,
     pub macos_show_in_dock: Option<bool>,
@@ -1020,6 +1024,19 @@ impl ConfigStore {
                 .filter(|s| !s.is_empty())
                 .take(8)
                 .collect();
+        }
+        if let Some(v) = patch.knowledge_folders {
+            let mut deduped = Vec::new();
+            for item in v {
+                let t = item.trim().to_string();
+                if !t.is_empty() && !deduped.contains(&t) {
+                    deduped.push(t);
+                    if deduped.len() >= crate::local_rag::MAX_KNOWLEDGE_FOLDERS {
+                        break;
+                    }
+                }
+            }
+            guard.knowledge_folders = deduped;
         }
         if let Some(v) = patch.calendar_home_location {
             guard.calendar_home_location = v.trim().chars().take(120).collect();
