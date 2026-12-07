@@ -81,12 +81,17 @@ pub trait ServerBackend: Send + Sync + 'static {
     }
     fn get_diary(&self) -> Value {
         let d = crate::task_diary::current_diary();
+        let (hist_pos, hist_total) = crate::task_diary::diary_history_position();
         json!({
             "title": d.title,
             "updated_at": d.updated_at,
             "progress": d.progress_bar(),
             "completed": d.completed_count(),
             "total": d.tasks.len(),
+            "selected_task": d.selected_task,
+            "history_position": hist_pos,
+            "history_count": hist_total,
+            "markdown": crate::task_diary::format_diary_markdown(&d),
             "tasks": d.tasks,
         })
     }
@@ -172,6 +177,8 @@ pub struct DiaryActionReq {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    #[serde(default)]
+    pub history_index: Option<usize>,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]

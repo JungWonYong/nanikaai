@@ -268,6 +268,28 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "nanikaai_diary_export_markdown",
+            "description": "Export the current (or a historical 0-based `history_index`) Task Diary as GitHub-Flavored Markdown with progress bar and full task results.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "history_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 19,
+                        "description": "Optional 0-based history index (0 = latest)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "nanikaai_memo_list",
             "description": "List all saved quick sticky memos.",
             "annotations": {
@@ -757,6 +779,37 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
             match backend.on_diary_action(req) {
                 Ok(val) => Ok(tool_ok("Cleared Task Diary.", val)),
                 Err(e) => Ok(tool_err(e)),
+            }
+        }
+        "nanikaai_diary_export_markdown" => {
+            let hist_idx = args
+                .get("history_index")
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).min(crate::task_diary::MAX_DIARY_HISTORY - 1));
+            let req = DiaryActionReq {
+                action: Some("export_markdown".to_string()),
+                history_index: hist_idx,
+                ..Default::default()
+            };
+            match backend.on_diary_action(req) {
+                Ok(val) => {
+                    let md = val
+                        .get("markdown")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Ok(tool_ok(md, val))
+                }
+                Err(_) => {
+                    // Fallback to read-only current diary snapshot if backend uses default trait impl
+                    let d = backend.get_diary();
+                    let md = d
+                        .get("markdown")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Ok(tool_ok(md, d))
+                }
             }
         }
         "nanikaai_memo_list" => {

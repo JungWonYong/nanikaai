@@ -3296,6 +3296,7 @@ struct DiaryWindowState {
     resize_start_size: (u32, u32),
     last_resize_redraw: Instant,
     last_local_cursor: Option<(f64, f64)>,
+    md_copied_until: Option<Instant>,
     last_render_bmp: RgbaBitmap,
 }
 
@@ -3314,8 +3315,21 @@ impl DiaryWindowState {
             .window
             .request_inner_size(LogicalSize::new(lw, lh));
         let scale = self.ws.window.scale_factor().clamp(1.0, 3.0) as f32;
-        let canvas =
-            crate::task_diary::render_diary_canvas_sized(diary, text_renderer, lw, lh, scale, lang);
+        let (hist_pos, hist_total) = crate::task_diary::diary_history_position();
+        let md_copied = self
+            .md_copied_until
+            .is_some_and(|until| Instant::now() < until);
+        let canvas = crate::task_diary::render_diary_canvas_with_state(
+            diary,
+            text_renderer,
+            lw,
+            lh,
+            scale,
+            lang,
+            hist_pos,
+            hist_total,
+            md_copied,
+        );
         let phys = PhysicalSize::new(canvas.width.max(1), canvas.height.max(1));
         self.ws.resize(gpu, phys);
         self.ws.upload_rgba(gpu, &canvas);
@@ -4077,6 +4091,43 @@ impl ServerBackend for GuiServerBackend {
             }
             "clear" => {
                 crate::task_diary::clear_diary();
+            }
+            "history" => {
+                let hist = crate::task_diary::diary_history_snapshot();
+                let (pos, total) = crate::task_diary::diary_history_position();
+                return Ok(json!({
+                    "history_position": pos,
+                    "history_count": total,
+                    "history": hist,
+                }));
+            }
+            "select_history" => {
+                let idx = req
+                    .history_index
+                    .ok_or_else(|| "history_index is required".to_string())?;
+                if crate::task_diary::select_diary_history(idx).is_none() {
+                    return Err(format!("history_index {idx} out of range"));
+                }
+            }
+            "select_task" => {
+                crate::task_diary::select_diary_task(req.task_index);
+            }
+            "export_markdown" => {
+                let target = if let Some(idx) = req.history_index {
+                    crate::task_diary::diary_history_snapshot()
+                        .get(idx)
+                        .cloned()
+                        .ok_or_else(|| format!("history_index {idx} out of range"))?
+                } else {
+                    crate::task_diary::current_diary()
+                };
+                let md = crate::task_diary::format_diary_markdown(&target);
+                return Ok(json!({
+                    "title": target.title,
+                    "updated_at": target.updated_at,
+                    "progress": target.progress_bar(),
+                    "markdown": md,
+                }));
             }
             "update" => {
                 let idx = req.task_index.unwrap_or(1);
@@ -8770,23 +8821,49 @@ impl AppRuntime {
             Some(UiWindowTarget::Diary) => {
                 let mut drag_pos: Option<(f64, f64)> = None;
                 let mut need_resize_redraw = false;
+                let mut expired_md_redraw = false;
                 if let Some(ref mut dw) = self.diary {
+                    if dw
+                        .md_copied_until
+                        .is_some_and(|until| Instant::now() >= until)
+                    {
+                        dw.md_copied_until = None;
+                        expired_md_redraw = true;
+                    }
                     dw.last_local_cursor = Some(local);
                     let (gx_r, gy_r, gw_r, gh_r) =
                         crate::task_diary::diary_resize_grip_rect(dw.win_size.0, dw.win_size.1);
                     let (cx, cy, cw, ch) =
                         crate::task_diary::diary_close_rect(dw.win_size.0, dw.win_size.1);
-                    let in_grip = local.0 >= gx_r as f64
-                        && local.0 <= (gx_r + gw_r) as f64
-                        && local.1 >= gy_r as f64
-                        && local.1 <= (gy_r + gh_r) as f64;
-                    let in_close = local.0 >= cx as f64
-                        && local.0 <= (cx + cw) as f64
-                        && local.1 >= cy as f64
-                        && local.1 <= (cy + ch) as f64;
+                    let (mx, my, mw, mh) =
+                        crate::task_diary::diary_md_copy_rect(dw.win_size.0, dw.win_size.1);
+                    let (px, py, pw, ph) =
+                        crate::task_diary::diary_hist_prev_rect(dw.win_size.0, dw.win_size.1);
+                    let (nx, ny, nw, nh) =
+                        crate::task_diary::diary_hist_next_rect(dw.win_size.0, dw.win_size.1);
+                    let hit = |r: (f32, f32, f32, f32)| -> bool {
+                        local.0 >= r.0 as f64
+                            && local.0 <= (r.0 + r.2) as f64
+                            && local.1 >= r.1 as f64
+                            && local.1 <= (r.1 + r.3) as f64
+                    };
+                    let in_grip = hit((gx_r, gy_r, gw_r, gh_r));
+                    let in_btn = hit((cx, cy, cw, ch))
+                        || hit((mx, my, mw, mh))
+                        || hit((px, py, pw, ph))
+                        || hit((nx, ny, nw, nh));
+                    let task_n = crate::task_diary::current_diary().tasks.len();
+                    let in_row = crate::task_diary::diary_left_row_at_point(
+                        dw.win_size.0,
+                        dw.win_size.1,
+                        local.0,
+                        local.1,
+                        task_n,
+                    )
+                    .is_some();
                     dw.ws.window.set_cursor(if dw.resizing_corner || in_grip {
                         CursorIcon::NwseResize
-                    } else if in_close {
+                    } else if in_btn || in_row {
                         CursorIcon::Pointer
                     } else {
                         CursorIcon::Default
@@ -8829,7 +8906,7 @@ impl AppRuntime {
                         }
                     }
                 }
-                if need_resize_redraw {
+                if need_resize_redraw || expired_md_redraw {
                     self.redraw_diary_window();
                 } else if let (Some((px, py)), Some(ref dw)) = (drag_pos, &self.diary) {
                     dw.ws.window.set_outer_position(LogicalPosition::new(px, py));
@@ -9441,28 +9518,59 @@ impl AppRuntime {
             Some(UiWindowTarget::Diary) if button == MouseButton::Left => {
                 if state == ElementState::Pressed {
                     let mut should_close = false;
+                    let mut copied_md = false;
+                    let mut hist_delta: Option<isize> = None;
+                    let mut clicked_row: Option<usize> = None;
                     if let Some(ref mut dw) = self.diary {
                         if let Some((lx, ly)) = dw.last_local_cursor {
-                            let (cx, cy, cw, ch) = crate::task_diary::diary_close_rect(
+                            let hit = |r: (f32, f32, f32, f32)| -> bool {
+                                lx >= r.0 as f64
+                                    && lx <= (r.0 + r.2) as f64
+                                    && ly >= r.1 as f64
+                                    && ly <= (r.1 + r.3) as f64
+                            };
+                            let close_r =
+                                crate::task_diary::diary_close_rect(dw.win_size.0, dw.win_size.1);
+                            let grip_r = crate::task_diary::diary_resize_grip_rect(
                                 dw.win_size.0,
                                 dw.win_size.1,
                             );
-                            let (gx_r, gy_r, gw_r, gh_r) =
-                                crate::task_diary::diary_resize_grip_rect(
-                                    dw.win_size.0,
-                                    dw.win_size.1,
-                                );
-                            if lx >= cx as f64
-                                && lx <= (cx + cw) as f64
-                                && ly >= cy as f64
-                                && ly <= (cy + ch) as f64
-                            {
+                            let md_r =
+                                crate::task_diary::diary_md_copy_rect(dw.win_size.0, dw.win_size.1);
+                            let prev_r = crate::task_diary::diary_hist_prev_rect(
+                                dw.win_size.0,
+                                dw.win_size.1,
+                            );
+                            let next_r = crate::task_diary::diary_hist_next_rect(
+                                dw.win_size.0,
+                                dw.win_size.1,
+                            );
+                            let task_n = crate::task_diary::current_diary().tasks.len();
+                            if hit(close_r) {
                                 should_close = true;
-                            } else if lx >= gx_r as f64
-                                && lx <= (gx_r + gw_r) as f64
-                                && ly >= gy_r as f64
-                                && ly <= (gy_r + gh_r) as f64
-                            {
+                            } else if hit(md_r) {
+                                let md = crate::task_diary::format_diary_markdown(
+                                    &crate::task_diary::current_diary(),
+                                );
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_text(md);
+                                }
+                                dw.md_copied_until =
+                                    Some(Instant::now() + Duration::from_secs(2));
+                                copied_md = true;
+                            } else if hit(prev_r) {
+                                hist_delta = Some(1);
+                            } else if hit(next_r) {
+                                hist_delta = Some(-1);
+                            } else if let Some(row_idx) = crate::task_diary::diary_left_row_at_point(
+                                dw.win_size.0,
+                                dw.win_size.1,
+                                lx,
+                                ly,
+                                task_n,
+                            ) {
+                                clicked_row = Some(row_idx);
+                            } else if hit(grip_r) {
                                 dw.resizing_corner = true;
                                 dw.dragging_header = false;
                                 dw.resize_start_size = dw.win_size;
@@ -9501,6 +9609,18 @@ impl AppRuntime {
                     }
                     if should_close {
                         self.hide_diary_window();
+                    } else if let Some(d) = hist_delta {
+                        if crate::task_diary::step_diary_history(d).is_none() {
+                            // Boundary reached; no-op
+                        }
+                    } else if let Some(row_idx) = clicked_row {
+                        let _ = crate::task_diary::select_diary_task(Some(row_idx));
+                    } else if copied_md {
+                        let lang = self.effective_ui_lang();
+                        let cur = crate::task_diary::current_diary();
+                        if let (Some(ref gpu), Some(ref mut dw)) = (&self.gpu, &mut self.diary) {
+                            dw.redraw(&cur, &mut self.text_renderer, gpu, lang);
+                        }
                     }
                 } else if state == ElementState::Released {
                     let mut saved_size: Option<(u32, u32)> = None;
@@ -11292,6 +11412,7 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 resize_start_size: (init_diary_w, init_diary_h),
                 last_resize_redraw: Instant::now(),
                 last_local_cursor: None,
+                md_copied_until: None,
                 last_render_bmp: RgbaBitmap::new_transparent(16, 16),
             });
         }
@@ -12343,6 +12464,7 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
         let _ = interim_proxy.send_event(UserEvent::PlayActionsNoBacklog(actions));
     }));
     let diary_proxy = proxy.clone();
+    crate::task_diary::set_diary_storage_dir(config_store.config_dir.clone());
     crate::task_diary::set_diary_change_callback(Arc::new(move |open| {
         let _ = diary_proxy.send_event(UserEvent::DiaryUpdated { open, close: false });
     }));

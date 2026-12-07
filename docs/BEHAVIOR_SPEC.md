@@ -1,7 +1,7 @@
 # 何か藍 (`NanikaAi`) — 現行動作仕様および自動検証基準 (`BEHAVIOR_SPEC`)
 
-- **Document Version**: `v1.20.0`
-- **Target Software**: `nanikaai` `v0.1.14+`
+- **Document Version**: `v1.21.0`
+- **Target Software**: `nanikaai` `v0.1.15+`
 - **Purpose**: テスト実行前の機密・個人情報・AI指示配置境界検査（Phase 0）、改修後の自動動作確認テスト（`cargo test` / `--smoke-test` / 静的監査）における合否基準、変更内容に応じた検証ティアおよび結果報告様式を定義する。
 
 ---
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 現行動作仕様および判定基準一覧（53 項目）
+## 2. 現行動作仕様および判定基準一覧（54 項目）
 
 | 仕様 ID | 領域 | 期待される現行動作（仕様） | 合格基準（パス条件） | 検証手段 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -50,7 +50,7 @@
 | `SPEC-SRV-02` | HTTP 操作 API | `POST /api/speak`・`/api/chat`・`/api/event`・`/api/skin`・`/api/provider`・`/api/voice`・`/api/settings`・`/api/memos`・`/api/calendar` を処理する | 正常ペイロードで `200 OK`、必須項目欠落や不正値（空 `script`/`message`/`provider`、不正 `tts_engine`/`install_aivm_uuid`/`uninstall_aivm_uuid`、範囲外/非有限の透明度・拡大率・話速・抑揚、SSRF 対象 ICS URL）で `400 Bad Request` を返すこと | `behavior_spec` |
 | `SPEC-SRV-03` | SSTP 互換 | HTTP `/sstp` および生 TCP `SSTP/1.4` 要求を受理する | HTTP `/sstp` が `200 OK`＋`X-Actions`、TCP `SSTP/1.4` が `200 OK`＋`Charset: UTF-8` を返し、空 `Script` に `400 Bad Request` を返すこと | `behavior_spec` / `--smoke-test` |
 | `SPEC-SRV-04` | 自動監査・保守 | 個人パス・機密・未処理マーカーをリポジトリへ混入させない | 追跡対象ファイルに未処理の作業待ち・仮置き注記やローカル個人パスが `0` 件であること | `verify_behavior.py` |
-| `SPEC-SRV-05` | ローカル MCP サーバー | `127.0.0.1` 限定で Streamable HTTP JSON-RPC 2.0 MCP サーバー（`GET /mcp` 発見・接続設定スニペット、`POST /mcp` `initialize`/`notifications/initialized`/`ping`/`tools/list`/`tools/call`/`resources/list`/`resources/read`）を提供し、外部 AI エージェントから発話・見開きタスクダイアリー・付箋メモ・感情朗読・オフライン知識庫検索・状態/履歴/予定参照を安全に実行できること | 外部 `Origin` が `403 Forbidden` で遮断され、ループバック接続で 12 ツール・6 リソースが 3 秒以内 SLA で動作し、`nanikaai_speak` の平文タグ注入防止・`nanikaai_memo_add` の機密遮断・`nanikaai_narrate` の `.env`/秘密パス遮断・`api_key`/`ics_urls` 非露出・`>128 KiB` ペイロード `413` 拒否が全件 PASS すること | `behavior_spec` (`spec_srv_05_local_mcp_streamable_http_server_and_guardrails`) / unit tests |
+| `SPEC-SRV-05` | ローカル MCP サーバー | `127.0.0.1` 限定で Streamable HTTP JSON-RPC 2.0 MCP サーバー（`GET /mcp` 発見・接続設定スニペット、`POST /mcp` `initialize`/`notifications/initialized`/`ping`/`tools/list`/`tools/call`/`resources/list`/`resources/read`）を提供し、外部 AI エージェントから発話・見開きタスクダイアリー（計画/更新/クリア/Markdown 出力）・付箋メモ・感情朗読・オフライン知識庫検索・状態/履歴/予定参照を安全に実行できること | 外部 `Origin` が `403 Forbidden` で遮断され、ループバック接続で 13 ツール・6 リソースが 3 秒以内 SLA で動作し、`nanikaai_speak` の平文タグ注入防止・`nanikaai_memo_add` の機密遮断・`nanikaai_narrate` の `.env`/秘密パス遮断・`api_key`/`ics_urls` 非露出・`>128 KiB` ペイロード `413` 拒否が全件 PASS すること | `behavior_spec` (`spec_srv_05_local_mcp_streamable_http_server_and_guardrails`) / unit tests |
 | `SPEC-SEC-01` | 事前機密検査 | テスト・ビルド・リモート転送前に個人情報・APIキー・認証情報・秘密鍵の混入を遮断する | Phase 0 が全対象ファイルおよび Git 履歴（全コミットの Author/Committer メールおよび直近10コミット差分の個人パス・APIキー・秘密鍵・非公開 ICS URL）から混入 `0` 件を確認し、合成秘密・PII サンプルをテスト前停止（Exit Code `!= 0`）で遮断すること | `verify_behavior.py` Phase 0 / `behavior_spec` |
 | `SPEC-SEC-02` | AI指示境界 | AI への指示は現行憲法・指定設定パスのみに限定し、他経路コード・外部入力をデータとして隔離する | 未承認のリポジトリ内 AI 指示・フック・ビルド実行ファイルが `0` 件であり、`AgentEngine` が外部イベント・ツール出力・長期記憶を `<untrusted_data>` で隔離しスキンメタデータ改行/タグを無害化すること | `verify_behavior.py` Phase 0 / `behavior_spec` |
 | `SPEC-OS-01` | マルチ OS 実機互換 | macOS / Linux / Windows の各実機環境で動作検証可能であること | ローカル（macOS）に加え、Linux 実機での `cargo test`＋`--smoke-test`、および Windows 実機での配布バイナリ `--smoke-test`（`[SMOKE PASS] unsafe=0`）が通過すること | `verify_behavior.py --remote-linux/--remote-win` / CI |
@@ -76,6 +76,7 @@
 | `SPEC-COMP-07` | AivisSpeech 感情朗読（TXT / MD / EPUB / ブラウザ Kindle 自動めくり・雑談抑止・即時停止） | `.epub`・`.txt`・`.md` およびブラウザ上のログイン済み Kindle Cloud Reader（`https://read.amazon.*` 限定・未ログイン時は認証を迂回せずログイン案内）を 7 感情＋発話種別へ解析し、優先ナレーター（`まい`→`天深シノ`→`小夜/SAYO`→`みちのくあいり`）で AivisSpeech 朗読しつつ `\0` 表情・字幕・ページ送り（縦書き `←` / 横書き `→`）・朗読中雑談/時報抑止・`GET/POST /api/narrate`・`/api/narrate/kindle`・即時停止を制御できること | `normalize_xhtml_block_for_tts`、合成 EPUB 抽出＆`.env` 拒否、7 感情判定、`resolve_emotional_speaker`、模擬 AivisSpeech 合成、`should_suppress_interruptions_full(..., true) == true`、`validate_kindle_url`（非 `read.amazon.*` 遮断）、`classify_kindle_tab_url`（`/ap/signin` 検知）、`clean_kindle_ocr_text` が全件 PASS すること | `behavior_spec` (`spec_comp_07_aivis_emotional_narration_epub_text_and_prosody`) |
 | `SPEC-ACC-06` | マルチカレンダー移動時間出発通知＆チャット画像添付 | Google・OS 標準（macOS Calendar / Windows Outlook / Linux）・Apple iCloud/iCal (`webcal://`)・Yahoo! Japan・Yahoo・ローカル `.ics` を統合同期し、移動要否（オンライン会議除外）と移動時間＋準備時間を逆算した出発前通知・定期リマインド・`GET/POST /api/calendar`・AI ツール `list_upcoming_events` を提供し、さらにチャット欄の `[🖼]` ボタンおよび画像 D&D で PNG/JPG/BMP を安全縮小・Base64 化して Ollama / Gemini / OpenAI / Claude へ送信できること | `webcal://`→`https://` 正規化・SSRF 遮断、各プロバイダ識別、OS 標準 TSV / ICS 解析、出発前通知重複抑止、`load_image_attachment` の縮小・Base64 化・機密パス拒否が通過すること | `unit tests` / `behavior_spec` |
 | `SPEC-ACC-07` | 見開き紙ダイアリー型タスク進捗ウィンドウ（左: 一覧＆進捗バー / 右: 実行結果） | 複数タスク（2件以上）実行時に見開きノートイラスト調ウィンドウ（罫線・背表紙影・しおり付き）を自動表示し、左ページにチェックボックス（`[ ]`/`[▶]`/`[✓]`/`[✗]`）と `□`→`■` 文字進捗バー、右ページに各タスク実行結果を表示すること。AI ツール（`diary_plan`/`diary_update`）・マルチツール自動ミラー・右クリックメニュー・`GET/POST /api/diary` から操作可能であること | `format_progress_bar` の `□`→`■` 比率、`diary_plan`/`diary_update` ツール実行、見開きキャンバス描画（`720x470`, 不透明 `> 250,000 px`）が全件 PASS すること | `behavior_spec` (`spec_acc_07_illustrated_open_book_task_diary_rendering_and_tools`) |
+| `SPEC-ACC-08` | 見開きタスクダイアリー履歴永続化・行クリック詳細フォーカス・Markdown コピー強化 | 直近 20 件のタスク実行履歴を `~/.nanikaai/diary_history.json` へアトミック永続化し、右ページ上部の `[◀]` `1/N` `[▶]` 履歴切替と `[MD]` ワンクリック Markdown コピー（`[✓MD]` フィードバック付き）、左ページタスク行クリックによる選択ハイライト＋右ページ下部詳細カード（複数行折り返し全文表示）、`POST /api/diary`（`history`/`select_history`/`select_task`/`export_markdown`）および MCP `nanikaai_diary_export_markdown` を提供すること | 20 件上限永続化、`step_diary_history`/`select_diary_task`・左ページ行ヒット判定、最小幅 `520px` 含むツールバー非重畳配置、詳細カード付き描画（不透明 `> 250,000 px`）、GFM Markdown 整形、HTTP `/api/diary`・MCP `nanikaai_diary_export_markdown` が全件 PASS すること | `behavior_spec` (`spec_acc_08_diary_history_row_focus_and_markdown_export`) / unit tests |
 
 ---
 

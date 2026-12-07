@@ -4408,8 +4408,11 @@ fn spec_comp_07_aivis_emotional_narration_epub_text_and_prosody() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+static DIARY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn spec_acc_07_illustrated_open_book_task_diary_rendering_and_tools() {
+    let _diary_guard = DIARY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use nanikaai::builtin_tools::{tools_schema, BuiltinToolRunner};
     use nanikaai::config_store::{ConfigPatch, ConfigStore};
     use nanikaai::gui::TextRenderer;
@@ -4507,6 +4510,7 @@ fn spec_acc_07_illustrated_open_book_task_diary_rendering_and_tools() {
 
 #[test]
 fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
+    let _diary_guard = DIARY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use nanikaai::mcp_server::{MAX_MCP_BODY_BYTES, MCP_PROTOCOL_VERSION};
     use nanikaai::sstp_server::{DiaryActionReq, MemoActionReq, NarrateReq};
     use nanikaai::task_diary::{clear_diary, current_diary, plan_diary_tasks, update_diary_task, DiaryTaskStatus};
@@ -4689,7 +4693,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 12);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 13);
     assert_eq!(disc["resource_count"], 6);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
@@ -4759,6 +4763,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         "nanikaai_diary_plan",
         "nanikaai_diary_update",
         "nanikaai_diary_clear",
+        "nanikaai_diary_export_markdown",
         "nanikaai_memo_list",
         "nanikaai_memo_add",
         "nanikaai_memo_toggle",
@@ -5295,5 +5300,225 @@ fn spec_ai_08_local_rag_bm25_cjk_citations_and_security_boundaries() {
     );
 
     handle.stop();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_acc_08_diary_history_row_focus_and_markdown_export() {
+    let _diary_guard = DIARY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use nanikaai::gui::TextRenderer;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::sstp_server::DiaryActionReq;
+    use nanikaai::task_diary::{
+        clear_diary, current_diary, diary_hist_next_rect, diary_hist_prev_rect,
+        diary_history_position, diary_history_snapshot, diary_left_row_at_point,
+        diary_md_copy_rect, format_diary_markdown, load_diary_history_from, plan_diary_tasks,
+        render_diary_canvas_with_state, save_diary_history_to, select_diary_history,
+        select_diary_task, step_diary_history, update_diary_task, DiaryTask, DiaryTaskStatus,
+        TaskDiary, DIARY_LOGICAL_H, DIARY_LOGICAL_W, MAX_DIARY_HISTORY,
+    };
+
+    // 1. Atomic history persistence & MAX_DIARY_HISTORY (20) cap in isolated temp dir
+    let tmp = fresh_temp_dir("spec_acc_08");
+    let mut batch = Vec::new();
+    for i in 0..24 {
+        batch.push(TaskDiary {
+            title: format!("Sprint #{i}"),
+            updated_at: "2026-12-08 01:05".to_string(),
+            tasks: vec![DiaryTask {
+                index: 1,
+                title: format!("Task {i}"),
+                status: DiaryTaskStatus::Done,
+                result: format!("Verified build #{i}"),
+            }],
+            selected_task: None,
+        });
+    }
+    save_diary_history_to(&tmp, &batch).expect("save diary history");
+    let loaded = load_diary_history_from(&tmp);
+    assert_eq!(loaded.len(), MAX_DIARY_HISTORY);
+    assert_eq!(loaded[0].title, "Sprint #0");
+
+    // 2. Runtime plan -> archive -> step_diary_history -> select_diary_task toggle
+    let _ = clear_diary();
+    let _ = plan_diary_tasks("First Run", &["Step A".to_string(), "Step B".to_string()]);
+    let _ = update_diary_task(1, DiaryTaskStatus::Done, "Step A passed", None);
+    let _ = plan_diary_tasks(
+        "Second Run",
+        &[
+            "Check warnings".to_string(),
+            "Run full test suite".to_string(),
+        ],
+    );
+    let _ = update_diary_task(
+        1,
+        DiaryTaskStatus::Done,
+        "cargo check --tests 警告 0 件・Phase 0 セキュリティ検査 PASS（個人情報・秘密鍵 0 件）",
+        None,
+    );
+    let (pos, tot) = diary_history_position();
+    assert_eq!(pos, 1);
+    assert!(tot >= 2);
+
+    let older = step_diary_history(1).expect("step to older");
+    assert_eq!(older.title, "First Run");
+    let newer = step_diary_history(-1).expect("step back to latest");
+    assert_eq!(newer.title, "Second Run");
+
+    // Row click hit-test + select/toggle focus
+    let hit = diary_left_row_at_point(DIARY_LOGICAL_W, DIARY_LOGICAL_H, 120.0, 102.0, 2);
+    assert_eq!(hit, Some(1));
+    let focused = select_diary_task(hit);
+    assert_eq!(focused.selected_task, Some(1));
+
+    // Toolbar button geometry stays strictly within right page & non-overlapping even at min width
+    for w_test in [520u32, DIARY_LOGICAL_W, 1024u32] {
+        let (px, _, pw, _) = diary_hist_prev_rect(w_test, DIARY_LOGICAL_H);
+        let (nx, _, nw, _) = diary_hist_next_rect(w_test, DIARY_LOGICAL_H);
+        let (mx, _, mw, _) = diary_md_copy_rect(w_test, DIARY_LOGICAL_H);
+        assert!(px + pw < nx && nx + nw < mx && mx + mw <= w_test as f32 - 36.0);
+    }
+
+    // 3. Render with focused task detail card + [✓MD] feedback produces rich bitmap
+    let mut tr = TextRenderer::new();
+    let bmp = render_diary_canvas_with_state(
+        &focused,
+        &mut tr,
+        DIARY_LOGICAL_W,
+        DIARY_LOGICAL_H,
+        1.0,
+        UiLang::Ja,
+        1,
+        2,
+        true,
+    );
+    let opaque_px = bmp.data.chunks_exact(4).filter(|p| p[3] > 200).count();
+    assert!(opaque_px > 250_000);
+
+    // 4. Markdown export formatting
+    let md = format_diary_markdown(&focused);
+    assert!(md.contains("# 📓 Second Run"));
+    assert!(md.contains("- [x] **1. Check warnings** — cargo check --tests"));
+    assert!(md.contains("- [ ] **2. Run full test suite**"));
+
+    // 5. Real HTTP POST /api/diary (`history`, `select_history`, `select_task`, `export_markdown`) + MCP `nanikaai_diary_export_markdown`
+    struct DiaryExtBackend;
+    impl ServerBackend for DiaryExtBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": ["neo_default"] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_diary_action(&self, req: DiaryActionReq) -> Result<Value, String> {
+            match req.action.as_deref().unwrap_or("") {
+                "history" => {
+                    let (p, t) = diary_history_position();
+                    Ok(json!({
+                        "history_position": p,
+                        "history_count": t,
+                        "history": diary_history_snapshot()
+                    }))
+                }
+                "select_history" => {
+                    let idx = req.history_index.ok_or("history_index required")?;
+                    select_diary_history(idx).ok_or_else(|| "out of range".to_string())?;
+                    Ok(self.get_diary())
+                }
+                "select_task" => {
+                    select_diary_task(req.task_index);
+                    Ok(self.get_diary())
+                }
+                "export_markdown" => {
+                    let target = if let Some(idx) = req.history_index {
+                        diary_history_snapshot()
+                            .get(idx)
+                            .cloned()
+                            .ok_or_else(|| "out of range".to_string())?
+                    } else {
+                        current_diary()
+                    };
+                    Ok(json!({
+                        "title": target.title,
+                        "progress": target.progress_bar(),
+                        "markdown": format_diary_markdown(&target)
+                    }))
+                }
+                _ => Err("unsupported".to_string()),
+            }
+        }
+    }
+
+    let mut handle = start_dual_server(Arc::new(DiaryExtBackend), 0, 0).expect("start_dual_server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    let hist_resp: Value = client
+        .post(format!("{base}/api/diary"))
+        .json(&json!({ "action": "history" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(hist_resp["ok"], true);
+    assert!(hist_resp["history_count"].as_u64().unwrap_or(0) >= 2);
+
+    let md_resp: Value = client
+        .post(format!("{base}/api/diary"))
+        .json(&json!({ "action": "export_markdown" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(md_resp["ok"], true);
+    assert!(md_resp["markdown"].as_str().unwrap_or("").contains("Second Run"));
+
+    let mcp_md: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": { "name": "nanikaai_diary_export_markdown", "arguments": { "history_index": 1 } }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_md["result"]["isError"], false);
+    assert!(mcp_md["result"]["structuredContent"]["markdown"]
+        .as_str()
+        .unwrap_or("")
+        .contains("First Run"));
+
+    handle.stop();
+    let _ = clear_diary();
     let _ = fs::remove_dir_all(&tmp);
 }
