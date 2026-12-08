@@ -540,6 +540,16 @@ const BOYISH_SPEAKER_PRIORITY: &[&str] = &[
     "雀松朱司",
     "にせ",
     "Lux",
+    "Keita",
+    "Daichi",
+    "InJoon",
+    "Guy",
+    "Eddy",
+    "Ichiro",
+    "Otoya",
+    "Reed",
+    "David",
+    "child_male",
 ];
 
 const MALE_SPEAKER_PRIORITY: &[&str] = &[
@@ -558,6 +568,19 @@ const MALE_SPEAKER_PRIORITY: &[&str] = &[
     "M2",
     "yukyu",
     "Flow",
+    "Keita",
+    "Naoki",
+    "Daichi",
+    "InJoon",
+    "Christopher",
+    "Guy",
+    "Reed",
+    "Otoya",
+    "Ichiro",
+    "David",
+    "Rocko",
+    "Grandpa",
+    "male1",
 ];
 
 const FEMALE_SPEAKER_PRIORITY: &[&str] = &[
@@ -574,7 +597,633 @@ const FEMALE_SPEAKER_PRIORITY: &[&str] = &[
     "morioki",
     "コハク",
     "九州そら",
+    "Nanami",
+    "Aoi",
+    "Mayu",
+    "Shiori",
+    "SunHi",
+    "YuJin",
+    "Jenny",
+    "Aria",
+    "Kyoko",
+    "Ayumi",
+    "Haruka",
+    "Sayaka",
+    "Yuna",
+    "Heami",
+    "Samantha",
+    "Zira",
+    "Flo",
+    "Sandy",
+    "Shelley",
+    "female1",
 ];
+
+pub const EDGE_TTS_STYLE_ID_BASE: i64 = 90_000;
+pub const OS_TTS_STYLE_ID_BASE: i64 = 91_000;
+
+pub fn is_edge_tts_style_id(style_id: i64) -> bool {
+    (EDGE_TTS_STYLE_ID_BASE..OS_TTS_STYLE_ID_BASE).contains(&style_id)
+}
+
+pub fn is_os_tts_style_id(style_id: i64) -> bool {
+    (OS_TTS_STYLE_ID_BASE..100_000).contains(&style_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeTtsVoiceSpec {
+    pub style_id: i64,
+    pub short_name: &'static str,
+    pub speaker_name: &'static str,
+    pub style_name: &'static str,
+}
+
+pub const EDGE_TTS_VOICES: &[EdgeTtsVoiceSpec] = &[
+    EdgeTtsVoiceSpec { style_id: 90_000, short_name: "ja-JP-NanamiNeural", speaker_name: "Nanami", style_name: "ja-JP Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_001, short_name: "ja-JP-KeitaNeural", speaker_name: "Keita", style_name: "ja-JP Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_002, short_name: "ja-JP-AoiNeural", speaker_name: "Aoi", style_name: "ja-JP Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_003, short_name: "ja-JP-MayuNeural", speaker_name: "Mayu", style_name: "ja-JP Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_004, short_name: "ja-JP-ShioriNeural", speaker_name: "Shiori", style_name: "ja-JP Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_005, short_name: "ja-JP-DaichiNeural", speaker_name: "Daichi", style_name: "ja-JP Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_006, short_name: "ja-JP-NaokiNeural", speaker_name: "Naoki", style_name: "ja-JP Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_007, short_name: "ko-KR-SunHiNeural", speaker_name: "SunHi", style_name: "ko-KR Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_008, short_name: "ko-KR-InJoonNeural", speaker_name: "InJoon", style_name: "ko-KR Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_009, short_name: "ko-KR-YuJinNeural", speaker_name: "YuJin", style_name: "ko-KR Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_010, short_name: "en-US-JennyNeural", speaker_name: "Jenny", style_name: "en-US Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_011, short_name: "en-US-AriaNeural", speaker_name: "Aria", style_name: "en-US Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_012, short_name: "en-US-GuyNeural", speaker_name: "Guy", style_name: "en-US Neural" },
+    EdgeTtsVoiceSpec { style_id: 90_013, short_name: "en-US-ChristopherNeural", speaker_name: "Christopher", style_name: "en-US Neural" },
+];
+
+pub fn edge_tts_voice_options() -> Vec<TtsVoiceOption> {
+    EDGE_TTS_VOICES
+        .iter()
+        .map(|v| TtsVoiceOption {
+            style_id: v.style_id,
+            speaker_name: v.speaker_name.to_string(),
+            style_name: v.style_name.to_string(),
+            label: format!("{} ({})", v.speaker_name, v.style_name),
+        })
+        .collect()
+}
+
+pub fn edge_tts_short_name_for_id(style_id: i64) -> Option<&'static str> {
+    EDGE_TTS_VOICES
+        .iter()
+        .find(|v| v.style_id == style_id)
+        .map(|v| v.short_name)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsTtsVoiceEntry {
+    pub style_id: i64,
+    pub backend: String,
+    pub voice_id: String,
+    pub speaker_name: String,
+    pub locale: String,
+}
+
+fn os_locale_priority(locale: &str) -> u8 {
+    let low = locale.trim().to_ascii_lowercase().replace('-', "_");
+    if low.starts_with("ja") {
+        0
+    } else if low.starts_with("ko") {
+        1
+    } else if low.starts_with("en_us") || low.starts_with("en_gb") || low == "en" {
+        2
+    } else if low.starts_with("en_") {
+        3
+    } else {
+        4
+    }
+}
+
+fn clean_os_speaker_name(raw_name: &str) -> String {
+    let trimmed = raw_name.trim();
+    let stripped = trimmed
+        .strip_prefix("Microsoft ")
+        .unwrap_or(trimmed);
+    let no_paren = match stripped.find(" (") {
+        Some(idx) => stripped[..idx].trim(),
+        None => match stripped.find('（') {
+            Some(idx) => stripped[..idx].trim(),
+            None => stripped,
+        },
+    };
+    let no_desktop = no_paren
+        .strip_suffix(" Desktop")
+        .or_else(|| no_paren.strip_suffix(" Mobile"))
+        .unwrap_or(no_paren)
+        .trim();
+    if no_desktop.is_empty() {
+        trimmed.to_string()
+    } else {
+        no_desktop.to_string()
+    }
+}
+
+/// Parse `say -v '?'` output on macOS into deduplicated, locale-prioritized OS TTS voices.
+pub fn parse_macos_say_voices(raw: &str) -> Vec<OsTtsVoiceEntry> {
+    let mut parsed: Vec<(String, String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+
+    for line in raw.lines() {
+        let before_comment = line.split('#').next().unwrap_or("").trim();
+        if before_comment.is_empty() {
+            continue;
+        }
+        let Some(last_ws) = before_comment.rfind(char::is_whitespace) else {
+            continue;
+        };
+        let voice_id = before_comment[..last_ws].trim();
+        let locale = before_comment[last_ws..].trim();
+        if voice_id.is_empty() || locale.len() < 2 || !locale.contains('_') {
+            continue;
+        }
+        // Keep primary JA/KO/EN voices so menus stay crisp and discoverable
+        if os_locale_priority(locale) > 2 {
+            continue;
+        }
+        // Exclude novelty sound-effect voices on macOS
+        let speaker_name = clean_os_speaker_name(voice_id);
+        if matches!(
+            speaker_name.as_str(),
+            "Bad News"
+                | "Bahh"
+                | "Bells"
+                | "Boing"
+                | "Bubbles"
+                | "Cellos"
+                | "Good News"
+                | "Jester"
+                | "Organ"
+                | "Superstar"
+                | "Trinoids"
+                | "Whisper"
+                | "Wobble"
+                | "Zarvox"
+        ) {
+            continue;
+        }
+        let dedup_key = (speaker_name.to_ascii_lowercase(), locale.to_ascii_lowercase());
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        parsed.push((voice_id.to_string(), speaker_name, locale.to_string()));
+    }
+
+    parsed.sort_by(|a, b| {
+        os_locale_priority(&a.2)
+            .cmp(&os_locale_priority(&b.2))
+            .then_with(|| {
+                let a_pref = speaker_matches_list(&a.1, FEMALE_SPEAKER_PRIORITY)
+                    || speaker_matches_list(&a.1, BOYISH_SPEAKER_PRIORITY);
+                let b_pref = speaker_matches_list(&b.1, FEMALE_SPEAKER_PRIORITY)
+                    || speaker_matches_list(&b.1, BOYISH_SPEAKER_PRIORITY);
+                b_pref.cmp(&a_pref)
+            })
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    parsed
+        .into_iter()
+        .take(36)
+        .enumerate()
+        .map(|(idx, (voice_id, speaker_name, locale))| OsTtsVoiceEntry {
+            style_id: OS_TTS_STYLE_ID_BASE + idx as i64,
+            backend: "macos-say".to_string(),
+            voice_id,
+            speaker_name,
+            locale,
+        })
+        .collect()
+}
+
+/// Parse PowerShell-enumerated Windows WinRT OneCore + SAPI voice lines (`backend|id|name|lang|gender`).
+pub fn parse_windows_os_voices(raw: &str) -> Vec<OsTtsVoiceEntry> {
+    let mut parsed: Vec<(String, String, String, String)> = Vec::new();
+    let mut seen_names: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('|').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let backend = parts[0].trim().to_ascii_lowercase();
+        if backend != "winrt" && backend != "sapi" {
+            continue;
+        }
+        let voice_id = parts[1].trim();
+        let display = parts[2].trim();
+        let locale = parts[3].trim();
+        if voice_id.is_empty() || display.is_empty() {
+            continue;
+        }
+        let speaker_name = clean_os_speaker_name(display);
+        let dedup_key = (
+            speaker_name.to_ascii_lowercase(),
+            locale.to_ascii_lowercase().replace('-', "_"),
+        );
+        // Prefer WinRT OneCore over duplicate SAPI entry of the same voice
+        if !seen_names.insert(dedup_key) {
+            continue;
+        }
+        parsed.push((
+            backend,
+            voice_id.to_string(),
+            speaker_name,
+            locale.to_string(),
+        ));
+    }
+
+    parsed.sort_by(|a, b| {
+        os_locale_priority(&a.3)
+            .cmp(&os_locale_priority(&b.3))
+            .then_with(|| {
+                let a_wr = a.0 == "winrt";
+                let b_wr = b.0 == "winrt";
+                b_wr.cmp(&a_wr)
+            })
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    parsed
+        .into_iter()
+        .take(36)
+        .enumerate()
+        .map(|(idx, (backend, voice_id, speaker_name, locale))| OsTtsVoiceEntry {
+            style_id: OS_TTS_STYLE_ID_BASE + idx as i64,
+            backend,
+            voice_id,
+            speaker_name,
+            locale,
+        })
+        .collect()
+}
+
+/// Parse Linux `spd-say -L` or `espeak-ng --voices` output into OS TTS voice entries.
+pub fn parse_linux_os_voices(raw: &str, backend: &str) -> Vec<OsTtsVoiceEntry> {
+    let mut parsed: Vec<(String, String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+
+    for (lidx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if lidx == 0 && (trimmed.starts_with("NAME") || trimmed.starts_with("Pty")) {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        let (voice_id, speaker_name, locale) = if backend == "espeak-ng" && cols.len() >= 4 {
+            (cols[3].to_string(), cols[3].to_string(), cols[1].to_string())
+        } else if cols.len() >= 2 {
+            (cols[0].to_string(), cols[0].to_string(), cols[1].to_string())
+        } else {
+            continue;
+        };
+        if os_locale_priority(&locale) > 2 {
+            continue;
+        }
+        let dedup_key = (speaker_name.to_ascii_lowercase(), locale.to_ascii_lowercase());
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        parsed.push((voice_id, speaker_name, locale));
+    }
+
+    parsed.sort_by(|a, b| {
+        os_locale_priority(&a.2)
+            .cmp(&os_locale_priority(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    parsed
+        .into_iter()
+        .take(24)
+        .enumerate()
+        .map(|(idx, (voice_id, speaker_name, locale))| OsTtsVoiceEntry {
+            style_id: OS_TTS_STYLE_ID_BASE + idx as i64,
+            backend: backend.to_string(),
+            voice_id,
+            speaker_name,
+            locale,
+        })
+        .collect()
+}
+
+fn os_voices_cache() -> &'static Mutex<Option<Vec<OsTtsVoiceEntry>>> {
+    static CACHE: OnceLock<Mutex<Option<Vec<OsTtsVoiceEntry>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Discover built-in OS TTS voices (cached per process to keep <3s UI responsiveness).
+pub fn discover_os_tts_voices() -> Vec<OsTtsVoiceEntry> {
+    if let Ok(guard) = os_voices_cache().lock() {
+        if let Some(ref cached) = *guard {
+            return cached.clone();
+        }
+    }
+
+    let discovered: Vec<OsTtsVoiceEntry> = {
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("say")
+                .args(["-v", "?"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| parse_macos_say_voices(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or_default()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let ps = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+try {
+  [void][Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime]
+  foreach ($v in [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices) {
+    Write-Output ("winrt|" + $v.Id + "|" + $v.DisplayName + "|" + $v.Language + "|" + $v.Gender)
+  }
+} catch {}
+try {
+  Add-Type -AssemblyName System.Speech
+  $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+  foreach ($v in $s.GetInstalledVoices()) {
+    if ($v.Enabled) {
+      $i = $v.VoiceInfo
+      Write-Output ("sapi|" + $i.Name + "|" + $i.Name + "|" + $i.Culture.Name + "|" + $i.Gender)
+    }
+  }
+} catch {}
+"#;
+            Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| parse_windows_os_voices(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or_default()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let spd = Command::new("spd-say")
+                .arg("-L")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| parse_linux_os_voices(&String::from_utf8_lossy(&o.stdout), "spd-say"))
+                .unwrap_or_default();
+            if !spd.is_empty() {
+                spd
+            } else {
+                Command::new("espeak-ng")
+                    .arg("--voices")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| parse_linux_os_voices(&String::from_utf8_lossy(&o.stdout), "espeak-ng"))
+                    .unwrap_or_default()
+            }
+        }
+    };
+
+    if let Ok(mut guard) = os_voices_cache().lock() {
+        *guard = Some(discovered.clone());
+    }
+    discovered
+}
+
+pub fn os_tts_voice_options() -> Vec<TtsVoiceOption> {
+    discover_os_tts_voices()
+        .into_iter()
+        .map(|e| {
+            let tag = if e.backend == "winrt" {
+                format!("{} · OneCore", e.locale)
+            } else if e.backend == "sapi" {
+                format!("{} · SAPI", e.locale)
+            } else {
+                e.locale.clone()
+            };
+            let label = format!("{} ({tag})", e.speaker_name);
+            TtsVoiceOption {
+                style_id: e.style_id,
+                speaker_name: e.speaker_name,
+                style_name: tag,
+                label,
+            }
+        })
+        .collect()
+}
+
+pub fn resolve_os_tts_voice_by_id(style_id: i64) -> Option<OsTtsVoiceEntry> {
+    discover_os_tts_voices()
+        .into_iter()
+        .find(|e| e.style_id == style_id)
+}
+
+pub fn format_edge_tts_rate_arg(voice_speed: f32) -> String {
+    let pct = ((voice_speed.clamp(0.75, 1.35) - 1.0) * 100.0).round() as i32;
+    if pct >= 0 {
+        format!("+{pct}%")
+    } else {
+        format!("{pct}%")
+    }
+}
+
+pub fn discover_edge_tts_command() -> Option<(String, Vec<String>)> {
+    let mut bin_candidates: Vec<String> = vec!["edge-tts".to_string()];
+    #[cfg(target_os = "macos")]
+    {
+        bin_candidates.push("/opt/homebrew/bin/edge-tts".to_string());
+        bin_candidates.push("/usr/local/bin/edge-tts".to_string());
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        bin_candidates.push(format!("{home}/.local/bin/edge-tts"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        bin_candidates.push("edge-tts.exe".to_string());
+        for env_key in ["LOCALAPPDATA", "APPDATA"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let root = PathBuf::from(&base).join("Programs").join("Python");
+                if let Ok(rd) = fs::read_dir(&root) {
+                    for ent in rd.flatten() {
+                        let cand = ent.path().join("Scripts").join("edge-tts.exe");
+                        if cand.is_file() {
+                            bin_candidates.push(cand.to_string_lossy().to_string());
+                        }
+                    }
+                }
+                let py_roaming = PathBuf::from(&base).join("Python");
+                if let Ok(rd) = fs::read_dir(&py_roaming) {
+                    for ent in rd.flatten() {
+                        let cand = ent.path().join("Scripts").join("edge-tts.exe");
+                        if cand.is_file() {
+                            bin_candidates.push(cand.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for bin in bin_candidates {
+        if Command::new(&bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Some((bin, Vec::new()));
+        }
+    }
+
+    let py_bins: &[&str] = if cfg!(target_os = "windows") {
+        &["py", "python", "python3"]
+    } else {
+        &["python3", "/opt/homebrew/bin/python3", "python"]
+    };
+    for py in py_bins {
+        if Command::new(py)
+            .args(["-m", "edge_tts", "--version"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Some(((*py).to_string(), vec!["-m".to_string(), "edge_tts".to_string()]));
+        }
+    }
+    None
+}
+
+pub fn synthesize_edge_tts_mp3_to_file(
+    voice_short_name: &str,
+    text: &str,
+    voice_speed: f32,
+    pitch_arg: &str,
+    out_path: &Path,
+) -> Result<(), String> {
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        return Err("empty text".to_string());
+    }
+    let Some((bin, base_args)) = discover_edge_tts_command() else {
+        return Err("edge-tts CLI が見つかりません (`pip install edge-tts` で導入可能)".to_string());
+    };
+    let rate_arg = format_edge_tts_rate_arg(voice_speed);
+    let mut cmd = Command::new(&bin);
+    cmd.args(&base_args)
+        .arg("--voice")
+        .arg(voice_short_name)
+        .arg(format!("--rate={rate_arg}"))
+        .arg(format!("--pitch={pitch_arg}"))
+        .arg("--text")
+        .arg(cleaned)
+        .arg("--write-media")
+        .arg(out_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let out = cmd
+        .output()
+        .map_err(|e| format!("edge-tts 起動エラー: {e}"))?;
+    if !out.status.success() || !out_path.is_file() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("edge-tts 合成失敗: {}", stderr.trim()));
+    }
+    let meta = fs::metadata(out_path).map_err(|e| e.to_string())?;
+    if meta.len() < 128 {
+        return Err("edge-tts 出力音声が空でした".to_string());
+    }
+    Ok(())
+}
+
+pub fn play_mp3_file_blocking(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return Command::new("afplay")
+            .arg(path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ps = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationCore
+$p = New-Object System.Windows.Media.MediaPlayer
+$p.Open([Uri]::new($env:NANIKAAI_MP3))
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+while (-not $p.NaturalDuration.HasTimeSpan -and $sw.ElapsedMilliseconds -lt 3000) {
+  Start-Sleep -Milliseconds 40
+}
+$p.Play()
+$ms = if ($p.NaturalDuration.HasTimeSpan) { [int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 180 } else { 3000 }
+Start-Sleep -Milliseconds ([Math]::Min($ms, 45000))
+$p.Stop()
+$p.Close()
+"#;
+        return Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
+            .env("NANIKAAI_MP3", path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (bin, args) in [
+            ("ffplay", vec!["-nodisp", "-autoexit", "-loglevel", "quiet"]),
+            ("mpv", vec!["--no-video", "--really-quiet"]),
+            ("mpg123", vec!["-q"]),
+        ] {
+            if Command::new(bin)
+                .args(&args)
+                .arg(path)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub fn try_edge_tts_blocking(
+    voice_short_name: &str,
+    text: &str,
+    voice_speed: f32,
+    pitch_arg: &str,
+) -> bool {
+    let tmp = std::env::temp_dir().join(format!(
+        "nanikaai_edge_tts_{}_{}.mp3",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let ok = match synthesize_edge_tts_mp3_to_file(voice_short_name, text, voice_speed, pitch_arg, &tmp) {
+        Ok(()) => play_mp3_file_blocking(&tmp),
+        Err(_) => false,
+    };
+    let _ = fs::remove_file(&tmp);
+    ok
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TtsProsodyHint {
@@ -1159,21 +1808,70 @@ pub fn ensure_tts_engine_ready_with_mode_blocking(
     let _init_guard = tts_init_lock().lock().ok();
     let mode = tts_engine.trim().to_ascii_lowercase();
 
-    if mode == "os" || mode == "native" {
+    let populate_os_native_status = || -> TtsEngineStatus {
+        let voices = os_tts_voice_options();
+        let (s0, s1, _) = pick_speaker_pair_for_archetype(&voices, KeroVoiceArchetype::Boyish);
+        let sakura_voice_label = if voices.is_empty() {
+            "OS標準 (女性)".to_string()
+        } else {
+            voice_label_for_id(&voices, s0)
+        };
+        let kero_voice_label = if voices.is_empty() {
+            "OS標準 (少年/男性)".to_string()
+        } else {
+            voice_label_for_id(&voices, s1)
+        };
+        let engine_label = if voices.is_empty() {
+            "OS Native TTS".to_string()
+        } else {
+            format!("OS Native TTS ({}声)", voices.len())
+        };
         if let Ok(mut cache) = cached_tts_state().lock() {
-            cache.engine_label = "OS Native TTS".to_string();
+            cache.engine_label = engine_label.clone();
             cache.base_url = None;
-            cache.voices.clear();
+            cache.voices = voices.clone();
+            cache.installed_aivm_uuids.clear();
+            cache.installed_aivm_models.clear();
+        }
+        TtsEngineStatus {
+            engine_label,
+            base_url: None,
+            auto_spawned: false,
+            sakura_voice_label,
+            kero_voice_label,
+            voices,
+        }
+    };
+
+    if mode == "os" || mode == "native" {
+        return populate_os_native_status();
+    }
+
+    if mode == "edge-tts" || mode == "edge" || mode == "edgetts" {
+        let voices = edge_tts_voice_options();
+        let (s0, s1, _) = pick_speaker_pair_for_archetype(&voices, KeroVoiceArchetype::Boyish);
+        let cli_ready = discover_edge_tts_command().is_some();
+        let engine_label = if cli_ready {
+            "Edge TTS (Neural)".to_string()
+        } else {
+            "Edge TTS (要 edge-tts CLI → OS代替)".to_string()
+        };
+        let sakura_voice_label = voice_label_for_id(&voices, s0);
+        let kero_voice_label = voice_label_for_id(&voices, s1);
+        if let Ok(mut cache) = cached_tts_state().lock() {
+            cache.engine_label = engine_label.clone();
+            cache.base_url = None;
+            cache.voices = voices.clone();
             cache.installed_aivm_uuids.clear();
             cache.installed_aivm_models.clear();
         }
         return TtsEngineStatus {
-            engine_label: "OS Native TTS".to_string(),
+            engine_label,
             base_url: None,
             auto_spawned: false,
-            sakura_voice_label: "OS標準 (女性 · Kyoko)".to_string(),
-            kero_voice_label: "OS標準 (少年/男性 · Eddy)".to_string(),
-            voices: Vec::new(),
+            sakura_voice_label,
+            kero_voice_label,
+            voices,
         };
     }
 
@@ -1295,20 +1993,7 @@ pub fn ensure_tts_engine_ready_with_mode_blocking(
         }
     }
 
-    if let Ok(mut cache) = cached_tts_state().lock() {
-        cache.engine_label = "OS Native TTS".to_string();
-        cache.base_url = None;
-        cache.voices.clear();
-        cache.installed_aivm_uuids.clear();
-    }
-    TtsEngineStatus {
-        engine_label: "OS Native TTS".to_string(),
-        base_url: None,
-        auto_spawned: false,
-        sakura_voice_label: "OS標準 (女性 · Kyoko)".to_string(),
-        kero_voice_label: "OS標準 (少年/男性 · Eddy)".to_string(),
-        voices: Vec::new(),
-    }
+    populate_os_native_status()
 }
 
 /// Probe running local character TTS engines or headlessly launch an installed AivisSpeech / VOICEVOX engine.
@@ -1448,27 +2133,50 @@ fn speak_batch_blocking(batch: &SpeechBatch) {
         batch.sakura_speaker_override,
         batch.kero_speaker_override,
     );
+    let mode = batch.tts_engine.trim().to_ascii_lowercase();
+    let is_edge_mode = matches!(mode.as_str(), "edge-tts" | "edge" | "edgetts");
 
     for (scope_id, text) in &batch.segments {
         let mut spoken_by_engine = false;
-        if let Some(ref base) = status.base_url {
-            let (chosen_id, hint) = if *scope_id == 0 {
-                (resolved.sakura_id.unwrap_or(2), TtsProsodyHint::Default)
+        let (chosen_opt_id, hint) = if *scope_id == 0 {
+            (resolved.sakura_id, TtsProsodyHint::Default)
+        } else {
+            let h = if resolved.used_female_fallback {
+                match batch.kero_archetype {
+                    KeroVoiceArchetype::YouthMale => TtsProsodyHint::YouthMaleFallbackOnFemale,
+                    _ => TtsProsodyHint::BoyishFallbackOnFemale,
+                }
+            } else if batch.kero_archetype == KeroVoiceArchetype::Boyish
+                && batch.kero_speaker_override.is_none()
+            {
+                TtsProsodyHint::BoyishNative
             } else {
-                let h = if resolved.used_female_fallback {
-                    match batch.kero_archetype {
-                        KeroVoiceArchetype::YouthMale => TtsProsodyHint::YouthMaleFallbackOnFemale,
-                        _ => TtsProsodyHint::BoyishFallbackOnFemale,
-                    }
-                } else if batch.kero_archetype == KeroVoiceArchetype::Boyish
-                    && batch.kero_speaker_override.is_none()
-                {
-                    TtsProsodyHint::BoyishNative
-                } else {
-                    TtsProsodyHint::Default
-                };
-                (resolved.kero_id.unwrap_or(3), h)
+                TtsProsodyHint::Default
             };
+            (resolved.kero_id, h)
+        };
+
+        if is_edge_mode {
+            let default_short = if *scope_id == 0 {
+                "ja-JP-NanamiNeural"
+            } else {
+                match batch.kero_archetype {
+                    KeroVoiceArchetype::FemalePartner => "ja-JP-AoiNeural",
+                    _ => "ja-JP-KeitaNeural",
+                }
+            };
+            let short_name = chosen_opt_id
+                .and_then(edge_tts_short_name_for_id)
+                .unwrap_or(default_short);
+            let pitch_arg = match hint {
+                TtsProsodyHint::BoyishNative => "+6Hz",
+                TtsProsodyHint::BoyishFallbackOnFemale => "+4Hz",
+                TtsProsodyHint::YouthMaleFallbackOnFemale => "-8Hz",
+                TtsProsodyHint::Default => "+0Hz",
+            };
+            spoken_by_engine = try_edge_tts_blocking(short_name, text, batch.voice_speed, pitch_arg);
+        } else if let Some(ref base) = status.base_url {
+            let chosen_id = chosen_opt_id.unwrap_or(if *scope_id == 0 { 2 } else { 3 });
             spoken_by_engine = try_tts_api_synthesis(
                 base,
                 chosen_id,
@@ -1478,8 +2186,18 @@ fn speak_batch_blocking(batch: &SpeechBatch) {
                 batch.voice_intonation,
             );
         }
+
         if !spoken_by_engine {
-            try_os_tts_blocking(*scope_id, batch.kero_archetype, text);
+            let os_voice = chosen_opt_id
+                .filter(|id| is_os_tts_style_id(*id))
+                .and_then(resolve_os_tts_voice_by_id);
+            try_os_tts_blocking_with_voice(
+                *scope_id,
+                batch.kero_archetype,
+                text,
+                os_voice.as_ref(),
+                batch.voice_speed,
+            );
         }
     }
 }
@@ -1645,95 +2363,195 @@ fn play_wav_file(path: &Path) -> bool {
     }
 }
 
-fn try_os_tts_blocking(scope_id: u8, archetype: KeroVoiceArchetype, text: &str) {
+pub fn try_os_tts_blocking_with_voice(
+    scope_id: u8,
+    archetype: KeroVoiceArchetype,
+    text: &str,
+    selected_voice: Option<&OsTtsVoiceEntry>,
+    voice_speed: f32,
+) {
+    let speed = voice_speed.clamp(0.75, 1.35);
     #[cfg(target_os = "macos")]
     {
-        let candidates: &[(&str, Option<&str>)] = if scope_id == 0 {
-            &[("Kyoko", Some("195"))]
-        } else {
-            match archetype {
-                KeroVoiceArchetype::Boyish => {
-                    &[("Eddy", Some("208")), ("Reed", Some("198")), ("Otoya", None)]
-                }
-                KeroVoiceArchetype::YouthMale => {
-                    &[("Reed", Some("182")), ("Eddy", Some("182")), ("Otoya", None)]
-                }
-                KeroVoiceArchetype::FemalePartner => {
-                    &[("Flo", Some("196")), ("Sandy", Some("196")), ("Shelley", None)]
-                }
-            }
-        };
-        for (voice, rate) in candidates {
-            let mut cmd = Command::new("say");
-            cmd.args(["-v", voice]);
-            if let Some(r) = rate {
-                cmd.args(["-r", r]);
-            }
-            cmd.args(["--", text]);
-            if cmd.status().map(|s| s.success()).unwrap_or(false) {
+        let base_wpm = (192.0 * speed).round() as u32;
+        if let Some(v) = selected_voice {
+            let wpm_str = base_wpm.to_string();
+            if Command::new("say")
+                .args(["-v", &v.voice_id, "-r", &wpm_str, "--", text])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
                 return;
             }
         }
-        let _ = Command::new("say").args(["--", text]).status();
+        let candidates: &[(&str, f32)] = if scope_id == 0 {
+            &[("Kyoko", 195.0)]
+        } else {
+            match archetype {
+                KeroVoiceArchetype::Boyish => &[("Eddy", 208.0), ("Reed", 198.0), ("Otoya", 195.0)],
+                KeroVoiceArchetype::YouthMale => &[("Reed", 182.0), ("Eddy", 182.0), ("Otoya", 185.0)],
+                KeroVoiceArchetype::FemalePartner => &[("Flo", 196.0), ("Sandy", 196.0), ("Shelley", 195.0)],
+            }
+        };
+        for (voice, base_r) in candidates {
+            let wpm = (base_r * speed).round().to_string();
+            if Command::new("say")
+                .args(["-v", voice, "-r", &wpm, "--", text])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return;
+            }
+        }
+        let wpm_str = base_wpm.to_string();
+        let _ = Command::new("say").args(["-r", &wpm_str, "--", text]).status();
     }
     #[cfg(target_os = "windows")]
     {
+        let rate_pct = ((speed - 1.0) * 100.0).round() as i32;
+        let rate_str = if rate_pct >= 0 {
+            format!("+{rate_pct}%")
+        } else {
+            format!("{rate_pct}%")
+        };
+        if let Some(v) = selected_voice {
+            if v.backend == "winrt" {
+                let ps_winrt = r#"
+$ErrorActionPreference = 'Stop'
+[void][Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime]
+$synth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
+$targetId = $env:NANIKAAI_VOICE_ID
+$match = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Id -eq $targetId } | Select-Object -First 1
+if ($match) { $synth.Voice = $match }
+try { $synth.Options.SpeakingRate = [double]$env:NANIKAAI_TTS_SPEED } catch {}
+$op = $synth.SynthesizeTextToStreamAsync($env:NANIKAAI_TTS_TEXT)
+while ($op.Status -eq 'Started') { Start-Sleep -Milliseconds 20 }
+$stream = $op.GetResults()
+$reader = New-Object Windows.Storage.Streams.DataReader($stream.GetInputStreamAt(0))
+$load = $reader.LoadAsync([uint32]$stream.Size)
+while ($load.Status -eq 'Started') { Start-Sleep -Milliseconds 15 }
+$bytes = New-Object byte[] ([int]$stream.Size)
+$reader.ReadBytes($bytes)
+[System.IO.File]::WriteAllBytes($env:NANIKAAI_WAV, $bytes)
+(New-Object Media.SoundPlayer $env:NANIKAAI_WAV).PlaySync()
+"#;
+                let tmp_wav = std::env::temp_dir().join(format!(
+                    "nanikaai_winrt_tts_{}_{}.wav",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let ok = Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_winrt])
+                    .env("NANIKAAI_VOICE_ID", &v.voice_id)
+                    .env("NANIKAAI_TTS_SPEED", format!("{speed:.2}"))
+                    .env("NANIKAAI_TTS_TEXT", text)
+                    .env("NANIKAAI_WAV", &tmp_wav)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                let _ = fs::remove_file(&tmp_wav);
+                if ok {
+                    return;
+                }
+            }
+        }
         let role = if scope_id == 0 {
             "female"
         } else {
             archetype.short_code()
         };
+        let explicit_sapi = selected_voice
+            .filter(|v| v.backend == "sapi")
+            .map(|v| v.voice_id.as_str())
+            .unwrap_or("");
         let ps = r#"
 Add-Type -AssemblyName System.Speech
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
 $role = $env:NANIKAAI_TTS_ROLE
 $txt = $env:NANIKAAI_TTS_TEXT
+$rate = $env:NANIKAAI_TTS_RATE
+$explicit = $env:NANIKAAI_SAPI_VOICE
+$esc = [System.Security.SecurityElement]::Escape($txt)
+if (-not [string]::IsNullOrWhiteSpace($explicit)) {
+  try { $s.SelectVoice($explicit) } catch {}
+  $s.SpeakSsml("<speak version='1.0' xml:lang='ja-JP'><prosody rate='$rate'>$esc</prosody></speak>")
+  exit 0
+}
 $defVoice = $s.Voice.Name
 if ($role -eq 'female') {
   try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female) } catch {}
-  $s.Speak($txt)
+  $s.SpeakSsml("<speak version='1.0' xml:lang='ja-JP'><prosody rate='$rate'>$esc</prosody></speak>")
 } elseif ($role -eq 'girl') {
   try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female, [System.Speech.Synthesis.VoiceAge]::Teen) } catch {}
-  $esc = [System.Security.SecurityElement]::Escape($txt)
-  $s.SpeakSsml("<speak version='1.0' xml:lang='ja-JP'><prosody pitch='+8%' rate='+5%'>$esc</prosody></speak>")
+  $s.SpeakSsml("<speak version='1.0' xml:lang='ja-JP'><prosody pitch='+8%' rate='$rate'>$esc</prosody></speak>")
 } elseif ($role -eq 'male') {
   try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Male, [System.Speech.Synthesis.VoiceAge]::Adult) } catch {}
-  $esc = [System.Security.SecurityElement]::Escape($txt)
   $p = if ($s.Voice.Name -eq $defVoice) { '-22%' } else { '-4%' }
-  $s.SpeakSsml("<speak version='1.0' xml:lang='ja-JP'><prosody pitch='$p' rate='-2%'>$esc</prosody></speak>")
+  $s.SpeakSsml("<speak version='1.0' xml:lang='ja-JP'><prosody pitch='$p' rate='$rate'>$esc</prosody></speak>")
 } else {
   try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Male, [System.Speech.Synthesis.VoiceAge]::Child) } catch {
     try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Male) } catch {}
   }
-  $esc = [System.Security.SecurityElement]::Escape($txt)
   $p = if ($s.Voice.Name -eq $defVoice) { '-18%' } else { '+10%' }
-  $s.SpeakSsml("<speak version='1.0' xml:lang='ja-JP'><prosody pitch='$p' rate='+9%'>$esc</prosody></speak>")
+  $s.SpeakSsml("<speak version='1.0' xml:lang='ja-JP'><prosody pitch='$p' rate='$rate'>$esc</prosody></speak>")
 }
 "#;
         let _ = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
             .env("NANIKAAI_TTS_ROLE", role)
             .env("NANIKAAI_TTS_TEXT", text)
+            .env("NANIKAAI_TTS_RATE", rate_str)
+            .env("NANIKAAI_SAPI_VOICE", explicit_sapi)
             .status();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let (vtype, pitch, rate) = if scope_id == 0 {
-            ("female1", "15", "0")
+        let spd_rate = ((speed - 1.0) * 100.0).round().clamp(-80.0, 80.0) as i32;
+        let spd_rate_s = spd_rate.to_string();
+        if let Some(v) = selected_voice {
+            if v.backend == "espeak-ng" {
+                let wpm = (165.0 * speed).round().to_string();
+                if Command::new("espeak-ng")
+                    .args(["-v", &v.voice_id, "-s", &wpm, "--", text])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+            } else if Command::new("spd-say")
+                .args(["-y", &v.voice_id, "-r", &spd_rate_s, "--", text])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return;
+            }
+        }
+        let (vtype, pitch) = if scope_id == 0 {
+            ("female1", "15")
         } else {
             match archetype {
-                KeroVoiceArchetype::Boyish => ("child_male", "5", "10"),
-                KeroVoiceArchetype::YouthMale => ("male1", "-20", "0"),
-                KeroVoiceArchetype::FemalePartner => ("female2", "-5", "0"),
+                KeroVoiceArchetype::Boyish => ("child_male", "5"),
+                KeroVoiceArchetype::YouthMale => ("male1", "-20"),
+                KeroVoiceArchetype::FemalePartner => ("female2", "-5"),
             }
         };
         let ok = Command::new("spd-say")
-            .args(["-t", vtype, "-p", pitch, "-r", rate, "--", text])
+            .args(["-t", vtype, "-p", pitch, "-r", &spd_rate_s, "--", text])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         if !ok {
-            let _ = Command::new("espeak-ng").args(["--", text]).status();
+            let wpm = (165.0 * speed).round().to_string();
+            let _ = Command::new("espeak-ng")
+                .args(["-s", &wpm, "--", text])
+                .status();
         }
     }
 }
@@ -2969,5 +3787,58 @@ mod tests {
 
         let err = parse_ollama_pull_progress_line(r#"{"error":"pull model manifest: file does not exist"}"#);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn os_and_edge_tts_voice_discovery_parsers_and_pairing() {
+        let mac_raw = "\
+Bubbles             en_US    # Hello!
+Eddy (日本語（日本）) ja_JP    # こんにちは!
+Kyoko (日本語（日本）) ja_JP    # こんにちは!
+Kyoko (日本語（日本）) ja_JP    # こんにちは!
+Yuna                ko_KR    # 안녕하세요.
+Samantha            en_US    # Hello!
+";
+        let mac_voices = parse_macos_say_voices(mac_raw);
+        assert!(mac_voices.iter().all(|v| v.speaker_name != "Bubbles"));
+        assert_eq!(
+            mac_voices.iter().filter(|v| v.speaker_name == "Kyoko").count(),
+            1
+        );
+        assert_eq!(mac_voices[0].locale, "ja_JP");
+        assert!(mac_voices.iter().any(|v| v.voice_id == "Eddy (日本語（日本）)"));
+        assert!(mac_voices.iter().any(|v| v.speaker_name == "Yuna" && v.locale == "ko_KR"));
+
+        let win_raw = "\
+winrt|HKEY_LOCAL_MACHINE\\OneCore\\Ayumi|Microsoft Ayumi|ja-JP|Female
+winrt|HKEY_LOCAL_MACHINE\\OneCore\\Ichiro|Microsoft Ichiro|ja-JP|Male
+sapi|Microsoft Haruka Desktop|Microsoft Haruka Desktop|ja-JP|Female
+sapi|Microsoft Ayumi Desktop|Microsoft Ayumi Desktop|ja-JP|Female
+winrt|HKEY_LOCAL_MACHINE\\OneCore\\Heami|Microsoft Heami|ko-KR|Female
+sapi|Microsoft Zira Desktop|Microsoft Zira Desktop|en-US|Female
+";
+        let win_voices = parse_windows_os_voices(win_raw);
+        assert_eq!(win_voices[0].locale, "ja-JP");
+        // Ayumi deduplicated with WinRT OneCore preferred over SAPI
+        let ayumi: Vec<_> = win_voices.iter().filter(|v| v.speaker_name == "Ayumi").collect();
+        assert_eq!(ayumi.len(), 1);
+        assert_eq!(ayumi[0].backend, "winrt");
+        assert!(win_voices.iter().any(|v| v.speaker_name == "Ichiro" && v.backend == "winrt"));
+        assert!(win_voices.iter().any(|v| v.speaker_name == "Haruka" && v.backend == "sapi"));
+
+        let linux_raw = "NAME LANGUAGE VARIANT\njapanese ja none\nkorean ko none\nenglish en-US none\n";
+        let lin_voices = parse_linux_os_voices(linux_raw, "spd-say");
+        assert_eq!(lin_voices.len(), 3);
+        assert_eq!(lin_voices[0].locale, "ja");
+
+        let edge_opts = edge_tts_voice_options();
+        assert!(edge_opts.len() >= 10);
+        let (e0, e1, fb) = pick_speaker_pair_for_archetype(&edge_opts, KeroVoiceArchetype::Boyish);
+        assert!(!fb);
+        assert_eq!(e0.and_then(edge_tts_short_name_for_id), Some("ja-JP-NanamiNeural"));
+        assert_eq!(e1.and_then(edge_tts_short_name_for_id), Some("ja-JP-KeitaNeural"));
+        assert_eq!(format_edge_tts_rate_arg(1.0), "+0%");
+        assert_eq!(format_edge_tts_rate_arg(1.25), "+25%");
+        assert_eq!(format_edge_tts_rate_arg(0.8), "-20%");
     }
 }

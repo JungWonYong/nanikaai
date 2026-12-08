@@ -958,10 +958,14 @@ impl WindowSurface {
         let mut eff = *params;
         eff.pad1 = gpu.surface_is_srgb;
         eff.pad2 = self.opacity;
-        self.last_params = eff;
-        gpu.queue
-            .write_buffer(&self.params_buffer, 0, &as_bytes_shader_params(&eff));
+        let next_bytes = as_bytes_shader_params(&eff);
+        let prev_bytes = as_bytes_shader_params(&self.last_params);
         self.last_live2d_active = params.live2d != 0;
+        if next_bytes == prev_bytes {
+            return;
+        }
+        self.last_params = eff;
+        gpu.queue.write_buffer(&self.params_buffer, 0, &next_bytes);
     }
 
     fn set_opacity(&mut self, gpu: &GpuContext, opacity: f32) -> bool {
@@ -1600,13 +1604,29 @@ impl CharacterWindowState {
         assets_dir: &Path,
         gpu: &GpuContext,
     ) {
-        self.rig_parts = discover_and_load_rig(
+        let target_dir = crate::live2d_rig::discover_sidecar_dir(
             &manifest.shell_id,
             &manifest.dir_path,
             user_data_dir,
             assets_dir,
-            self.scope,
         );
+        if let (Some(ref target), Some(ref existing)) = (&target_dir, &self.rig_parts) {
+            if existing.sidecar_dir == *target {
+                self.sync_rig_with_current_surface(gpu);
+                return;
+            }
+        }
+        // Release prior CPU rig buffers before decoding the next rig to avoid double peak memory.
+        self.rig_parts = None;
+        self.rig_parts = target_dir.and_then(|dir| {
+            match crate::live2d_rig::load_character_rig(&dir, self.scope) {
+                Ok(opt) => opt,
+                Err(err) => {
+                    eprintln!("[Live2D Sidecar] Ignored rig '{}': {err}", manifest.shell_id);
+                    None
+                }
+            }
+        });
         self.sync_rig_with_current_surface(gpu);
     }
     fn sync_pos_from_window(&mut self) {
@@ -2988,6 +3008,7 @@ const TTS_ENGINE_CHOICES: &[(&str, &str)] = &[
     ("auto", "自動 (AivisSpeech→VOICEVOX→OS)"),
     ("aivisspeech", "AivisSpeech (port 10101)"),
     ("voicevox", "VOICEVOX (port 50021)"),
+    ("edge-tts", "Edge TTS (Neural)"),
     ("os", "OS 標準音声 (Native TTS)"),
 ];
 
@@ -2997,6 +3018,8 @@ const KINDLE_TTS_ENGINE_CHOICES: &[(&str, &str)] = &[
     ("aivisspeech", "AivisSpeech (port 10101)"),
     ("voicevox", "VOICEVOX (port 50021)"),
     ("coeiroink", "COEIROINK (port 50032)"),
+    ("edge-tts", "Edge TTS (Neural)"),
+    ("os", "OS 標準音声 (Native TTS)"),
 ];
 
 const KERO_ARCHETYPE_CHOICES: &[(&str, &str)] = &[
@@ -3043,6 +3066,7 @@ enum MenuCommand {
     TogglePomodoro,
     StopPomodoro,
     SkipPomodoro,
+    ShowFocusReport,
     ShowBacklog,
     CopyLastReply,
     MoveNextMonitor,
@@ -3509,6 +3533,11 @@ enum UserEvent {
         reply: mpsc::Sender<Result<Value, String>>,
     },
     ServerGetSettings(mpsc::Sender<Value>),
+    ServerGetFocus(mpsc::Sender<Value>),
+    ServerFocusAction {
+        req: crate::sstp_server::FocusActionReq,
+        reply: mpsc::Sender<Result<Value, String>>,
+    },
     ServerUpdateSettings {
         req: SettingsPatchReq,
         reply: mpsc::Sender<Result<Value, String>>,
@@ -3663,7 +3692,17 @@ impl ServerBackend for GuiServerBackend {
             let norm = eng.trim().to_ascii_lowercase();
             if !matches!(
                 norm.as_str(),
-                "auto" | "aivisspeech" | "aivis" | "voicevox" | "vv" | "coeiroink" | "os" | "native"
+                "auto"
+                    | "aivisspeech"
+                    | "aivis"
+                    | "voicevox"
+                    | "vv"
+                    | "coeiroink"
+                    | "edge-tts"
+                    | "edge"
+                    | "edgetts"
+                    | "os"
+                    | "native"
             ) {
                 return Err(format!("Invalid tts_engine: {eng}"));
             }
@@ -3672,7 +3711,19 @@ impl ServerBackend for GuiServerBackend {
             let norm = keng.trim().to_ascii_lowercase();
             if !matches!(
                 norm.as_str(),
-                "" | "inherit" | "default" | "auto" | "aivisspeech" | "aivis" | "voicevox" | "vv" | "coeiroink"
+                "" | "inherit"
+                    | "default"
+                    | "auto"
+                    | "aivisspeech"
+                    | "aivis"
+                    | "voicevox"
+                    | "vv"
+                    | "coeiroink"
+                    | "edge-tts"
+                    | "edge"
+                    | "edgetts"
+                    | "os"
+                    | "native"
             ) {
                 return Err(format!("Invalid kindle_tts_engine: {keng}"));
             }
@@ -3699,10 +3750,12 @@ impl ServerBackend for GuiServerBackend {
             }
         }
         let toggled_off = req.voice_tts == Some(false);
-        let switched_to_os = req
-            .tts_engine
-            .as_deref()
-            .is_some_and(|e| crate::config_store::normalize_tts_engine(e) == "os");
+        let switched_to_non_http = req.tts_engine.as_deref().is_some_and(|e| {
+            matches!(
+                crate::config_store::normalize_tts_engine(e).as_str(),
+                "os" | "edge-tts"
+            )
+        });
         let uninstall_uuid = req
             .uninstall_aivm_uuid
             .as_deref()
@@ -3728,11 +3781,11 @@ impl ServerBackend for GuiServerBackend {
         let cfg = self.config_store.get();
         if toggled_off {
             crate::companion_extras::stop_managed_tts_engine();
-        } else if switched_to_os {
+        } else if switched_to_non_http {
             crate::companion_extras::stop_managed_tts_engine();
             let _ = crate::companion_extras::ensure_tts_engine_ready_with_mode_blocking(
                 &cfg.voicevox_url,
-                "os",
+                &cfg.tts_engine,
                 false,
             );
         } else if need_engine_refresh {
@@ -4303,6 +4356,28 @@ impl ServerBackend for GuiServerBackend {
                 "Invalid knowledge action '{other}': expected status, add_folder, remove_folder, clear_folders, reindex, or search."
             )),
         }
+    }
+
+    fn get_focus(&self) -> Value {
+        let (tx, rx) = mpsc::channel();
+        if self.proxy.send_event(UserEvent::ServerGetFocus(tx)).is_ok() {
+            if let Ok(v) = rx.recv_timeout(Duration::from_secs(2)) {
+                return v;
+            }
+        }
+        let summary = crate::focus_stats::current_focus_summary();
+        json!({
+            "stats": crate::focus_stats::focus_summary_json(&summary),
+        })
+    }
+
+    fn on_focus_action(&self, req: crate::sstp_server::FocusActionReq) -> Result<Value, String> {
+        let (tx, rx) = mpsc::channel();
+        self.proxy
+            .send_event(UserEvent::ServerFocusAction { req, reply: tx })
+            .map_err(|_| "GUI event loop closed".to_string())?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "Timed out waiting for focus action".to_string())?
     }
 }
 
@@ -4963,6 +5038,10 @@ impl AppRuntime {
         let characters_hidden = self.characters_hidden_by_user;
         let pomodoro_preset_label = self.pomodoro.format_preset_label(ui_lang);
         let pomodoro_button_label = self.pomodoro.format_button_label(ui_lang);
+        let focus_summary_label = crate::focus_stats::format_focus_compact_label(
+            &crate::focus_stats::current_focus_summary(),
+            ui_lang,
+        );
         let power_save_label = crate::i18n::power_save_label(ui_lang, &cfg.power_save_mode).to_string();
         let active_shell_name = self
             .shell_manager
@@ -5102,6 +5181,7 @@ impl AppRuntime {
             characters_hidden,
             pomodoro_preset_label,
             pomodoro_button_label,
+            focus_summary_label,
             power_save_label,
             installed_aivm_models: crate::companion_extras::cached_installed_aivm_models(),
             aivm_busy_label: self.aivm_busy_label.clone(),
@@ -5929,6 +6009,25 @@ impl AppRuntime {
         }
     }
 
+    fn build_focus_snapshot(&self) -> Value {
+        let summary = crate::focus_stats::current_focus_summary();
+        json!({
+            "pomodoro": self.pomodoro.snapshot_json(),
+            "stats": crate::focus_stats::focus_summary_json(&summary),
+        })
+    }
+
+    fn show_focus_report_in_balloon(&mut self) {
+        let summary = crate::focus_stats::current_focus_summary();
+        let script = crate::focus_stats::build_focus_report_script(
+            &summary,
+            self.effective_ui_lang(),
+        );
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
     fn apply_pomodoro_action(&mut self, action: &str) {
         match action.trim().to_ascii_lowercase().as_str() {
             "start" => self.pomodoro.start_focus(),
@@ -5940,8 +6039,18 @@ impl AppRuntime {
             "stop" => self.pomodoro.stop(),
             "skip" => {
                 if let Some(trans) = self.pomodoro.skip_phase() {
-                    let script = crate::accessory_utils::build_pomodoro_transition_script(
+                    let summary = if matches!(
                         trans,
+                        crate::accessory_utils::PomodoroTransition::FocusCompleted { .. }
+                    ) && !self.smoke_mode
+                    {
+                        crate::focus_stats::record_focus_session(self.pomodoro.work_mins, None)
+                    } else {
+                        crate::focus_stats::current_focus_summary()
+                    };
+                    let script = crate::accessory_utils::build_pomodoro_transition_script_with_stats(
+                        trans,
+                        &summary,
                         self.effective_ui_lang(),
                     );
                     let _ = self
@@ -6207,6 +6316,10 @@ impl AppRuntime {
             }
             SettingsAction::SkipPomodoro => {
                 self.apply_pomodoro_action("skip");
+            }
+            SettingsAction::ShowFocusReport => {
+                self.show_focus_report_in_balloon();
+                return;
             }
             SettingsAction::ShowBacklog => {
                 self.show_backlog_in_balloon();
@@ -6883,6 +6996,10 @@ impl AppRuntime {
                 });
             }
             rows.push(MenuRow {
+                label: ui_s.menu_focus_report.to_string(),
+                cmd: MenuCommand::ShowFocusReport,
+            });
+            rows.push(MenuRow {
                 label: format!("  {}", ui_s.menu_show_backlog),
                 cmd: MenuCommand::ShowBacklog,
             });
@@ -7321,6 +7438,11 @@ impl AppRuntime {
         if self.pomodoro.is_active() {
             add_item(&view_sub, ui_s.menu_pomo_stop, MenuCommand::StopPomodoro);
         }
+        add_item(
+            &view_sub,
+            ui_s.menu_focus_report.trim(),
+            MenuCommand::ShowFocusReport,
+        );
         add_item(&view_sub, ui_s.menu_show_backlog, MenuCommand::ShowBacklog);
         add_item(&view_sub, ui_s.menu_copy_last, MenuCommand::CopyLastReply);
         add_item(&view_sub, ui_s.menu_next_monitor, MenuCommand::MoveNextMonitor);
@@ -7938,6 +8060,9 @@ impl AppRuntime {
                 self.rebuild_tray_menu();
                 self.redraw_settings_panel();
             }
+            MenuCommand::ShowFocusReport => {
+                self.show_focus_report_in_balloon();
+            }
             MenuCommand::TestVoice(scope) => {
                 self.preview_voice(scope);
             }
@@ -8043,7 +8168,7 @@ impl AppRuntime {
                     .config_store
                     .get_shell_voice_profile(&updated.active_shell_id);
                 let (arch, _) = self.active_kero_voice_archetype();
-                if norm == "os" {
+                if matches!(norm.as_str(), "os" | "edge-tts") {
                     crate::companion_extras::stop_managed_tts_engine();
                 }
                 self.rebuild_tray_menu();
@@ -8052,7 +8177,7 @@ impl AppRuntime {
                     self.apply_status_feedback(format!("音声エンジンを「{norm}」へ切替中…"));
                     let proxy = self.proxy.clone();
                     let v_url = updated.voicevox_url.clone();
-                    let allow_spawn = norm != "os";
+                    let allow_spawn = !matches!(norm.as_str(), "os" | "edge-tts");
                     std::thread::spawn(move || {
                         let status =
                             crate::companion_extras::ensure_tts_engine_ready_with_mode_blocking(
@@ -10837,6 +10962,7 @@ impl AppRuntime {
             if self.pomodoro.is_active() {
                 return Err("btn_pomo_stop でポモドーロが停止されませんでした".to_string());
             }
+            click_target(self, "btn_focus_report")?;
             self.backlog.push_from_actions(
                 &parse_dialogue("\\0\\s[5]バックログ検証メッセージ\\e"),
                 "08:00:00".to_string(),
@@ -10861,7 +10987,7 @@ impl AppRuntime {
             }
             click_target(self, "btn_next_monitor")?;
 
-            self.handle_scroll(settings_id, -90.0);
+            self.handle_scroll(settings_id, -180.0);
             click_target(self, "cyc_power_save_next")?;
             if self.config_store.get().power_save_mode != "on" {
                 return Err(format!(
@@ -11714,6 +11840,72 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
             UserEvent::ServerGetSettings(tx) => {
                 let _ = tx.send(self.build_settings_snapshot());
             }
+            UserEvent::ServerGetFocus(tx) => {
+                let _ = tx.send(self.build_focus_snapshot());
+            }
+            UserEvent::ServerFocusAction { req, reply } => {
+                if let Some(idx) = req.preset_idx {
+                    if idx >= crate::accessory_utils::POMODORO_PRESETS.len() {
+                        let _ = reply.send(Err(format!(
+                            "Invalid preset_idx: must be 0..{}",
+                            crate::accessory_utils::POMODORO_PRESETS.len() - 1
+                        )));
+                        return;
+                    }
+                    self.config_store.update(ConfigPatch {
+                        pomodoro_preset_idx: Some(idx),
+                        ..Default::default()
+                    });
+                    self.pomodoro.set_preset(idx);
+                }
+                let act = req
+                    .action
+                    .as_deref()
+                    .unwrap_or("status")
+                    .trim()
+                    .to_ascii_lowercase();
+                match act.as_str() {
+                    "status" => {}
+                    "start" | "pause" | "toggle" | "stop" | "skip" => {
+                        self.apply_pomodoro_action(&act);
+                    }
+                    "record_session" => {
+                        let mins = req.minutes.unwrap_or(self.pomodoro.work_mins);
+                        if !(crate::focus_stats::MIN_FOCUS_MINS
+                            ..=crate::focus_stats::MAX_FOCUS_MINS)
+                            .contains(&mins)
+                        {
+                            let _ = reply.send(Err(format!(
+                                "Invalid minutes: must be {}..={}",
+                                crate::focus_stats::MIN_FOCUS_MINS,
+                                crate::focus_stats::MAX_FOCUS_MINS
+                            )));
+                            return;
+                        }
+                        let _ = crate::focus_stats::record_focus_session(
+                            mins,
+                            req.label.as_deref(),
+                        );
+                    }
+                    "report" => {
+                        if !self.smoke_mode {
+                            self.show_focus_report_in_balloon();
+                        }
+                    }
+                    "reset" => {
+                        let _ = crate::focus_stats::reset_focus_stats();
+                    }
+                    other => {
+                        let _ = reply.send(Err(format!(
+                            "Invalid focus action '{other}': expected status, start, pause, toggle, stop, skip, record_session, report, or reset."
+                        )));
+                        return;
+                    }
+                }
+                self.rebuild_tray_menu();
+                self.redraw_settings_panel();
+                let _ = reply.send(Ok(self.build_focus_snapshot()));
+            }
             UserEvent::ServerGetBacklog(tx) => {
                 let entries = self.backlog.entries_newest_first();
                 let _ = tx.send(json!({
@@ -12235,9 +12427,19 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
         // Pomodoro countdown & phase transition notifications
         if let Some(trans) = self.pomodoro.tick() {
             self.sync_pomodoro_pose();
+            let summary = if matches!(
+                trans,
+                crate::accessory_utils::PomodoroTransition::FocusCompleted { .. }
+            ) && !self.smoke_mode
+            {
+                crate::focus_stats::record_focus_session(self.pomodoro.work_mins, None)
+            } else {
+                crate::focus_stats::current_focus_summary()
+            };
             if !eff_hidden {
-                let script = crate::accessory_utils::build_pomodoro_transition_script(
+                let script = crate::accessory_utils::build_pomodoro_transition_script_with_stats(
                     trans,
+                    &summary,
                     self.effective_ui_lang(),
                 );
                 let _ = self

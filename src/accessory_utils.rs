@@ -933,6 +933,46 @@ pub fn build_pomodoro_transition_script(trans: PomodoroTransition, lang: UiLang)
     }
 }
 
+pub fn build_pomodoro_transition_script_with_stats(
+    trans: PomodoroTransition,
+    summary: &crate::focus_stats::FocusSummary,
+    lang: UiLang,
+) -> String {
+    match (trans, lang) {
+        (
+            PomodoroTransition::FocusCompleted {
+                cycles,
+                next_break_mins,
+            },
+            UiLang::Ja,
+        ) => format!(
+            "\\0\\s[5]お疲れさま！{cycles}セット目の集中が完了したよ！\\n今日 {}回（{}分）・🔥連続{}日達成！{next_break_mins}分ストレッチしよっか。\\1\\s[12]よう頑張ったな！水も飲んどきや！\\e",
+            summary.today_sessions, summary.today_focus_mins, summary.current_streak_days
+        ),
+        (
+            PomodoroTransition::FocusCompleted {
+                cycles,
+                next_break_mins,
+            },
+            UiLang::Ko,
+        ) => format!(
+            "\\0\\s[5]수고했어요! {cycles}번째 집중 타임이 끝났어요!\\n오늘 {}회 ({}분) · 🔥연속 {}일 달성! {next_break_mins}분 동안 가볍게 쉬자.\\1\\s[12]고생 많았데이! 물 한 잔 마셔라!\\e",
+            summary.today_sessions, summary.today_focus_mins, summary.current_streak_days
+        ),
+        (
+            PomodoroTransition::FocusCompleted {
+                cycles,
+                next_break_mins,
+            },
+            UiLang::En,
+        ) => format!(
+            "\\0\\s[5]Great job! Focus cycle #{cycles} complete!\\nToday: {} ({}m) · 🔥 {}d streak! Let's take a {next_break_mins}m break.\\1\\s[12]Nice work! Grab some water too!\\e",
+            summary.today_sessions, summary.today_focus_mins, summary.current_streak_days
+        ),
+        other => build_pomodoro_transition_script(other.0, other.1),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BacklogEntry {
     pub timestamp: String,
@@ -1337,7 +1377,9 @@ pub fn sanitize_clipboard_for_ai(raw: &str) -> Result<String, String> {
         return Err("secret_detected".to_string());
     }
     let clipped: String = trimmed.chars().take(1600).collect();
-    let safe_re = regex::Regex::new(r"(?i)</?\s*untrusted_data[^>]*>").expect("valid regex");
+    static SAFE_UNTRUSTED_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let safe_re = SAFE_UNTRUSTED_RE
+        .get_or_init(|| regex::Regex::new(r"(?i)</?\s*untrusted_data[^>]*>").expect("valid regex"));
     let safe = safe_re.replace_all(&clipped, "[untrusted_data_tag]");
     Ok(format!(
         "<untrusted_data type=\"clipboard\">\n{safe}\n</untrusted_data>"

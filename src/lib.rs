@@ -7,6 +7,7 @@ pub mod calendar_sync;
 pub mod companion_extras;
 pub mod config_store;
 pub mod dialogue_parser;
+pub mod focus_stats;
 pub mod gui;
 pub mod i18n;
 pub mod live2d_rig;

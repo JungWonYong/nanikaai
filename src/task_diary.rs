@@ -275,8 +275,13 @@ pub fn save_diary_history_to(dir: &Path, history: &[TaskDiary]) -> Result<(), St
         .collect();
     let payload = serde_json::to_string_pretty(&trimmed)
         .map_err(|e| format!("serialize diary history failed: {e}"))?;
-    let tmp_path = dir.join("diary_history.json.tmp");
     let dst_path = dir.join("diary_history.json");
+    if let Ok(existing) = fs::read_to_string(&dst_path) {
+        if existing == payload {
+            return Ok(());
+        }
+    }
+    let tmp_path = dir.join("diary_history.json.tmp");
     fs::write(&tmp_path, payload).map_err(|e| format!("write diary tmp failed: {e}"))?;
     if fs::rename(&tmp_path, &dst_path).is_err() {
         // Windows `fs::rename` fails when destination exists; remove & retry cleanly.

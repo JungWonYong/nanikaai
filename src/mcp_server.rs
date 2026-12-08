@@ -3,7 +3,7 @@ use crate::builtin_tools::is_sensitive_path;
 use crate::companion_extras::is_blocked_drop_target;
 use crate::narrator::is_narratable_extension;
 use crate::sstp_server::{
-    DiaryActionReq, KnowledgeActionReq, MemoActionReq, NarrateReq, ServerBackend,
+    DiaryActionReq, FocusActionReq, KnowledgeActionReq, MemoActionReq, NarrateReq, ServerBackend,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -453,6 +453,59 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_focus_stats",
+            "description": "Read the user's live Pomodoro timer status and persistent focus streak analytics (today's sessions/minutes, current & best streak days, 7-day trend, recent sessions, and Markdown report).",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_pomodoro_control",
+            "description": "Control the NanikaAi Pomodoro timer (start, pause, toggle, stop, skip), trigger a spoken focus report, or record a completed focus session into persistent daily focus streak stats.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "start", "pause", "toggle", "stop", "skip", "record_session", "report"],
+                        "description": "Pomodoro or focus action to perform."
+                    },
+                    "preset_idx": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 4,
+                        "description": "Optional Pomodoro preset index (0=25/5, 1=50/10, 2=15/3, 3=45/15, 4=52/17)."
+                    },
+                    "minutes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 240,
+                        "description": "Focus duration in minutes when `action` is `record_session` (default: 25)."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Optional task label when `action` is `record_session` (max 80 chars, secrets redacted)."
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -498,6 +551,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://knowledge",
             "name": "Offline Local Knowledge Base",
             "description": "Summary of registered local markdown/text knowledge folders, indexed file list, and chunk counts.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://focus/stats",
+            "name": "Pomodoro Focus Streak & Stats",
+            "description": "Persistent daily focus streak, today's completed Pomodoro sessions/minutes, 7-day trend, and live timer state.",
             "mimeType": "application/json"
         }),
     ]
@@ -605,9 +664,12 @@ fn build_status_snapshot(backend: &dyn ServerBackend) -> Value {
     let mut health = backend.get_health();
     let mut narration = backend.get_narration();
     let mut diary = backend.get_diary();
+    let mut focus = backend.get_focus();
     strip_sensitive_fields(&mut health);
     strip_sensitive_fields(&mut narration);
     strip_sensitive_fields(&mut diary);
+    strip_sensitive_fields(&mut focus);
+    let stats = focus.get("stats").cloned().unwrap_or_else(|| json!({}));
     json!({
         "version": env!("CARGO_PKG_VERSION"),
         "health": health,
@@ -617,6 +679,12 @@ fn build_status_snapshot(backend: &dyn ServerBackend) -> Value {
             "progress": diary.get("progress").cloned().unwrap_or_else(|| json!("")),
             "completed": diary.get("completed").cloned().unwrap_or_else(|| json!(0)),
             "total": diary.get("total").cloned().unwrap_or_else(|| json!(0))
+        },
+        "focus": {
+            "today_sessions": stats.get("today_sessions").cloned().unwrap_or_else(|| json!(0)),
+            "today_focus_mins": stats.get("today_focus_mins").cloned().unwrap_or_else(|| json!(0)),
+            "current_streak_days": stats.get("current_streak_days").cloned().unwrap_or_else(|| json!(0)),
+            "best_streak_days": stats.get("best_streak_days").cloned().unwrap_or_else(|| json!(0))
         }
     })
 }
@@ -1032,6 +1100,73 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_focus_stats" => {
+            let mut val = backend.get_focus();
+            strip_sensitive_fields(&mut val);
+            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+            Ok(tool_ok(text, val))
+        }
+        "nanikaai_pomodoro_control" => {
+            let Some(action) = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(tool_err("`action` is required."));
+            };
+            if !matches!(
+                action.as_str(),
+                "status" | "start" | "pause" | "toggle" | "stop" | "skip" | "record_session" | "report"
+            ) {
+                return Ok(tool_err(format!(
+                    "Invalid focus action '{action}': expected status, start, pause, toggle, stop, skip, record_session, or report."
+                )));
+            }
+            let preset_idx = args
+                .get("preset_idx")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            if let Some(idx) = preset_idx {
+                if idx >= crate::accessory_utils::POMODORO_PRESETS.len() {
+                    return Ok(tool_err(format!(
+                        "Invalid preset_idx {idx}: must be 0..{}.",
+                        crate::accessory_utils::POMODORO_PRESETS.len() - 1
+                    )));
+                }
+            }
+            let minutes = args.get("minutes").and_then(Value::as_u64).map(|n| n as u32);
+            if let Some(m) = minutes {
+                if !(crate::focus_stats::MIN_FOCUS_MINS..=crate::focus_stats::MAX_FOCUS_MINS)
+                    .contains(&m)
+                {
+                    return Ok(tool_err(format!(
+                        "Invalid minutes {m}: must be {}..={}.",
+                        crate::focus_stats::MIN_FOCUS_MINS,
+                        crate::focus_stats::MAX_FOCUS_MINS
+                    )));
+                }
+            }
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let req = FocusActionReq {
+                action: Some(action),
+                minutes,
+                label,
+                preset_idx,
+            };
+            match backend.on_focus_action(req) {
+                Ok(mut val) => {
+                    strip_sensitive_fields(&mut val);
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -1064,6 +1199,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
             }
             k
         }
+        "nanikaai://focus/stats" => backend.get_focus(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

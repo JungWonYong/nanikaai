@@ -1371,6 +1371,60 @@ fn spec_comp_04_headless_tts_speaker_discovery_and_profile_voice() {
         pick_speaker_pair_for_archetype(&cast_pool, KeroVoiceArchetype::YouthMale),
         (Some(1001), Some(1004), false)
     );
+
+    // Edge TTS & OS Native TTS engine normalization, voice discovery, and speaker pairing
+    {
+        use nanikaai::companion_extras::{
+            edge_tts_short_name_for_id, edge_tts_voice_options,
+            ensure_tts_engine_ready_with_mode_blocking, is_edge_tts_style_id, is_os_tts_style_id,
+            parse_windows_os_voices,
+        };
+        use nanikaai::config_store::{
+            normalize_kindle_tts_engine, normalize_tts_engine, resolve_kindle_tts_engine,
+        };
+        assert_eq!(normalize_tts_engine("edge-tts"), "edge-tts");
+        assert_eq!(normalize_tts_engine("edge"), "edge-tts");
+        assert_eq!(normalize_kindle_tts_engine("edge-tts"), "edge-tts");
+        assert_eq!(normalize_kindle_tts_engine("os"), "os");
+        assert_eq!(resolve_kindle_tts_engine("inherit", "edge-tts"), "edge-tts");
+        assert_eq!(resolve_kindle_tts_engine("inherit", "os"), "os");
+        assert!(nanikaai::sstp_server::validate_voice_config_req(
+            &nanikaai::sstp_server::VoiceConfigReq {
+                tts_engine: Some("edge-tts".to_string()),
+                kindle_tts_engine: Some("os".to_string()),
+                ..Default::default()
+            }
+        )
+        .is_ok());
+
+        let edge_st = ensure_tts_engine_ready_with_mode_blocking("", "edge-tts", false);
+        assert!(edge_st.voices.len() >= 10);
+        assert!(edge_st.voices.iter().all(|v| is_edge_tts_style_id(v.style_id)));
+        let (es0, es1, _) =
+            pick_speaker_pair_for_archetype(&edge_tts_voice_options(), KeroVoiceArchetype::Boyish);
+        assert_eq!(es0.and_then(edge_tts_short_name_for_id), Some("ja-JP-NanamiNeural"));
+        assert_eq!(es1.and_then(edge_tts_short_name_for_id), Some("ja-JP-KeitaNeural"));
+
+        let win_os = parse_windows_os_voices(
+            "winrt|id1|Microsoft Ayumi|ja-JP|Female\nwinrt|id2|Microsoft Ichiro|ja-JP|Male\n",
+        );
+        assert_eq!(win_os.len(), 2);
+        assert!(win_os.iter().all(|v| is_os_tts_style_id(v.style_id)));
+        let win_opts: Vec<TtsVoiceOption> = win_os
+            .iter()
+            .map(|e| TtsVoiceOption {
+                style_id: e.style_id,
+                speaker_name: e.speaker_name.clone(),
+                style_name: e.locale.clone(),
+                label: format!("{} ({})", e.speaker_name, e.locale),
+            })
+            .collect();
+        let (ws0, ws1, wfb) =
+            pick_speaker_pair_for_archetype(&win_opts, KeroVoiceArchetype::Boyish);
+        assert!(!wfb);
+        assert_eq!(ws0, Some(win_os[0].style_id));
+        assert_eq!(ws1, Some(win_os[1].style_id));
+    }
 }
 
 #[test]
@@ -1867,6 +1921,7 @@ fn spec_cfg_01_and_ui_06_home_dotdir_settings_panel_and_api() {
         characters_hidden: false,
         pomodoro_preset_label: "25分集中 / 5分休憩".to_string(),
         pomodoro_button_label: "🍅 集中開始 (25分)".to_string(),
+        focus_summary_label: "今日 2回 (50分) · 連続3日 · 週計150分".to_string(),
         power_save_label: "自動 (バッテリー省電力)".to_string(),
         installed_aivm_models: Vec::new(),
         aivm_busy_label: None,
@@ -2417,6 +2472,7 @@ fn spec_ui_07_ui_language_os_auto_fallback_and_switching() {
             characters_hidden: false,
             pomodoro_preset_label: "25m Focus / 5m Break".to_string(),
             pomodoro_button_label: "🍅 Focus (25m)".to_string(),
+            focus_summary_label: "Today 2 (50m) · Streak 3d · 7d 150m".to_string(),
             power_save_label: "Auto".to_string(),
             installed_aivm_models: Vec::new(),
             aivm_busy_label: None,
@@ -4292,7 +4348,8 @@ fn spec_comp_07_aivis_emotional_narration_epub_text_and_prosody() {
         assert_eq!(normalize_kindle_tts_engine("aivis"), "aivisspeech");
         assert_eq!(normalize_kindle_tts_engine(""), "inherit");
         assert_eq!(resolve_kindle_tts_engine("inherit", "aivisspeech"), "aivisspeech");
-        assert_eq!(resolve_kindle_tts_engine("inherit", "os"), "auto");
+        assert_eq!(resolve_kindle_tts_engine("inherit", "os"), "os");
+        assert_eq!(resolve_kindle_tts_engine("inherit", "edge-tts"), "edge-tts");
         assert_eq!(resolve_kindle_tts_engine("voicevox", "aivisspeech"), "voicevox");
 
         let voices = vec![
@@ -4693,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 13);
-    assert_eq!(disc["resource_count"], 6);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 15);
+    assert_eq!(disc["resource_count"], 7);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -4949,7 +5006,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 6);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 7);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -5520,5 +5577,282 @@ fn spec_acc_08_diary_history_row_focus_and_markdown_export() {
 
     handle.stop();
     let _ = clear_diary();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+static FOCUS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn spec_acc_09_pomodoro_focus_streak_persistence_api_and_mcp() {
+    let _guard = FOCUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = std::env::temp_dir().join(format!(
+        "nanikaai_spec_acc_09_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let stats_path = tmp.join("focus_stats.json");
+    std::env::set_var("NANIKAAI_FOCUS_STATS_PATH", &stats_path);
+
+    // 1. Pure streak & persistence invariants
+    use nanikaai::focus_stats::{
+        build_focus_report_script, current_focus_summary, focus_summary_json,
+        format_focus_compact_label, format_focus_markdown, load_focus_stats_from_path,
+        record_focus_session, record_focus_session_at, reset_focus_stats, save_focus_stats_to_path,
+        summarize_at, FocusStatsData,
+    };
+    let _ = reset_focus_stats();
+
+    let mut data = FocusStatsData::default();
+    let d1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+    let d2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+    let d3 = chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+    record_focus_session_at(&mut data, d1, "2026-12-07 10:00", 25, Some("Design"));
+    record_focus_session_at(&mut data, d2, "2026-12-08 11:00", 50, Some("Implement"));
+    let grace_summary = summarize_at(&data, d3);
+    assert_eq!(grace_summary.current_streak_days, 2);
+    assert_eq!(grace_summary.best_streak_days, 2);
+    assert_eq!(grace_summary.last_7_days.len(), 7);
+
+    let secret_lbl = ["sk-", "proj-9999888877776666"].concat();
+    record_focus_session_at(&mut data, d3, "2026-12-09 01:20", 25, Some(&secret_lbl));
+    let s3 = summarize_at(&data, d3);
+    assert_eq!(s3.current_streak_days, 3);
+    assert_eq!(s3.today_sessions, 1);
+    assert_eq!(s3.today_focus_mins, 25);
+    assert_eq!(s3.recent_sessions[0].label, "[redacted]");
+    assert!(format_focus_markdown(&s3).contains("# NanikaAi Focus Report"));
+    assert!(build_focus_report_script(&s3, UiLang::Ja).contains("__pomo_start__"));
+
+    let wrote1 = save_focus_stats_to_path(&stats_path, &data).unwrap();
+    assert!(wrote1);
+    let wrote2 = save_focus_stats_to_path(&stats_path, &data).unwrap();
+    assert!(!wrote2, "dirty-check should skip identical writes");
+    assert_eq!(load_focus_stats_from_path(&stats_path), data);
+
+    // 2. Settings Panel Tab 1 renders focus streak readout & Report / Skip hit targets
+    let store = ConfigStore::new(Some(tmp.clone()));
+    let mut model = SettingsPanelModel::new();
+    let mut tr = TextRenderer::new();
+    let panel_data = SettingsPanelData {
+        cfg: store.get(),
+        config_path_display: tmp.join("config.json").display().to_string(),
+        active_shell_name: "Neo Default".to_string(),
+        active_balloon_name: "Clean Glass".to_string(),
+        provider_label: "Ollama".to_string(),
+        tts_engine_label: "Auto".to_string(),
+        sakura_voice_label: "Auto".to_string(),
+        kero_voice_label: "Auto".to_string(),
+        kero_archetype_label: "Boy".to_string(),
+        kindle_tts_engine_label: "Auto".to_string(),
+        kindle_voice_label: "Auto".to_string(),
+        recommended_local_ai_hint: "RAM 16GB -> gemma4:e4b".to_string(),
+        local_ai_setup_busy: false,
+        interests_summary: String::new(),
+        ui_lang: UiLang::Ja,
+        ui_language_label: "日本語".to_string(),
+        characters_hidden: false,
+        pomodoro_preset_label: "25分集中 / 5分休憩 (長15分)".to_string(),
+        pomodoro_button_label: "🍅 集中開始 (25分)".to_string(),
+        focus_summary_label: format_focus_compact_label(&s3, UiLang::Ja),
+        power_save_label: "自動".to_string(),
+        installed_aivm_models: Vec::new(),
+        aivm_busy_label: None,
+        calendar_status_summary: "未連携".to_string(),
+        calendar_briefing_label: "2時間ごと".to_string(),
+        calendar_travel_label: "30分".to_string(),
+    };
+    model.select_tab(1);
+    let bmp = model.render(&panel_data, &mut tr, 2.0);
+    assert!(bmp.count_opaque_pixels() > 50_000);
+    // Scroll through Tab 1 to locate the Focus Report button in the viewport
+    let mut report_pt = None;
+    let max_s = model.max_scroll_px.max(0.0);
+    let mut s_y = 0.0_f32;
+    loop {
+        model.scroll_px = s_y.min(max_s);
+        let _ = model.render(&panel_data, &mut tr, 2.0);
+        if let Some(pt) = model.target_center("btn_focus_report") {
+            report_pt = Some(pt);
+            break;
+        }
+        if s_y >= max_s {
+            break;
+        }
+        s_y += 120.0;
+    }
+    let report_pt = report_pt.expect("btn_focus_report hit target on Tab 1");
+    let (_, _, report_act) = model.handle_mouse_press(report_pt);
+    assert_eq!(report_act, Some(SettingsAction::ShowFocusReport));
+
+    // 3. HTTP /api/focus and MCP nanikaai_focus_stats / nanikaai_pomodoro_control / nanikaai://focus/stats
+    let _ = reset_focus_stats();
+
+    struct FocusTestBackend {
+        timer: std::sync::Mutex<nanikaai::accessory_utils::PomodoroTimer>,
+    }
+    impl ServerBackend for FocusTestBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _message: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _event: &str, _detail: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_focus(&self) -> Value {
+            let pomo = self.timer.lock().unwrap().snapshot_json();
+            let summary = current_focus_summary();
+            json!({
+                "pomodoro": pomo,
+                "stats": focus_summary_json(&summary),
+            })
+        }
+        fn on_focus_action(
+            &self,
+            req: nanikaai::sstp_server::FocusActionReq,
+        ) -> Result<Value, String> {
+            if let Some(idx) = req.preset_idx {
+                self.timer.lock().unwrap().set_preset(idx);
+            }
+            let act = req
+                .action
+                .as_deref()
+                .unwrap_or("status")
+                .trim()
+                .to_ascii_lowercase();
+            match act.as_str() {
+                "status" => {}
+                "start" => self.timer.lock().unwrap().start_focus(),
+                "stop" => self.timer.lock().unwrap().stop(),
+                "record_session" => {
+                    let mins = req.minutes.unwrap_or(25);
+                    let _ = record_focus_session(mins, req.label.as_deref());
+                }
+                "report" => {}
+                other => return Err(format!("Invalid focus action: {other}")),
+            }
+            Ok(self.get_focus())
+        }
+    }
+
+    let backend = Arc::new(FocusTestBackend {
+        timer: std::sync::Mutex::new(nanikaai::accessory_utils::PomodoroTimer::new(0)),
+    });
+    let mut handle = start_dual_server(backend, 0, 0).expect("start_dual_server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // POST /api/focus record_session
+    let rec_resp: Value = client
+        .post(format!("{base}/api/focus"))
+        .json(&json!({ "action": "record_session", "minutes": 25, "label": "Rust Focus Sprint" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(rec_resp["ok"], true);
+    assert_eq!(rec_resp["stats"]["today_sessions"], 1);
+    assert_eq!(rec_resp["stats"]["today_focus_mins"], 25);
+    assert_eq!(rec_resp["stats"]["current_streak_days"], 1);
+
+    // Invalid action -> 400
+    let bad_resp = client
+        .post(format!("{base}/api/focus"))
+        .json(&json!({ "action": "invalid_cmd" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // GET /api/focus
+    let get_resp: Value = client
+        .get(format!("{base}/api/focus"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(get_resp["ok"], true);
+    assert_eq!(get_resp["stats"]["today_sessions"], 1);
+
+    // MCP nanikaai_pomodoro_control + nanikaai_focus_stats + nanikaai://focus/stats
+    let mcp_ctrl: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_pomodoro_control",
+                "arguments": { "action": "start", "preset_idx": 1 }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_ctrl["result"]["isError"], false);
+    assert_eq!(mcp_ctrl["result"]["structuredContent"]["pomodoro"]["phase"], "focus");
+    assert_eq!(mcp_ctrl["result"]["structuredContent"]["pomodoro"]["work_mins"], 50);
+
+    let mcp_stats: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": { "name": "nanikaai_focus_stats", "arguments": {} }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_stats["result"]["isError"], false);
+    assert_eq!(mcp_stats["result"]["structuredContent"]["stats"]["today_sessions"], 1);
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 303,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://focus/stats" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_text = mcp_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(res_text.contains("Rust Focus Sprint"));
+
+    handle.stop();
+    let _ = reset_focus_stats();
+    std::env::remove_var("NANIKAAI_FOCUS_STATS_PATH");
     let _ = fs::remove_dir_all(&tmp);
 }

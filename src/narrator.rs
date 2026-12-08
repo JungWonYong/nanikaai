@@ -1,6 +1,8 @@
 use crate::companion_extras::{
-    ensure_tts_engine_ready_with_mode_blocking, fetch_voices_from_engine, is_blocked_drop_target,
-    TtsVoiceOption,
+    edge_tts_short_name_for_id, ensure_tts_engine_ready_with_mode_blocking,
+    fetch_voices_from_engine, is_blocked_drop_target, is_os_tts_style_id,
+    resolve_os_tts_voice_by_id, synthesize_edge_tts_mp3_to_file, try_os_tts_blocking_with_voice,
+    KeroVoiceArchetype, TtsVoiceOption,
 };
 use crate::dialogue_parser::{parse_dialogue, DialogueAction};
 use crate::i18n::UiLang;
@@ -226,7 +228,8 @@ fn decode_html_entities(input: &str) -> String {
         .replace("&apos;", "'")
         .replace("&#x3000;", " ")
         .replace("&#12288;", " ");
-    let num_re = Regex::new(r"&#(x[0-9a-fA-F]+|[0-9]+);").unwrap();
+    static NUM_RE: OnceLock<Regex> = OnceLock::new();
+    let num_re = NUM_RE.get_or_init(|| Regex::new(r"&#(x[0-9a-fA-F]+|[0-9]+);").unwrap());
     out = num_re
         .replace_all(&out, |caps: &regex::Captures| {
             let raw = &caps[1];
@@ -247,10 +250,14 @@ fn decode_html_entities(input: &str) -> String {
 /// Returns `(cleaned_plain_text, has_emphasis)`.
 pub fn normalize_xhtml_block_for_tts(html: &str) -> (String, bool) {
     let mut has_emphasis = html.contains("bouten");
-    let rp_re = Regex::new(r"(?is)<rp\b[^>]*>.*?</rp>").unwrap();
-    let ruby_re = Regex::new(r"(?is)<ruby\b([^>]*)>(.*?)</ruby>").unwrap();
-    let rt_re = Regex::new(r"(?is)<rt\b[^>]*>(.*?)</rt>").unwrap();
-    let tag_re = Regex::new(r"(?is)<[^>]+>").unwrap();
+    static RP_RE: OnceLock<Regex> = OnceLock::new();
+    static RUBY_RE: OnceLock<Regex> = OnceLock::new();
+    static RT_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let rp_re = RP_RE.get_or_init(|| Regex::new(r"(?is)<rp\b[^>]*>.*?</rp>").unwrap());
+    let ruby_re = RUBY_RE.get_or_init(|| Regex::new(r"(?is)<ruby\b([^>]*)>(.*?)</ruby>").unwrap());
+    let rt_re = RT_RE.get_or_init(|| Regex::new(r"(?is)<rt\b[^>]*>(.*?)</rt>").unwrap());
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"(?is)<[^>]+>").unwrap());
 
     let no_rp = rp_re.replace_all(html, "");
     let replaced_ruby = ruby_re.replace_all(&no_rp, |caps: &regex::Captures| {
@@ -290,27 +297,37 @@ pub fn clean_text_for_tts(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let kaomoji_re =
-        Regex::new(r"[（(]\s*[\^;；・ω｀´\-_~*°∀▽Д]+\s*[)）]").unwrap();
-    let deco_re =
-        Regex::new(r"^[＊*◆◇■□●○★☆▲△▼▽\-_=＝~～・─―—\s]+$").unwrap();
+    static KAOMOJI_RE: OnceLock<Regex> = OnceLock::new();
+    static DECO_RE: OnceLock<Regex> = OnceLock::new();
+    static B1_RE: OnceLock<Regex> = OnceLock::new();
+    static B2_RE: OnceLock<Regex> = OnceLock::new();
+    static B3_RE: OnceLock<Regex> = OnceLock::new();
+    static DASH_RE: OnceLock<Regex> = OnceLock::new();
+    static ELL_RE: OnceLock<Regex> = OnceLock::new();
+    static DOT_RE: OnceLock<Regex> = OnceLock::new();
+    static WS_RE: OnceLock<Regex> = OnceLock::new();
+    let kaomoji_re = KAOMOJI_RE
+        .get_or_init(|| Regex::new(r"[（(]\s*[\^;；・ω｀´\-_~*°∀▽Д]+\s*[)）]").unwrap());
+    let deco_re = DECO_RE.get_or_init(|| {
+        Regex::new(r"^[＊*◆◇■□●○★☆▲△▼▽\-_=＝~～・─―—\s]+$").unwrap()
+    });
     let s = kaomoji_re.replace_all(&trimmed, "").trim().to_string();
     if s.is_empty() || deco_re.is_match(&s) {
         return String::new();
     }
-    let b1 = Regex::new(r"【([^】]+)】(\S)").unwrap();
+    let b1 = B1_RE.get_or_init(|| Regex::new(r"【([^】]+)】(\S)").unwrap());
     let s = b1.replace_all(&s, "$1、$2");
-    let b2 = Regex::new(r"【([^】]+)】").unwrap();
+    let b2 = B2_RE.get_or_init(|| Regex::new(r"【([^】]+)】").unwrap());
     let s = b2.replace_all(&s, "$1");
-    let b3 = Regex::new(r"〈([^〉]+)〉").unwrap();
+    let b3 = B3_RE.get_or_init(|| Regex::new(r"〈([^〉]+)〉").unwrap());
     let s = b3.replace_all(&s, "$1");
-    let dash_re = Regex::new(r"[―—─]{2,}").unwrap();
+    let dash_re = DASH_RE.get_or_init(|| Regex::new(r"[―—─]{2,}").unwrap());
     let s = dash_re.replace_all(&s, "、");
-    let ell_re = Regex::new(r"[…]{2,}").unwrap();
+    let ell_re = ELL_RE.get_or_init(|| Regex::new(r"[…]{2,}").unwrap());
     let s = ell_re.replace_all(&s, "…");
-    let dot_re = Regex::new(r"[・]{3,}").unwrap();
+    let dot_re = DOT_RE.get_or_init(|| Regex::new(r"[・]{3,}").unwrap());
     let s = dot_re.replace_all(&s, "…");
-    let ws_re = Regex::new(r"\s{2,}").unwrap();
+    let ws_re = WS_RE.get_or_init(|| Regex::new(r"\s{2,}").unwrap());
     let s = ws_re.replace_all(&s, " ");
     s.trim_start_matches('、').trim().to_string()
 }
@@ -481,7 +498,9 @@ fn score_text_emotions(text: &str) -> (Emotion, f32) {
 
 /// Segment raw text (novel, essay, markdown) into emotion-tagged utterances.
 pub fn build_utterances_from_text(episode: &str, raw_text: &str) -> Vec<Utterance> {
-    let quote_re = Regex::new(r"(「[^」]+」|『[^』]+』|“[^”]+”|（[^）]{3,}）)").unwrap();
+    static QUOTE_RE: OnceLock<Regex> = OnceLock::new();
+    let quote_re = QUOTE_RE
+        .get_or_init(|| Regex::new(r"(「[^」]+」|『[^』]+』|“[^”]+”|（[^）]{3,}）)").unwrap());
     let mut utterances = Vec::new();
     let mut idx = 0usize;
 
@@ -625,7 +644,9 @@ pub fn load_epub_document(
         .unwrap_or("EPUB")
         .to_string();
     let mut chapter_names: Vec<String> = Vec::new();
-    let title_re = Regex::new(r"(?is)<(?:dc:)?title\b[^>]*>(.*?)</(?:dc:)?title>").unwrap();
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    let title_re = TITLE_RE
+        .get_or_init(|| Regex::new(r"(?is)<(?:dc:)?title\b[^>]*>(.*?)</(?:dc:)?title>").unwrap());
 
     for i in 0..archive.len() {
         let mut entry = match archive.by_index(i) {
@@ -699,7 +720,10 @@ pub fn load_epub_document(
         None => chapter_names.into_iter().take(3).collect(),
     };
 
-    let block_re = Regex::new(r"(?is)<(h[1-4]|p|div)\b[^>]*>(.*?)</(?:h[1-4]|p|div)>").unwrap();
+    static BLOCK_RE: OnceLock<Regex> = OnceLock::new();
+    let block_re = BLOCK_RE.get_or_init(|| {
+        Regex::new(r"(?is)<(h[1-4]|p|div)\b[^>]*>(.*?)</(?:h[1-4]|p|div)>").unwrap()
+    });
     let mut total_bytes = 0usize;
     let mut all_utterances: Vec<Utterance> = Vec::new();
 
@@ -1059,6 +1083,133 @@ fn synthesize_emotional_wav_with_retry(
     }
 }
 
+enum NarratorAudioBackend {
+    Http(String),
+    EdgeTts,
+    OsNative,
+}
+
+fn play_mp3_interruptible(path: &Path, my_gen: u64) -> bool {
+    let mut cmd = {
+        #[cfg(target_os = "macos")]
+        {
+            let mut c = Command::new("afplay");
+            c.arg(path);
+            c
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let ps = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationCore
+$p = New-Object System.Windows.Media.MediaPlayer
+$p.Open([Uri]::new($env:NANIKAAI_MP3))
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+while (-not $p.NaturalDuration.HasTimeSpan -and $sw.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 40 }
+$p.Play()
+$ms = if ($p.NaturalDuration.HasTimeSpan) { [int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 180 } else { 3000 }
+Start-Sleep -Milliseconds ([Math]::Min($ms, 60000))
+$p.Stop(); $p.Close()
+"#;
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps]);
+            c.env("NANIKAAI_MP3", path);
+            c
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut c = Command::new("ffplay");
+            c.args(["-nodisp", "-autoexit", "-loglevel", "quiet"]).arg(path);
+            c
+        }
+    };
+
+    let Ok(child) = cmd.spawn() else {
+        return false;
+    };
+    if let Ok(mut guard) = active_child_slot().lock() {
+        *guard = Some(child);
+    }
+
+    loop {
+        if NARRATION_STOP.load(Ordering::SeqCst) || NARRATION_GEN.load(Ordering::SeqCst) != my_gen {
+            if let Ok(mut guard) = active_child_slot().lock() {
+                if let Some(ref mut ch) = *guard {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+                *guard = None;
+            }
+            return false;
+        }
+        let done = if let Ok(mut guard) = active_child_slot().lock() {
+            if let Some(ref mut ch) = *guard {
+                match ch.try_wait() {
+                    Ok(Some(_)) => {
+                        *guard = None;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(_) => {
+                        *guard = None;
+                        true
+                    }
+                }
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if done {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+}
+
+fn speak_utterance_non_http(
+    backend: &NarratorAudioBackend,
+    speaker_id: i64,
+    text: &str,
+    speed: f32,
+    my_gen: u64,
+) {
+    if matches!(backend, NarratorAudioBackend::EdgeTts) {
+        let short_name = edge_tts_short_name_for_id(speaker_id).unwrap_or("ja-JP-NanamiNeural");
+        let tmp_mp3 = std::env::temp_dir().join(format!(
+            "nanikaai_narrate_edge_{}_{}.mp3",
+            std::process::id(),
+            my_gen
+        ));
+        let ok = match synthesize_edge_tts_mp3_to_file(short_name, text, speed, "+0Hz", &tmp_mp3) {
+            Ok(()) => {
+                if NARRATION_STOP.load(Ordering::SeqCst)
+                    || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
+                {
+                    false
+                } else {
+                    play_mp3_interruptible(&tmp_mp3, my_gen)
+                }
+            }
+            Err(_) => false,
+        };
+        let _ = fs::remove_file(&tmp_mp3);
+        if ok {
+            return;
+        }
+        if NARRATION_STOP.load(Ordering::SeqCst) || NARRATION_GEN.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
+    }
+    let os_voice = if is_os_tts_style_id(speaker_id) {
+        resolve_os_tts_voice_by_id(speaker_id)
+    } else {
+        None
+    };
+    try_os_tts_blocking_with_voice(0, KeroVoiceArchetype::Boyish, text, os_voice.as_ref(), speed);
+}
+
 fn play_wav_interruptible(path: &Path, my_gen: u64) -> bool {
     let mut cmd = {
         #[cfg(target_os = "macos")]
@@ -1184,8 +1335,16 @@ pub fn start_narration_async(
     }
 
     std::thread::spawn(move || {
-        let ready = ensure_tts_engine_ready_with_mode_blocking(&voicevox_url, &tts_engine, true);
-        let Some(base_url) = ready.base_url else {
+        let mode_norm = crate::config_store::normalize_tts_engine(&tts_engine);
+        let ready = ensure_tts_engine_ready_with_mode_blocking(&voicevox_url, &mode_norm, true);
+        let (backend, voices) = if let Some(base_url) = ready.base_url {
+            let v = fetch_voices_from_engine(&base_url).unwrap_or_default();
+            (NarratorAudioBackend::Http(base_url), v)
+        } else if mode_norm == "edge-tts" {
+            (NarratorAudioBackend::EdgeTts, ready.voices)
+        } else if mode_norm == "os" {
+            (NarratorAudioBackend::OsNative, ready.voices)
+        } else {
             let err_msg = match ui_lang {
                 UiLang::Ko => "AivisSpeech / VOICEVOX 엔진을 찾지 못해 감정 낭독을 시작할 수 없어요.",
                 UiLang::Ja => "AivisSpeech / VOICEVOX エンジンが見つからないため感情朗読を開始できません。",
@@ -1199,7 +1358,6 @@ pub fn start_narration_async(
             return;
         };
 
-        let voices = fetch_voices_from_engine(&base_url).unwrap_or_default();
         let stop_label = match ui_lang {
             UiLang::Ko => "⏹ 낭독 중지",
             UiLang::Ja => "⏹ 朗読停止",
@@ -1210,11 +1368,15 @@ pub fn start_narration_async(
             if NARRATION_STOP.load(Ordering::SeqCst) || NARRATION_GEN.load(Ordering::SeqCst) != my_gen {
                 break;
             }
-            let Some((speaker_id, sp_name)) =
+            let (speaker_id, sp_name) =
                 resolve_emotional_speaker(&voices, preset, utt.kind, utt.emotion, fallback_speaker)
-            else {
-                break;
-            };
+                    .unwrap_or_else(|| {
+                        let fallback_lbl = match backend {
+                            NarratorAudioBackend::EdgeTts => "Edge TTS (Nanami)".to_string(),
+                            _ => "OS Native TTS".to_string(),
+                        };
+                        (fallback_speaker.unwrap_or(0), fallback_lbl)
+                    });
             let prosody = compute_emotional_prosody(utt, preset, user_speed, user_intonation);
 
             if let Ok(mut st) = status_slot().lock() {
@@ -1244,28 +1406,35 @@ pub fn start_narration_async(
             );
             on_balloon(parse_dialogue(&script));
 
-            match synthesize_emotional_wav_bytes(&base_url, speaker_id, &utt.text, &prosody) {
-                Ok(wav) => {
-                    if NARRATION_STOP.load(Ordering::SeqCst)
-                        || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
-                    {
-                        break;
-                    }
-                    let tmp_wav = std::env::temp_dir().join(format!(
-                        "nanikaai_narrate_{}_{}.wav",
-                        std::process::id(),
-                        my_gen
-                    ));
-                    if fs::write(&tmp_wav, &wav).is_ok() {
-                        let _ = play_wav_interruptible(&tmp_wav, my_gen);
-                        let _ = fs::remove_file(&tmp_wav);
+            match &backend {
+                NarratorAudioBackend::Http(base_url) => {
+                    match synthesize_emotional_wav_bytes(base_url, speaker_id, &utt.text, &prosody) {
+                        Ok(wav) => {
+                            if NARRATION_STOP.load(Ordering::SeqCst)
+                                || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
+                            {
+                                break;
+                            }
+                            let tmp_wav = std::env::temp_dir().join(format!(
+                                "nanikaai_narrate_{}_{}.wav",
+                                std::process::id(),
+                                my_gen
+                            ));
+                            if fs::write(&tmp_wav, &wav).is_ok() {
+                                let _ = play_wav_interruptible(&tmp_wav, my_gen);
+                                let _ = fs::remove_file(&tmp_wav);
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut st) = status_slot().lock() {
+                                st.last_error = e;
+                            }
+                            continue;
+                        }
                     }
                 }
-                Err(e) => {
-                    if let Ok(mut st) = status_slot().lock() {
-                        st.last_error = e;
-                    }
-                    continue;
+                NarratorAudioBackend::EdgeTts | NarratorAudioBackend::OsNative => {
+                    speak_utterance_non_http(&backend, speaker_id, &utt.text, prosody.speed_scale as f32, my_gen);
                 }
             }
 
@@ -1505,10 +1674,13 @@ pub fn reflow_kindle_ocr_lines(cleaned: &str) -> String {
 /// Strip Kindle Cloud Reader UI chrome (progress, location numbers, footer hints) from OCR output
 /// and reflow wrapped lines into continuous sentences.
 pub fn clean_kindle_ocr_text(raw: &str) -> String {
-    let loc_re = Regex::new(
-        r"(?i)^(位置\s*No\.?\s*\d.*|Location\s*\d.*|Page\s*\d.*|ページ\s*\d.*|章の残り.*|本の中の位置.*|残り時間.*|残りの時間.*|Kindle|\d+\s*/\s*\d+|\d+\s*%|\d+\s*分\s*(未満|残り|で読了)?|\d+\s*mins?\s*(left.*)?)$",
-    )
-    .unwrap();
+    static LOC_RE: OnceLock<Regex> = OnceLock::new();
+    let loc_re = LOC_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(位置\s*No\.?\s*\d.*|Location\s*\d.*|Page\s*\d.*|ページ\s*\d.*|章の残り.*|本の中の位置.*|残り時間.*|残りの時間.*|Kindle|\d+\s*/\s*\d+|\d+\s*%|\d+\s*分\s*(未満|残り|で読了)?|\d+\s*mins?\s*(left.*)?)$",
+        )
+        .unwrap()
+    });
     let mut kept = Vec::new();
     for line in raw.lines() {
         let t = line.trim();
@@ -2545,8 +2717,16 @@ pub fn start_kindle_narration_async(
             tab = find_and_focus_kindle_browser_tab(false);
         };
 
-        let ready = ensure_tts_engine_ready_with_mode_blocking(&voicevox_url, &tts_engine, true);
-        let Some(base_url) = ready.base_url else {
+        let mode_norm = crate::config_store::normalize_tts_engine(&tts_engine);
+        let ready = ensure_tts_engine_ready_with_mode_blocking(&voicevox_url, &mode_norm, true);
+        let (backend, voices) = if let Some(base_url) = ready.base_url {
+            let v = fetch_voices_from_engine(&base_url).unwrap_or_default();
+            (NarratorAudioBackend::Http(base_url), v)
+        } else if mode_norm == "edge-tts" {
+            (NarratorAudioBackend::EdgeTts, ready.voices)
+        } else if mode_norm == "os" {
+            (NarratorAudioBackend::OsNative, ready.voices)
+        } else {
             let err_msg = match ui_lang {
                 UiLang::Ko => "AivisSpeech / VOICEVOX 엔진을 찾지 못해 Kindle 낭독을 시작할 수 없어요.",
                 UiLang::Ja => "AivisSpeech / VOICEVOX エンジンが見つからないため Kindle 朗読を開始できません。",
@@ -2559,8 +2739,6 @@ pub fn start_kindle_narration_async(
             on_balloon(parse_dialogue(&format!("\\0\\s[3]{err_msg}\\e")));
             return;
         };
-
-        let voices = fetch_voices_from_engine(&base_url).unwrap_or_default();
 
         let mut prev_page_text = String::new();
         let mut same_page_streak = 0usize;
@@ -2633,16 +2811,21 @@ pub fn start_kindle_narration_async(
                 {
                     break;
                 }
-                let Some((speaker_id, sp_name)) = resolve_emotional_speaker_with_override(
+                let (speaker_id, sp_name) = resolve_emotional_speaker_with_override(
                     &voices,
                     kcfg.preset,
                     utt.kind,
                     utt.emotion,
                     kcfg.speaker_id,
                     fallback_speaker,
-                ) else {
-                    break;
-                };
+                )
+                .unwrap_or_else(|| {
+                    let fallback_lbl = match backend {
+                        NarratorAudioBackend::EdgeTts => "Edge TTS (Nanami)".to_string(),
+                        _ => "OS Native TTS".to_string(),
+                    };
+                    (kcfg.speaker_id.or(fallback_speaker).unwrap_or(0), fallback_lbl)
+                });
                 let prosody =
                     compute_emotional_prosody(utt, kcfg.preset, user_speed, user_intonation);
 
@@ -2673,77 +2856,90 @@ pub fn start_kindle_narration_async(
                 );
                 on_balloon(parse_dialogue(&script));
 
-                let speak_segments: Vec<String> = match synthesize_emotional_wav_with_retry(
-                    &base_url, speaker_id, &utt.text, &prosody, my_gen,
-                ) {
-                    Ok(wav) => {
-                        if NARRATION_STOP.load(Ordering::SeqCst)
-                            || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
-                        {
-                            break;
-                        }
-                        let tmp_wav = std::env::temp_dir().join(format!(
-                            "nanikaai_kindle_{}_{}.wav",
-                            std::process::id(),
-                            my_gen
-                        ));
-                        if fs::write(&tmp_wav, &wav).is_ok() {
-                            let _ = play_wav_interruptible(&tmp_wav, my_gen);
-                            let _ = fs::remove_file(&tmp_wav);
-                        }
-                        Vec::new()
-                    }
-                    Err(e) => {
-                        if let Ok(mut st) = status_slot().lock() {
-                            st.last_error = e;
-                        }
-                        // Fallback 1: retry once with fallback_speaker if different
-                        let mut recovered = false;
-                        if let Some(fb_sp) = fallback_speaker {
-                            if fb_sp != speaker_id {
-                                if let Ok(wav) = synthesize_emotional_wav_with_retry(
-                                    &base_url, fb_sp, &utt.text, &prosody, my_gen,
-                                ) {
-                                    let tmp_wav = std::env::temp_dir().join(format!(
-                                        "nanikaai_kindle_{}_{}.wav",
-                                        std::process::id(),
-                                        my_gen
-                                    ));
-                                    if fs::write(&tmp_wav, &wav).is_ok() {
-                                        let _ = play_wav_interruptible(&tmp_wav, my_gen);
-                                        let _ = fs::remove_file(&tmp_wav);
-                                        recovered = true;
+                match &backend {
+                    NarratorAudioBackend::Http(base_url) => {
+                        let speak_segments: Vec<String> = match synthesize_emotional_wav_with_retry(
+                            base_url, speaker_id, &utt.text, &prosody, my_gen,
+                        ) {
+                            Ok(wav) => {
+                                if NARRATION_STOP.load(Ordering::SeqCst)
+                                    || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
+                                {
+                                    break;
+                                }
+                                let tmp_wav = std::env::temp_dir().join(format!(
+                                    "nanikaai_kindle_{}_{}.wav",
+                                    std::process::id(),
+                                    my_gen
+                                ));
+                                if fs::write(&tmp_wav, &wav).is_ok() {
+                                    let _ = play_wav_interruptible(&tmp_wav, my_gen);
+                                    let _ = fs::remove_file(&tmp_wav);
+                                }
+                                Vec::new()
+                            }
+                            Err(e) => {
+                                if let Ok(mut st) = status_slot().lock() {
+                                    st.last_error = e;
+                                }
+                                // Fallback 1: retry once with fallback_speaker if different
+                                let mut recovered = false;
+                                if let Some(fb_sp) = fallback_speaker {
+                                    if fb_sp != speaker_id {
+                                        if let Ok(wav) = synthesize_emotional_wav_with_retry(
+                                            base_url, fb_sp, &utt.text, &prosody, my_gen,
+                                        ) {
+                                            let tmp_wav = std::env::temp_dir().join(format!(
+                                                "nanikaai_kindle_{}_{}.wav",
+                                                std::process::id(),
+                                                my_gen
+                                            ));
+                                            if fs::write(&tmp_wav, &wav).is_ok() {
+                                                let _ = play_wav_interruptible(&tmp_wav, my_gen);
+                                                let _ = fs::remove_file(&tmp_wav);
+                                                recovered = true;
+                                            }
+                                        }
                                     }
+                                }
+                                // Fallback 2: split long failing utterance into smaller clauses so we never silently skip
+                                if !recovered && utt.text.chars().count() > 36 {
+                                    let half_max = (utt.text.chars().count() / 2).max(20);
+                                    split_unpunctuated_chunk(&utt.text, half_max)
+                                } else {
+                                    Vec::new()
+                                }
+                            }
+                        };
+                        for seg in speak_segments {
+                            if NARRATION_STOP.load(Ordering::SeqCst)
+                                || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
+                            {
+                                break;
+                            }
+                            if let Ok(wav) = synthesize_emotional_wav_with_retry(
+                                base_url, speaker_id, &seg, &prosody, my_gen,
+                            ) {
+                                let tmp_wav = std::env::temp_dir().join(format!(
+                                    "nanikaai_kindle_{}_{}.wav",
+                                    std::process::id(),
+                                    my_gen
+                                ));
+                                if fs::write(&tmp_wav, &wav).is_ok() {
+                                    let _ = play_wav_interruptible(&tmp_wav, my_gen);
+                                    let _ = fs::remove_file(&tmp_wav);
                                 }
                             }
                         }
-                        // Fallback 2: split long failing utterance into smaller clauses so we never silently skip
-                        if !recovered && utt.text.chars().count() > 36 {
-                            let half_max = (utt.text.chars().count() / 2).max(20);
-                            split_unpunctuated_chunk(&utt.text, half_max)
-                        } else {
-                            Vec::new()
-                        }
                     }
-                };
-                for seg in speak_segments {
-                    if NARRATION_STOP.load(Ordering::SeqCst)
-                        || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
-                    {
-                        break;
-                    }
-                    if let Ok(wav) = synthesize_emotional_wav_with_retry(
-                        &base_url, speaker_id, &seg, &prosody, my_gen,
-                    ) {
-                        let tmp_wav = std::env::temp_dir().join(format!(
-                            "nanikaai_kindle_{}_{}.wav",
-                            std::process::id(),
-                            my_gen
-                        ));
-                        if fs::write(&tmp_wav, &wav).is_ok() {
-                            let _ = play_wav_interruptible(&tmp_wav, my_gen);
-                            let _ = fs::remove_file(&tmp_wav);
-                        }
+                    NarratorAudioBackend::EdgeTts | NarratorAudioBackend::OsNative => {
+                        speak_utterance_non_http(
+                            &backend,
+                            speaker_id,
+                            &utt.text,
+                            prosody.speed_scale as f32,
+                            my_gen,
+                        );
                     }
                 }
 

@@ -110,6 +110,15 @@ pub trait ServerBackend: Send + Sync + 'static {
     fn on_knowledge_action(&self, _req: KnowledgeActionReq) -> Result<Value, String> {
         Err("local knowledge base not supported".to_string())
     }
+    fn get_focus(&self) -> Value {
+        let summary = crate::focus_stats::current_focus_summary();
+        json!({
+            "stats": crate::focus_stats::focus_summary_json(&summary),
+        })
+    }
+    fn on_focus_action(&self, _req: FocusActionReq) -> Result<Value, String> {
+        Err("focus control not supported".to_string())
+    }
 }
 
 #[derive(Clone)]
@@ -191,6 +200,18 @@ pub struct KnowledgeActionReq {
     pub query: Option<String>,
     #[serde(default)]
     pub top_k: Option<usize>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct FocusActionReq {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub minutes: Option<u32>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub preset_idx: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -582,10 +603,43 @@ pub fn validate_voice_config_req(req: &VoiceConfigReq) -> Result<(), String> {
         let low = eng.trim().to_ascii_lowercase();
         if !matches!(
             low.as_str(),
-            "auto" | "aivisspeech" | "aivis" | "voicevox" | "vv" | "coeiroink" | "os" | "native"
+            "auto"
+                | "aivisspeech"
+                | "aivis"
+                | "voicevox"
+                | "vv"
+                | "coeiroink"
+                | "edge-tts"
+                | "edge"
+                | "edgetts"
+                | "os"
+                | "native"
         ) {
             return Err(format!(
-                "Invalid tts_engine: '{eng}' (allowed: auto, aivisspeech, voicevox, coeiroink, os)"
+                "Invalid tts_engine: '{eng}' (allowed: auto, aivisspeech, voicevox, coeiroink, edge-tts, os)"
+            ));
+        }
+    }
+    if let Some(ref keng) = req.kindle_tts_engine {
+        let low = keng.trim().to_ascii_lowercase();
+        if !matches!(
+            low.as_str(),
+            "" | "inherit"
+                | "default"
+                | "auto"
+                | "aivisspeech"
+                | "aivis"
+                | "voicevox"
+                | "vv"
+                | "coeiroink"
+                | "edge-tts"
+                | "edge"
+                | "edgetts"
+                | "os"
+                | "native"
+        ) {
+            return Err(format!(
+                "Invalid kindle_tts_engine: '{keng}' (allowed: inherit, auto, aivisspeech, voicevox, coeiroink, edge-tts, os)"
             ));
         }
     }
@@ -811,6 +865,40 @@ async fn handle_post_knowledge(
 ) -> Response {
     let b = st.backend.clone();
     let res = tokio::task::spawn_blocking(move || b.on_knowledge_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_get_focus(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_focus())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_focus(
+    State(st): State<AppState>,
+    Json(req): Json<FocusActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_focus_action(req))
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
     match res {
@@ -1126,6 +1214,7 @@ pub fn start_dual_server(
                     .route("/api/narrate/stop", post(handle_post_narrate_stop))
                     .route("/api/diary", get(handle_get_diary).post(handle_post_diary))
                     .route("/api/knowledge", get(handle_get_knowledge).post(handle_post_knowledge))
+                    .route("/api/focus", get(handle_get_focus).post(handle_post_focus))
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))
                     .route("/api/chat", post(handle_chat))

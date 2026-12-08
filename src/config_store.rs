@@ -380,6 +380,7 @@ pub fn normalize_tts_engine(raw: &str) -> String {
         "aivisspeech" | "aivis" => "aivisspeech".to_string(),
         "voicevox" | "vv" => "voicevox".to_string(),
         "coeiroink" => "coeiroink".to_string(),
+        "edge-tts" | "edge" | "edgetts" => "edge-tts".to_string(),
         "os" | "native" => "os".to_string(),
         _ => "auto".to_string(),
     }
@@ -391,6 +392,8 @@ pub fn normalize_kindle_tts_engine(raw: &str) -> String {
         "aivisspeech" | "aivis" => "aivisspeech".to_string(),
         "voicevox" | "vv" => "voicevox".to_string(),
         "coeiroink" => "coeiroink".to_string(),
+        "edge-tts" | "edge" | "edgetts" => "edge-tts".to_string(),
+        "os" | "native" => "os".to_string(),
         "auto" => "auto".to_string(),
         _ => "inherit".to_string(),
     }
@@ -400,12 +403,7 @@ pub fn normalize_kindle_tts_engine(raw: &str) -> String {
 pub fn resolve_kindle_tts_engine(kindle_engine: &str, default_engine: &str) -> String {
     let norm = normalize_kindle_tts_engine(kindle_engine);
     if norm == "inherit" {
-        let def = normalize_tts_engine(default_engine);
-        if def == "os" {
-            "auto".to_string()
-        } else {
-            def
-        }
+        normalize_tts_engine(default_engine)
     } else {
         norm
     }
@@ -876,11 +874,24 @@ impl ConfigStore {
     }
 
     fn save_to_path(file_path: &Path, cfg: &AgentConfig) {
-        if let Some(parent) = file_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(cfg) {
-            let _ = fs::write(file_path, json);
+            if let Ok(existing) = fs::read_to_string(file_path) {
+                if existing == json {
+                    return;
+                }
+            }
+            if let Some(parent) = file_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let tmp_path = file_path.with_extension("json.tmp");
+            if fs::write(&tmp_path, json.as_bytes()).is_ok() {
+                if fs::rename(&tmp_path, file_path).is_err() {
+                    let _ = fs::remove_file(file_path);
+                    let _ = fs::rename(&tmp_path, file_path);
+                }
+            } else {
+                let _ = fs::write(file_path, json.as_bytes());
+            }
         }
     }
 

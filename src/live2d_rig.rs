@@ -239,7 +239,7 @@ struct ResolvedDynamicPatch {
 pub struct LoadedPartLayer {
     pub spec: PartLayerSpec,
     pub parent_idx: Option<usize>,
-    pub base_bitmap: RgbaBitmap,
+    pub base_bitmap: Option<RgbaBitmap>,
     pub current_bitmap: RgbaBitmap,
     patch: Option<ResolvedDynamicPatch>,
     spring_x: PartSpring1D,
@@ -456,8 +456,12 @@ pub fn load_character_rig(
     let mut layers = Vec::with_capacity(ordered.len());
     for (idx, p) in ordered.into_iter().enumerate() {
         let tex_path = validate_safe_rel_asset_path(sidecar_dir, &p.texture)?;
-        let base_bitmap = load_rgba_file(&tex_path)?;
-        let current_bitmap = base_bitmap.clone();
+        let current_bitmap = load_rgba_file(&tex_path)?;
+        let base_bitmap = if p.dynamic_patch.is_some() {
+            Some(current_bitmap.clone())
+        } else {
+            None
+        };
 
         let patch = if let Some(ref dp) = p.dynamic_patch {
             if dp.rect_px[0] >= dp.rect_px[2] || dp.rect_px[1] >= dp.rect_px[3] {
@@ -667,8 +671,10 @@ impl LoadedCharacterRig {
             let Some(ref dp) = part.patch else {
                 continue;
             };
+            let Some(ref base) = part.base_bitmap else {
+                continue;
+            };
             let dst = &mut part.current_bitmap;
-            let base = &part.base_bitmap;
             let [rx0, ry0, rx1, ry1] = dp.rect_px;
             let x0 = rx0.min(dst.width).min(composited.width);
             let x1 = rx1.min(dst.width).min(composited.width);

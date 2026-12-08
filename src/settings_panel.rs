@@ -116,6 +116,7 @@ pub enum SettingsAction {
     TogglePomodoro,
     StopPomodoro,
     SkipPomodoro,
+    ShowFocusReport,
     ShowBacklog,
     CopyLastReply,
     ToggleCalendarEnabled,
@@ -186,6 +187,7 @@ pub struct SettingsPanelData {
     pub characters_hidden: bool,
     pub pomodoro_preset_label: String,
     pub pomodoro_button_label: String,
+    pub focus_summary_label: String,
     pub power_save_label: String,
     pub installed_aivm_models: Vec<crate::companion_extras::InstalledAivmModel>,
     pub aivm_busy_label: Option<String>,
@@ -834,6 +836,29 @@ impl SettingsPanelModel {
                     "btn_pomo_stop",
                     s.btn_pomo_stop,
                     SettingsAction::StopPomodoro,
+                    &mut viewport_hits,
+                );
+                cur_y = self.draw_info_row(
+                    &mut vp_bmp,
+                    text_renderer,
+                    scale,
+                    cur_y,
+                    right_edge,
+                    s.lbl_focus_streak,
+                    &data.focus_summary_label,
+                );
+                cur_y = self.draw_dual_action_row(
+                    &mut vp_bmp,
+                    text_renderer,
+                    scale,
+                    cur_y,
+                    right_edge,
+                    "btn_focus_report",
+                    s.btn_focus_report,
+                    SettingsAction::ShowFocusReport,
+                    "btn_pomo_skip",
+                    s.btn_pomo_skip,
+                    SettingsAction::SkipPomodoro,
                     &mut viewport_hits,
                 );
                 cur_y = self.draw_dual_action_row(
