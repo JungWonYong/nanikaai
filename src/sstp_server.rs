@@ -119,6 +119,9 @@ pub trait ServerBackend: Send + Sync + 'static {
     fn on_focus_action(&self, _req: FocusActionReq) -> Result<Value, String> {
         Err("focus control not supported".to_string())
     }
+    fn on_capture_action(&self, _req: CaptureReq) -> Result<Value, String> {
+        Err("quick capture not supported".to_string())
+    }
 }
 
 #[derive(Clone)]
@@ -212,6 +215,18 @@ pub struct FocusActionReq {
     pub label: Option<String>,
     #[serde(default)]
     pub preset_idx: Option<usize>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct CaptureReq {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Deserialize)]
@@ -916,6 +931,29 @@ async fn handle_post_focus(
     }
 }
 
+async fn handle_post_capture(
+    State(st): State<AppState>,
+    Json(req): Json<CaptureReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_capture_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -1215,6 +1253,7 @@ pub fn start_dual_server(
                     .route("/api/diary", get(handle_get_diary).post(handle_post_diary))
                     .route("/api/knowledge", get(handle_get_knowledge).post(handle_post_knowledge))
                     .route("/api/focus", get(handle_get_focus).post(handle_post_focus))
+                    .route("/api/capture", post(handle_post_capture))
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))
                     .route("/api/chat", post(handle_chat))

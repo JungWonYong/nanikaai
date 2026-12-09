@@ -37,7 +37,7 @@ use crate::config_store::{
 };
 use crate::dialogue_parser::{parse_dialogue, ActionKind, DialogueAction, Scope};
 use crate::live2d_rig::{
-    discover_and_load_rig, Live2dMotionInputs, LoadedCharacterRig,
+    Live2dMotionInputs, LoadedCharacterRig,
 };
 use crate::settings_panel::{
     SettingsAction, SettingsPanelData, SettingsPanelModel, SliderKind, SETTINGS_LOGICAL_H,
@@ -1323,16 +1323,57 @@ impl WindowSurface {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn sys_locale_hint() -> String {
+    std::env::var("LANG")
+        .ok()
+        .and_then(|v| v.split('.').next().map(|s| s.replace('_', "-")))
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("c"))
+        .unwrap_or_else(|| "ja-JP".to_string())
+}
+
 pub struct TextRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    sentinel_widths: HashMap<u32, f32>,
 }
 
 impl TextRenderer {
     pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        let font_system = {
+            let mut db = cosmic_text::fontdb::Database::new();
+            let curated_paths = [
+                "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+                "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                "/System/Library/Fonts/SFNS.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/System/Library/Fonts/Apple Symbols.ttf",
+                "/System/Library/Fonts/CJKSymbolsFallback.ttc",
+                "/System/Library/Fonts/Apple Color Emoji.ttc",
+            ];
+            let mut loaded_files = 0usize;
+            for p in curated_paths {
+                let path = Path::new(p);
+                if path.is_file() && db.load_font_file(path).is_ok() {
+                    loaded_files += 1;
+                }
+            }
+            if loaded_files >= 2 {
+                db.set_sans_serif_family("Hiragino Sans");
+                db.set_monospace_family("Menlo");
+                FontSystem::new_with_locale_and_db(sys_locale_hint(), db)
+            } else {
+                FontSystem::new()
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let font_system = FontSystem::new();
         Self {
-            font_system: FontSystem::new(),
+            font_system,
             swash_cache: SwashCache::new(),
+            sentinel_widths: HashMap::with_capacity(16),
         }
     }
 
@@ -1368,9 +1409,18 @@ impl TextRenderer {
             b.shape_until_scroll(fs, false);
             b.layout_runs().map(|r| r.line_w).fold(0.0_f32, f32::max)
         };
+        let key = font_px.to_bits();
+        let w_mark = if let Some(&cached) = self.sentinel_widths.get(&key) {
+            cached
+        } else {
+            let w = measure_raw(&mut self.font_system, "|");
+            if self.sentinel_widths.len() < 64 {
+                self.sentinel_widths.insert(key, w);
+            }
+            w
+        };
         let with_sentinel = format!("{text}|");
         let w_all = measure_raw(&mut self.font_system, &with_sentinel);
-        let w_mark = measure_raw(&mut self.font_system, "|");
         (w_all - w_mark).max(0.0)
     }
 
@@ -3042,6 +3092,7 @@ enum MenuCommand {
     OpenSettings,
     OpenSettingsTab(usize),
     AskClipboard,
+    QuickCaptureClipboard,
     ShowQuickMemos,
     ShowCalendarAgenda,
     ResetDefaultSkin,
@@ -4379,6 +4430,32 @@ impl ServerBackend for GuiServerBackend {
         rx.recv_timeout(Duration::from_secs(2))
             .map_err(|_| "Timed out waiting for focus action".to_string())?
     }
+
+    fn on_capture_action(&self, req: crate::sstp_server::CaptureReq) -> Result<Value, String> {
+        let raw = req.text.as_deref().unwrap_or("");
+        let target = crate::quick_capture::CaptureTarget::parse(req.target.as_deref())?;
+        let plan =
+            crate::quick_capture::parse_brain_dump(raw, req.title.as_deref(), target)?;
+        let res = crate::quick_capture::execute_quick_capture(
+            &plan,
+            &self.config_store.config_dir,
+            req.dry_run,
+        );
+        if !req.dry_run {
+            if res.diary_opened {
+                let _ = self.proxy.send_event(UserEvent::DiaryUpdated {
+                    open: true,
+                    close: false,
+                });
+            }
+            let ui_lang = crate::i18n::resolve_ui_lang(&self.config_store.get().ui_language);
+            let script = crate::quick_capture::build_capture_summary_script(&res, ui_lang);
+            let _ = self
+                .proxy
+                .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+        }
+        Ok(crate::quick_capture::capture_result_json(&res))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -5355,6 +5432,7 @@ impl AppRuntime {
                 sw.dragging_header = false;
                 sw.model.dragging_slider = None;
                 sw.ws.window.set_visible(false);
+                sw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
             }
         }
     }
@@ -5406,6 +5484,7 @@ impl AppRuntime {
                 dw.dragging_header = false;
                 dw.resizing_corner = false;
                 dw.ws.window.set_visible(false);
+                dw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
             }
         }
     }
@@ -7000,6 +7079,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowFocusReport,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_quick_capture.to_string(),
+                cmd: MenuCommand::QuickCaptureClipboard,
+            });
+            rows.push(MenuRow {
                 label: format!("  {}", ui_s.menu_show_backlog),
                 cmd: MenuCommand::ShowBacklog,
             });
@@ -7443,6 +7526,11 @@ impl AppRuntime {
             ui_s.menu_focus_report.trim(),
             MenuCommand::ShowFocusReport,
         );
+        add_item(
+            &view_sub,
+            ui_s.menu_quick_capture.trim(),
+            MenuCommand::QuickCaptureClipboard,
+        );
         add_item(&view_sub, ui_s.menu_show_backlog, MenuCommand::ShowBacklog);
         add_item(&view_sub, ui_s.menu_copy_last, MenuCommand::CopyLastReply);
         add_item(&view_sub, ui_s.menu_next_monitor, MenuCommand::MoveNextMonitor);
@@ -7747,6 +7835,60 @@ impl AppRuntime {
         });
     }
 
+    fn quick_capture_from_clipboard(&mut self) {
+        if self.smoke_mode {
+            return;
+        }
+        let ui_lang = self.effective_ui_lang();
+        let clip = arboard::Clipboard::new()
+            .and_then(|mut c| c.get_text())
+            .unwrap_or_default();
+        if clip.trim().is_empty() {
+            let msg = match ui_lang {
+                crate::i18n::UiLang::Ko => {
+                    "\\0\\s[6]클립보드가 비어 있어요. 정리할 메모나 할 일을 복사한 뒤 눌러주세요!\\e"
+                }
+                crate::i18n::UiLang::En => {
+                    "\\0\\s[6]Your clipboard is empty. Copy some notes or bullet points first!\\e"
+                }
+                crate::i18n::UiLang::Ja => {
+                    "\\0\\s[6]クリップボードが空だよ。整理したいメモや箇条書きをコピーしてから押してね！\\e"
+                }
+            };
+            let _ = self
+                .proxy
+                .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(msg)));
+            return;
+        }
+        match crate::quick_capture::parse_brain_dump(
+            &clip,
+            None,
+            crate::quick_capture::CaptureTarget::Auto,
+        ) {
+            Ok(plan) => {
+                let res = crate::quick_capture::execute_quick_capture(
+                    &plan,
+                    &self.config_store.config_dir,
+                    false,
+                );
+                if res.diary_opened {
+                    self.open_diary_window();
+                }
+                let script = crate::quick_capture::build_capture_summary_script(&res, ui_lang);
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+            }
+            Err(err) => {
+                let safe = err.replace('\\', "/");
+                let script = format!("\\0\\s[3]⚡ クイック整理エラー: {safe}\\e");
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+            }
+        }
+    }
+
     fn ask_clipboard_ai(&mut self) {
         if self.smoke_mode {
             return;
@@ -7824,6 +7966,9 @@ impl AppRuntime {
             }
             MenuCommand::AskClipboard => {
                 self.ask_clipboard_ai();
+            }
+            MenuCommand::QuickCaptureClipboard => {
+                self.quick_capture_from_clipboard();
             }
             MenuCommand::ShowQuickMemos => {
                 self.show_quick_memos_in_balloon();
@@ -8712,6 +8857,7 @@ impl AppRuntime {
             if m.visible {
                 m.visible = false;
                 m.ws.window.set_visible(false);
+                m.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
             }
         }
         if !self.communicate.as_ref().is_some_and(|c| c.visible) {
@@ -9410,6 +9556,14 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.spawn_calendar_sync(true);
+                        } else if cid == "__open_diary__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.open_diary_window();
+                        } else if cid == "__show_memos__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_quick_memos_in_balloon();
                         } else {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();

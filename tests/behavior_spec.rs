@@ -4750,7 +4750,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 15);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 16);
     assert_eq!(disc["resource_count"], 7);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
@@ -5854,5 +5854,199 @@ fn spec_acc_09_pomodoro_focus_streak_persistence_api_and_mcp() {
     handle.stop();
     let _ = reset_focus_stats();
     std::env::remove_var("NANIKAAI_FOCUS_STATS_PATH");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_acc_10_quick_brain_dump_capture_routing_api_and_mcp() {
+    let _guard = DIARY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = std::env::temp_dir().join(format!(
+        "nanikaai_spec_acc_10_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    use nanikaai::accessory_utils::MemoStore;
+    use nanikaai::quick_capture::{
+        build_capture_summary_script, capture_result_json, execute_quick_capture, parse_brain_dump,
+        CaptureTarget,
+    };
+    use nanikaai::task_diary::{clear_diary, current_diary};
+    let _ = clear_diary();
+
+    // 1. Mixed brain-dump classification, secret redaction, completed/duplicate skip
+    let fake_secret = ["sk-", "proj-abcdef1234567890abcdef"].concat();
+    let dump = format!(
+        "# Morning Brain Dump\n\
+         - [ ] Ship v0.1.17 release notes\n\
+         - [x] Already done check\n\
+         1. テスト結果を確認\n\
+         メモ: 次回は設定検索フィルタを検討\n\
+         https://example.com/nanikaai-docs\n\
+         {fake_secret}\n\
+         - [ ] Ship v0.1.17 release notes\n"
+    );
+
+    let plan = parse_brain_dump(&dump, None, CaptureTarget::Auto).expect("parse_brain_dump");
+    assert_eq!(plan.title, "Morning Brain Dump");
+    assert_eq!(
+        plan.diary_tasks,
+        vec!["Ship v0.1.17 release notes", "テスト結果を確認"]
+    );
+    assert_eq!(
+        plan.memo_items,
+        vec![
+            "次回は設定検索フィルタを検討",
+            "https://example.com/nanikaai-docs"
+        ]
+    );
+    assert_eq!(plan.redacted_secret_lines, 1);
+    assert_eq!(plan.skipped_completed_lines, 1);
+    assert_eq!(plan.skipped_duplicates, 1);
+
+    // Dry-run does not mutate Diary or Memos
+    let dry = execute_quick_capture(&plan, &tmp, true);
+    assert!(dry.dry_run);
+    assert!(!dry.diary_opened);
+    assert!(MemoStore::new(&tmp).list().is_empty());
+
+    // Live execution dispatches to both Task Diary and Sticky Memos
+    let applied = execute_quick_capture(&plan, &tmp, false);
+    assert!(applied.diary_opened);
+    assert_eq!(applied.diary_planned_count, 2);
+    assert_eq!(applied.memos_added_count, 2);
+    assert_eq!(current_diary().title, "Morning Brain Dump");
+    assert_eq!(current_diary().tasks.len(), 2);
+    assert_eq!(MemoStore::new(&tmp).list().len(), 2);
+
+    // Re-running skips existing memos cleanly without duplicating them
+    let second = execute_quick_capture(&plan, &tmp, false);
+    assert_eq!(second.memos_added_count, 0);
+    assert!(second.skipped_duplicates >= 3);
+    assert_eq!(MemoStore::new(&tmp).list().len(), 2);
+
+    let ja_script = build_capture_summary_script(&applied, UiLang::Ja);
+    assert!(ja_script.contains("__open_diary__") && ja_script.contains("__show_memos__"));
+
+    // 2. Live HTTP POST /api/capture and MCP nanikaai_quick_capture
+    struct CaptureBackend {
+        cfg_dir: PathBuf,
+    }
+    impl ServerBackend for CaptureBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_capture_action(&self, req: nanikaai::sstp_server::CaptureReq) -> Result<Value, String> {
+            let target = CaptureTarget::parse(req.target.as_deref())?;
+            let plan = parse_brain_dump(
+                req.text.as_deref().unwrap_or(""),
+                req.title.as_deref(),
+                target,
+            )?;
+            let res = execute_quick_capture(&plan, &self.cfg_dir, req.dry_run);
+            Ok(capture_result_json(&res))
+        }
+    }
+
+    let api_dir = tmp.join("api_run");
+    fs::create_dir_all(&api_dir).unwrap();
+    let mut handle = start_dual_server(
+        Arc::new(CaptureBackend {
+            cfg_dir: api_dir.clone(),
+        }),
+        0,
+        0,
+    )
+    .expect("start_dual_server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // POST /api/capture (200 OK)
+    let cap_resp: Value = client
+        .post(format!("{base}/api/capture"))
+        .json(&json!({
+            "text": "- [ ] Verify release bundle\nIDEA: Keyboard palette",
+            "title": "API Capture"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(cap_resp["ok"], true);
+    assert_eq!(cap_resp["diary_planned_count"], 1);
+    assert_eq!(cap_resp["memos_added_count"], 1);
+    assert_eq!(MemoStore::new(&api_dir).list().len(), 1);
+
+    // Invalid target -> 400 Bad Request
+    let bad = client
+        .post(format!("{base}/api/capture"))
+        .json(&json!({ "text": "hello", "target": "invalid_dst" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // MCP nanikaai_quick_capture (dry_run)
+    let mcp_resp: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 401,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_quick_capture",
+                "arguments": {
+                    "text": "- [ ] Benchmark startup\nメモ: フォント読込最適化",
+                    "target": "auto",
+                    "dry_run": true
+                }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_resp["result"]["isError"], false);
+    assert_eq!(
+        mcp_resp["result"]["structuredContent"]["diary_planned_count"],
+        1
+    );
+    assert_eq!(
+        mcp_resp["result"]["structuredContent"]["memos_added_count"],
+        1
+    );
+    assert_eq!(mcp_resp["result"]["structuredContent"]["dry_run"], true);
+
+    handle.stop();
+    let _ = clear_diary();
     let _ = fs::remove_dir_all(&tmp);
 }

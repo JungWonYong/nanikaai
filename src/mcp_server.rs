@@ -3,7 +3,8 @@ use crate::builtin_tools::is_sensitive_path;
 use crate::companion_extras::is_blocked_drop_target;
 use crate::narrator::is_narratable_extension;
 use crate::sstp_server::{
-    DiaryActionReq, FocusActionReq, KnowledgeActionReq, MemoActionReq, NarrateReq, ServerBackend,
+    CaptureReq, DiaryActionReq, FocusActionReq, KnowledgeActionReq, MemoActionReq, NarrateReq,
+    ServerBackend,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -503,6 +504,40 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                     }
                 },
                 "required": ["action"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "nanikaai_quick_capture",
+            "description": "Deterministically parse multi-line brain-dump notes or bullets offline, automatically redacting lines containing credentials/keys, and dispatch action items into the Open-Book Task Diary and ideas/notes into Quick Sticky Memos.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Multi-line notes, checklist, or bullet list (max 32 KiB)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Optional Task Diary title override (defaults to first Markdown heading or 'Quick Capture')."
+                    },
+                    "target": {
+                        "type": "string",
+                        "enum": ["auto", "diary", "memos"],
+                        "description": "Routing mode: `auto` splits action items to Task Diary and notes/ideas to Memos; `diary` or `memos` forces all items to one target."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "If true, previews classification and redaction counts without mutating Diary or Memos."
+                    }
+                },
+                "required": ["text"],
                 "additionalProperties": false
             }
         }),
@@ -1163,6 +1198,49 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                     let text =
                         serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
                     Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
+        "nanikaai_quick_capture" => {
+            let Some(text) = args
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Ok(tool_err("`text` must be non-empty."));
+            };
+            if text.len() > crate::quick_capture::MAX_CAPTURE_BYTES {
+                return Ok(tool_err(format!(
+                    "`text` exceeds maximum size ({} bytes).",
+                    crate::quick_capture::MAX_CAPTURE_BYTES
+                )));
+            }
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(String::from);
+            if let Err(err) = crate::quick_capture::CaptureTarget::parse(target.as_deref()) {
+                return Ok(tool_err(err));
+            }
+            let req = CaptureReq {
+                text: Some(text.to_string()),
+                title: args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                target,
+                dry_run: args
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            match backend.on_capture_action(req) {
+                Ok(mut val) => {
+                    strip_sensitive_fields(&mut val);
+                    let txt =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(txt, val))
                 }
                 Err(e) => Ok(tool_err(e)),
             }

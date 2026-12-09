@@ -1222,14 +1222,64 @@ impl MemoStore {
     }
 
     fn save(&self, items: &[MemoItem]) -> Result<(), String> {
+        let body = serde_json::to_string_pretty(items)
+            .map_err(|e| format!("memo serialize error: {e}"))?;
+        if let Ok(existing) = std::fs::read_to_string(&self.file_path) {
+            if existing == body {
+                return Ok(());
+            }
+        }
         if let Some(parent) = self.file_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("memo dir error: {e}"))?;
         }
-        let body = serde_json::to_string_pretty(items)
-            .map_err(|e| format!("memo serialize error: {e}"))?;
         let tmp = self.file_path.with_extension("json.tmp");
         std::fs::write(&tmp, body).map_err(|e| format!("memo write error: {e}"))?;
-        std::fs::rename(&tmp, &self.file_path).map_err(|e| format!("memo rename error: {e}"))
+        if let Err(err) = std::fs::rename(&tmp, &self.file_path) {
+            let _ = std::fs::remove_file(&self.file_path);
+            std::fs::rename(&tmp, &self.file_path)
+                .map_err(|e| format!("memo rename error: {err}; retry failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn add_batch(&self, raw_texts: &[String]) -> Result<Vec<MemoItem>, String> {
+        if raw_texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut items = self.list();
+        let mut next_id = items.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let now_str = chrono::Local::now().format("%m/%d %H:%M").to_string();
+        let mut added = Vec::with_capacity(raw_texts.len());
+        for raw_text in raw_texts {
+            let clean: String = raw_text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(240)
+                .collect();
+            if clean.is_empty() {
+                continue;
+            }
+            let item = MemoItem {
+                id: next_id,
+                text: clean,
+                done: false,
+                created_at: now_str.clone(),
+            };
+            next_id += 1;
+            items.push(item.clone());
+            added.push(item);
+        }
+        if added.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() > 60 {
+            let excess = items.len() - 60;
+            items.drain(0..excess);
+        }
+        self.save(&items)?;
+        Ok(added)
     }
 
     pub fn add(&self, raw_text: &str) -> Result<MemoItem, String> {
