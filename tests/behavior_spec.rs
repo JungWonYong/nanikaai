@@ -4569,7 +4569,7 @@ fn spec_acc_07_illustrated_open_book_task_diary_rendering_and_tools() {
 fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     let _diary_guard = DIARY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use nanikaai::mcp_server::{MAX_MCP_BODY_BYTES, MCP_PROTOCOL_VERSION};
-    use nanikaai::sstp_server::{DiaryActionReq, MemoActionReq, NarrateReq};
+    use nanikaai::sstp_server::{DiaryActionReq, MemoActionReq};
     use nanikaai::task_diary::{clear_diary, current_diary, plan_diary_tasks, update_diary_task, DiaryTaskStatus};
 
     struct McpTestBackend {
@@ -4682,7 +4682,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
                 "events": [{ "title": "Release Sync", "start": "09:00" }]
             })
         }
-        fn on_narrate_action(&self, req: NarrateReq) -> Result<Value, String> {
+        fn on_narrate_action(&self, req: nanikaai::sstp_server::NarrateReq) -> Result<Value, String> {
             if req.action.as_deref() == Some("stop") {
                 return Ok(json!({ "stopped": true }));
             }
@@ -6048,5 +6048,227 @@ fn spec_acc_10_quick_brain_dump_capture_routing_api_and_mcp() {
 
     handle.stop();
     let _ = clear_diary();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+static NARR_BM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn spec_comp_08_narration_bookmarks_pause_resume_and_sentence_skip() {
+    let _guard = NARR_BM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = std::env::temp_dir().join(format!(
+        "nanikaai_spec_comp_08_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let bm_path = tmp.join("narration_bookmarks.json");
+    std::env::set_var("NANIKAAI_NARRATION_BOOKMARKS_PATH", &bm_path);
+
+    use nanikaai::narrator::{
+        build_utterances_from_text, clear_narration_bookmarks, current_narration_status,
+        get_narration_bookmark, list_narration_bookmarks, narration_source_key, pause_narration,
+        remove_narration_bookmark, resolve_start_index, resume_narration, save_narration_bookmark,
+        skip_narration, start_narration_async_with_options, stop_narration, toggle_pause_narration,
+        NarrationBookmark, NarrationDocument, NarratorPreset,
+    };
+
+    stop_narration();
+    clear_narration_bookmarks();
+
+    // 1. Save bookmark & verify privacy-safe source key + resume index resolution
+    let sample_file = tmp.join("chapter1.txt");
+    fs::write(&sample_file, "第1文だよ。\n第2文だよ！\n第3文だよ。\n第4文だよ。\n").unwrap();
+    let key = narration_source_key(Some(&sample_file), "Chapter 1");
+    assert!(key.starts_with("file:chapter1.txt:"));
+    assert!(
+        !key.contains(&tmp.to_string_lossy().to_string()),
+        "bookmark source_key must hash path instead of storing raw local path"
+    );
+
+    save_narration_bookmark(NarrationBookmark {
+        source_key: key.clone(),
+        title: "Chapter 1".to_string(),
+        source_kind: "txt".to_string(),
+        utterance_index: 2,
+        total_utterances: 4,
+        snippet: "第3文だよ。".to_string(),
+        updated_at: "2026-12-10 23:10".to_string(),
+    });
+    assert_eq!(list_narration_bookmarks().len(), 1);
+    assert_eq!(
+        get_narration_bookmark(&key).map(|b| b.utterance_index),
+        Some(2)
+    );
+    assert_eq!(resolve_start_index(4, &key, None, true), 2);
+    assert_eq!(resolve_start_index(4, &key, Some(1), true), 1);
+    assert_eq!(resolve_start_index(4, &key, None, false), 0);
+
+    // 2. Dry-run start with resume=true starts cleanly at saved bookmark (1-based index 3)
+    let utts = build_utterances_from_text("ch1", "第1文だよ。\n第2文だよ！\n第3文だよ。\n第4文だよ。\n");
+    assert!(utts.len() >= 4);
+    let st = start_narration_async_with_options(
+        NarrationDocument {
+            title: "Chapter 1".to_string(),
+            source_kind: "txt".to_string(),
+            utterances: utts,
+        },
+        NarratorPreset::Auto,
+        "http://127.0.0.1:10101".to_string(),
+        "auto".to_string(),
+        None,
+        1.0,
+        1.0,
+        UiLang::Ko,
+        true,
+        Some(key.clone()),
+        None,
+        true,
+        Arc::new(|_| {}),
+        None,
+    );
+    assert_eq!(st.current_index, 3);
+    assert_eq!(st.source_key, key);
+    assert!(!st.paused);
+
+    // 3. HTTP POST /api/narrate + GET /api/narrate + MCP nanikaai_narrate transport actions
+    struct NarrTransportBackend;
+    impl ServerBackend for NarrTransportBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_narrate_action(&self, req: nanikaai::sstp_server::NarrateReq) -> Result<Value, String> {
+            let act = req.action.as_deref().unwrap_or("start").trim().to_ascii_lowercase();
+            match act.as_str() {
+                "stop" => Ok(json!({ "stopped": stop_narration(), "status": current_narration_status() })),
+                "pause" => Ok(json!({ "status": pause_narration() })),
+                "resume" => Ok(json!({ "status": resume_narration() })),
+                "toggle_pause" => Ok(json!({ "status": toggle_pause_narration() })),
+                "next" => Ok(json!({ "status": skip_narration(1) })),
+                "prev" => Ok(json!({ "status": skip_narration(-1) })),
+                "bookmarks" => {
+                    let bms = list_narration_bookmarks();
+                    Ok(json!({ "bookmark_count": bms.len(), "bookmarks": bms }))
+                }
+                "clear_bookmark" => {
+                    let removed = req
+                        .source_key
+                        .as_deref()
+                        .map(remove_narration_bookmark)
+                        .unwrap_or_else(|| {
+                            clear_narration_bookmarks();
+                            true
+                        });
+                    Ok(json!({ "removed": removed, "bookmark_count": list_narration_bookmarks().len() }))
+                }
+                _ => Err(format!("unsupported action: {act}")),
+            }
+        }
+    }
+
+    let mut handle = start_dual_server(Arc::new(NarrTransportBackend), 0, 0).expect("server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/narrate includes bookmark_count & bookmarks
+    let g: Value = client
+        .get(format!("{base}/api/narrate"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(g["ok"], true);
+    assert_eq!(g["bookmark_count"], 1);
+
+    // POST /api/narrate next -> advances current_index 3 -> 4
+    let nxt: Value = client
+        .post(format!("{base}/api/narrate"))
+        .json(&json!({ "action": "next" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(nxt["ok"], true);
+    assert_eq!(nxt["status"]["current_index"], 4);
+
+    // POST /api/narrate prev -> steps back 4 -> 3
+    let prv: Value = client
+        .post(format!("{base}/api/narrate"))
+        .json(&json!({ "action": "prev" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(prv["ok"], true);
+    assert_eq!(prv["status"]["current_index"], 3);
+
+    // MCP nanikaai_narrate bookmarks & clear_bookmark
+    let mcp_bm: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 501,
+            "method": "tools/call",
+            "params": { "name": "nanikaai_narrate", "arguments": { "action": "bookmarks" } }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_bm["result"]["isError"], false);
+    assert_eq!(mcp_bm["result"]["structuredContent"]["bookmark_count"], 1);
+
+    let mcp_clr: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 502,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_narrate",
+                "arguments": { "action": "clear_bookmark", "source_key": key }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_clr["result"]["isError"], false);
+    assert_eq!(mcp_clr["result"]["structuredContent"]["bookmark_count"], 0);
+
+    handle.stop();
+    stop_narration();
+    clear_narration_bookmarks();
+    std::env::remove_var("NANIKAAI_NARRATION_BOOKMARKS_PATH");
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -79,6 +79,14 @@ pub struct CalendarSyncState {
     pub alerted: HashSet<(String, i64, CalendarAlertKind)>,
 }
 
+#[derive(Serialize)]
+struct CalendarDiskCacheRef<'a> {
+    last_sync_ts: i64,
+    events: &'a [CalendarEvent],
+}
+
+const MAX_GEOCODE_CACHE_ENTRIES: usize = 256;
+
 impl CalendarSyncState {
     pub fn cache_path(config_dir: &Path) -> PathBuf {
         config_dir.join("calendar_cache.json")
@@ -96,12 +104,26 @@ impl CalendarSyncState {
 
     pub fn save_to_disk(&self, config_dir: &Path) {
         let _ = fs::create_dir_all(config_dir);
-        let cache = CalendarDiskCache {
+        let cache = CalendarDiskCacheRef {
             last_sync_ts: self.last_sync_ts,
-            events: self.events.clone(),
+            events: &self.events,
         };
-        if let Ok(text) = serde_json::to_string_pretty(&cache) {
-            let _ = fs::write(Self::cache_path(config_dir), text);
+        let Ok(text) = serde_json::to_string_pretty(&cache) else {
+            return;
+        };
+        let path = Self::cache_path(config_dir);
+        if fs::read(&path).ok().as_deref() == Some(text.as_bytes()) {
+            return;
+        }
+        let tmp = config_dir.join("calendar_cache.json.tmp");
+        if fs::write(&tmp, text.as_bytes()).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&path);
+                if fs::rename(&tmp, &path).is_err() {
+                    let _ = fs::write(&path, text.as_bytes());
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
         }
     }
 
@@ -336,13 +358,17 @@ fn geocode_nominatim_cached(
     query: &str,
     cache: &mut HashMap<String, Option<(f64, f64)>>,
 ) -> Option<(f64, f64)> {
-    let key = query.trim().to_string();
-    if key.len() < 2 {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 {
         return None;
     }
-    if let Some(cached) = cache.get(&key) {
+    if let Some(cached) = cache.get(trimmed) {
         return *cached;
     }
+    if cache.len() >= MAX_GEOCODE_CACHE_ENTRIES {
+        cache.clear();
+    }
+    let key = trimmed.to_string();
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(4))
         .user_agent("NanikaAi-DesktopCompanion/0.1 (local-calendar-travel)")
@@ -370,7 +396,7 @@ fn geocode_nominatim_cached(
 /// Unfold RFC 5545 folded lines (`\r\n ` or `\n ` / `\t`).
 fn unfold_ics_lines(raw: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for line in raw.replace("\r\n", "\n").lines() {
+    for line in raw.lines() {
         if (line.starts_with(' ') || line.starts_with('\t')) && !lines.is_empty() {
             if let Some(last) = lines.last_mut() {
                 last.push_str(&line[1..]);

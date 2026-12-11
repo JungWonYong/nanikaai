@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use url::Url;
@@ -142,11 +142,18 @@ pub struct EmotionProsody {
     pub tempo_dynamics_scale: f64,
 }
 
+/// Maximum saved reading bookmarks persisted on disk.
+pub const MAX_NARRATION_BOOKMARKS: usize = 50;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NarrationStatus {
     pub active: bool,
+    #[serde(default)]
+    pub paused: bool,
     pub title: String,
     pub source_kind: String,
+    #[serde(default)]
+    pub source_key: String,
     pub preset: String,
     pub speaker_name: String,
     pub current_index: usize,
@@ -154,6 +161,19 @@ pub struct NarrationStatus {
     pub current_emotion: String,
     pub current_text: String,
     pub last_error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NarrationBookmark {
+    pub source_key: String,
+    pub title: String,
+    pub source_kind: String,
+    /// Zero-based utterance index to resume from.
+    pub utterance_index: usize,
+    pub total_utterances: usize,
+    #[serde(default)]
+    pub snippet: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +185,257 @@ pub struct NarrationDocument {
 
 static NARRATION_GEN: AtomicU64 = AtomicU64::new(1);
 static NARRATION_STOP: AtomicBool = AtomicBool::new(false);
+static NARRATION_PAUSED: AtomicBool = AtomicBool::new(false);
+static NARRATION_SKIP_DELTA: AtomicI64 = AtomicI64::new(0);
+
+fn interrupt_active_audio_child() {
+    if let Ok(mut guard) = active_child_slot().lock() {
+        if let Some(ref mut child) = *guard {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        *guard = None;
+    }
+}
+
+fn default_bookmarks_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("NANIKAAI_NARRATION_BOOKMARKS_PATH") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home)
+        .join(".nanikaai")
+        .join("narration_bookmarks.json")
+}
+
+/// Builds a stable, privacy-safe bookmark key for a file path or raw text title.
+pub fn narration_source_key(path: Option<&Path>, title: &str) -> String {
+    if let Some(p) = path {
+        let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let file_name = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("document");
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in canon.to_string_lossy().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("file:{file_name}:{h:016x}")
+    } else {
+        let clean: String = title
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let label = if clean.is_empty() { "Text" } else { &clean };
+        format!("text:{label}")
+    }
+}
+
+struct BookmarkStoreState {
+    loaded_path: Option<PathBuf>,
+    items: Vec<NarrationBookmark>,
+}
+
+impl BookmarkStoreState {
+    fn ensure_loaded(&mut self) -> PathBuf {
+        let target = default_bookmarks_path();
+        if self.loaded_path.as_ref() != Some(&target) {
+            self.items = load_bookmarks_from_path(&target);
+            self.loaded_path = Some(target.clone());
+        }
+        target
+    }
+}
+
+static BOOKMARK_STORE: OnceLock<Mutex<BookmarkStoreState>> = OnceLock::new();
+
+fn bookmark_store() -> &'static Mutex<BookmarkStoreState> {
+    BOOKMARK_STORE.get_or_init(|| {
+        Mutex::new(BookmarkStoreState {
+            loaded_path: None,
+            items: Vec::new(),
+        })
+    })
+}
+
+pub fn load_bookmarks_from_path(path: &Path) -> Vec<NarrationBookmark> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<NarrationBookmark>>(&raw).unwrap_or_default()
+}
+
+pub fn save_bookmarks_to_path(
+    path: &Path,
+    items: &[NarrationBookmark],
+) -> Result<bool, String> {
+    let serialized = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
+    if let Ok(existing) = fs::read_to_string(path) {
+        if existing == serialized {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, serialized.as_bytes()).map_err(|e| e.to_string())?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).map_err(|e| format!("{err}; retry failed: {e}"))?;
+    }
+    Ok(true)
+}
+
+pub fn list_narration_bookmarks() -> Vec<NarrationBookmark> {
+    let mut guard = bookmark_store().lock().unwrap_or_else(|e| e.into_inner());
+    let _ = guard.ensure_loaded();
+    guard.items.clone()
+}
+
+pub fn get_narration_bookmark(source_key: &str) -> Option<NarrationBookmark> {
+    let mut guard = bookmark_store().lock().unwrap_or_else(|e| e.into_inner());
+    let _ = guard.ensure_loaded();
+    guard
+        .items
+        .iter()
+        .find(|b| b.source_key == source_key)
+        .cloned()
+}
+
+pub fn save_narration_bookmark(bm: NarrationBookmark) {
+    if bm.source_key.trim().is_empty() || bm.total_utterances == 0 {
+        return;
+    }
+    let mut guard = bookmark_store().lock().unwrap_or_else(|e| e.into_inner());
+    let path = guard.ensure_loaded();
+    guard.items.retain(|b| b.source_key != bm.source_key);
+    guard.items.insert(0, bm);
+    guard.items.truncate(MAX_NARRATION_BOOKMARKS);
+    let _ = save_bookmarks_to_path(&path, &guard.items);
+}
+
+pub fn remove_narration_bookmark(source_key: &str) -> bool {
+    let mut guard = bookmark_store().lock().unwrap_or_else(|e| e.into_inner());
+    let path = guard.ensure_loaded();
+    let before = guard.items.len();
+    guard.items.retain(|b| b.source_key != source_key);
+    let removed = guard.items.len() != before;
+    if removed {
+        let _ = save_bookmarks_to_path(&path, &guard.items);
+    }
+    removed
+}
+
+pub fn clear_narration_bookmarks() {
+    let mut guard = bookmark_store().lock().unwrap_or_else(|e| e.into_inner());
+    let path = guard.ensure_loaded();
+    guard.items.clear();
+    let _ = save_bookmarks_to_path(&path, &guard.items);
+}
+
+/// Resolves the 0-based starting utterance index from explicit `start_index` or a saved bookmark.
+pub fn resolve_start_index(
+    total_utterances: usize,
+    source_key: &str,
+    explicit_start: Option<usize>,
+    resume_bookmark: bool,
+) -> usize {
+    if total_utterances == 0 {
+        return 0;
+    }
+    let max_idx = total_utterances - 1;
+    if let Some(idx) = explicit_start {
+        return idx.min(max_idx);
+    }
+    if resume_bookmark {
+        if let Some(bm) = get_narration_bookmark(source_key) {
+            return bm.utterance_index.min(max_idx);
+        }
+    }
+    0
+}
+
+fn should_interrupt_utterance(my_gen: u64) -> bool {
+    NARRATION_STOP.load(Ordering::SeqCst)
+        || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
+        || NARRATION_PAUSED.load(Ordering::SeqCst)
+        || NARRATION_SKIP_DELTA.load(Ordering::SeqCst) != 0
+}
+
+/// Pauses active emotional narration immediately and preserves the current sentence bookmark.
+pub fn pause_narration() -> NarrationStatus {
+    NARRATION_PAUSED.store(true, Ordering::SeqCst);
+    interrupt_active_audio_child();
+    if let Ok(mut st) = status_slot().lock() {
+        if st.active {
+            st.paused = true;
+            if !st.source_key.is_empty() && st.total_utterances > 0 {
+                let idx0 = st.current_index.saturating_sub(1);
+                let bm = NarrationBookmark {
+                    source_key: st.source_key.clone(),
+                    title: st.title.clone(),
+                    source_kind: st.source_kind.clone(),
+                    utterance_index: idx0,
+                    total_utterances: st.total_utterances,
+                    snippet: st.current_text.chars().take(64).collect(),
+                    updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                };
+                save_narration_bookmark(bm);
+            }
+        }
+        return st.clone();
+    }
+    current_narration_status()
+}
+
+/// Resumes a paused emotional narration session from the interrupted sentence.
+pub fn resume_narration() -> NarrationStatus {
+    NARRATION_PAUSED.store(false, Ordering::SeqCst);
+    if let Ok(mut st) = status_slot().lock() {
+        st.paused = false;
+        return st.clone();
+    }
+    current_narration_status()
+}
+
+/// Toggles pause/resume state on the active narration session.
+pub fn toggle_pause_narration() -> NarrationStatus {
+    if NARRATION_PAUSED.load(Ordering::SeqCst) {
+        resume_narration()
+    } else {
+        pause_narration()
+    }
+}
+
+/// Skips forward (`delta > 0`) or backward (`delta < 0`) by sentence(s) during active narration.
+pub fn skip_narration(delta: isize) -> NarrationStatus {
+    let clamped = (delta as i64).clamp(-50, 50);
+    if clamped == 0 {
+        return current_narration_status();
+    }
+    NARRATION_PAUSED.store(false, Ordering::SeqCst);
+    NARRATION_SKIP_DELTA.fetch_add(clamped, Ordering::SeqCst);
+    interrupt_active_audio_child();
+    if let Ok(mut st) = status_slot().lock() {
+        st.paused = false;
+        if st.total_utterances > 0 {
+            let cur0 = st.current_index.saturating_sub(1) as i64;
+            let next0 = (cur0 + clamped).clamp(0, (st.total_utterances - 1) as i64) as usize;
+            st.current_index = next0 + 1;
+        }
+        return st.clone();
+    }
+    current_narration_status()
+}
 
 fn active_child_slot() -> &'static Mutex<Option<Child>> {
     static SLOT: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
@@ -194,15 +465,12 @@ pub fn stop_narration() -> bool {
     let was_active = is_narration_active();
     NARRATION_GEN.fetch_add(1, Ordering::SeqCst);
     NARRATION_STOP.store(true, Ordering::SeqCst);
-    if let Ok(mut guard) = active_child_slot().lock() {
-        if let Some(ref mut child) = *guard {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        *guard = None;
-    }
+    NARRATION_PAUSED.store(false, Ordering::SeqCst);
+    NARRATION_SKIP_DELTA.store(0, Ordering::SeqCst);
+    interrupt_active_audio_child();
     if let Ok(mut st) = status_slot().lock() {
         st.active = false;
+        st.paused = false;
     }
     was_active
 }
@@ -1132,14 +1400,8 @@ $p.Stop(); $p.Close()
     }
 
     loop {
-        if NARRATION_STOP.load(Ordering::SeqCst) || NARRATION_GEN.load(Ordering::SeqCst) != my_gen {
-            if let Ok(mut guard) = active_child_slot().lock() {
-                if let Some(ref mut ch) = *guard {
-                    let _ = ch.kill();
-                    let _ = ch.wait();
-                }
-                *guard = None;
-            }
+        if should_interrupt_utterance(my_gen) {
+            interrupt_active_audio_child();
             return false;
         }
         let done = if let Ok(mut guard) = active_child_slot().lock() {
@@ -1248,14 +1510,8 @@ fn play_wav_interruptible(path: &Path, my_gen: u64) -> bool {
     }
 
     loop {
-        if NARRATION_STOP.load(Ordering::SeqCst) || NARRATION_GEN.load(Ordering::SeqCst) != my_gen {
-            if let Ok(mut guard) = active_child_slot().lock() {
-                if let Some(ref mut ch) = *guard {
-                    let _ = ch.kill();
-                    let _ = ch.wait();
-                }
-                *guard = None;
-            }
+        if should_interrupt_utterance(my_gen) {
+            interrupt_active_audio_child();
             return false;
         }
         let finished = {
@@ -1288,6 +1544,7 @@ fn play_wav_interruptible(path: &Path, my_gen: u64) -> bool {
 
 /// Start emotional AivisSpeech narration in the background, syncing mascot facial expressions
 /// and subtitle balloons in real time without polluting chat history.
+/// Starts emotional narration in a background thread with optional bookmark resume & sentence seek.
 #[allow(clippy::too_many_arguments)]
 pub fn start_narration_async(
     doc: NarrationDocument,
@@ -1302,29 +1559,68 @@ pub fn start_narration_async(
     on_balloon: Arc<dyn Fn(Vec<DialogueAction>) + Send + Sync>,
     on_status: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) -> NarrationStatus {
+    start_narration_async_with_options(
+        doc,
+        preset,
+        voicevox_url,
+        tts_engine,
+        fallback_speaker,
+        user_speed,
+        user_intonation,
+        ui_lang,
+        dry_run,
+        None,
+        None,
+        false,
+        on_balloon,
+        on_status,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_narration_async_with_options(
+    doc: NarrationDocument,
+    preset: NarratorPreset,
+    voicevox_url: String,
+    tts_engine: String,
+    fallback_speaker: Option<i64>,
+    user_speed: f32,
+    user_intonation: f32,
+    ui_lang: UiLang,
+    dry_run: bool,
+    source_key_override: Option<String>,
+    start_index: Option<usize>,
+    resume_bookmark: bool,
+    on_balloon: Arc<dyn Fn(Vec<DialogueAction>) + Send + Sync>,
+    on_status: Option<Arc<dyn Fn(String) + Send + Sync>>,
+) -> NarrationStatus {
     stop_narration();
     let my_gen = NARRATION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     NARRATION_STOP.store(false, Ordering::SeqCst);
+    NARRATION_PAUSED.store(false, Ordering::SeqCst);
+    NARRATION_SKIP_DELTA.store(0, Ordering::SeqCst);
 
     let total = doc.utterances.len();
+    let source_key = source_key_override
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| narration_source_key(None, &doc.title));
+    let start_idx = resolve_start_index(total, &source_key, start_index, resume_bookmark);
+    let initial_utt = doc.utterances.get(start_idx);
+
     let initial = NarrationStatus {
         active: !dry_run,
+        paused: false,
         title: doc.title.clone(),
         source_kind: doc.source_kind.clone(),
+        source_key: source_key.clone(),
         preset: preset.as_str().to_string(),
         speaker_name: String::new(),
-        current_index: 0,
+        current_index: if total > 0 { start_idx + 1 } else { 0 },
         total_utterances: total,
-        current_emotion: doc
-            .utterances
-            .first()
+        current_emotion: initial_utt
             .map(|u| u.emotion.as_str().to_string())
             .unwrap_or_else(|| "Neutral".to_string()),
-        current_text: doc
-            .utterances
-            .first()
-            .map(|u| u.text.clone())
-            .unwrap_or_default(),
+        current_text: initial_utt.map(|u| u.text.clone()).unwrap_or_default(),
         last_error: String::new(),
     };
     if let Ok(mut st) = status_slot().lock() {
@@ -1352,22 +1648,56 @@ pub fn start_narration_async(
             };
             if let Ok(mut st) = status_slot().lock() {
                 st.active = false;
+                st.paused = false;
                 st.last_error = err_msg.to_string();
             }
             on_balloon(parse_dialogue(&format!("\\0\\s[3]{err_msg}\\e")));
             return;
         };
 
-        let stop_label = match ui_lang {
-            UiLang::Ko => "⏹ 낭독 중지",
-            UiLang::Ja => "⏹ 朗読停止",
-            UiLang::En => "⏹ Stop Reading",
+        let (prev_lbl, pause_lbl, resume_lbl, next_lbl, stop_lbl) = match ui_lang {
+            UiLang::Ko => ("⏮ 이전", "⏸ 일시정지", "▶ 재개", "⏭ 다음", "⏹ 중지"),
+            UiLang::Ja => ("⏮ 前文", "⏸ 一時停止", "▶ 再開", "⏭ 次文", "⏹ 停止"),
+            UiLang::En => ("⏮ Prev", "⏸ Pause", "▶ Resume", "⏭ Next", "⏹ Stop"),
         };
 
-        for (i, utt) in doc.utterances.iter().enumerate() {
+        let mut i = start_idx;
+        while i < total {
             if NARRATION_STOP.load(Ordering::SeqCst) || NARRATION_GEN.load(Ordering::SeqCst) != my_gen {
                 break;
             }
+            if NARRATION_PAUSED.load(Ordering::SeqCst) {
+                let utt = &doc.utterances[i];
+                let preview: String = utt.text.chars().take(90).collect();
+                let emo_lbl = utt.emotion.label(ui_lang);
+                let paused_script = format!(
+                    "\\0\\s[0]\\_q⏸ [{}/{} · {emo_lbl}]\\n{preview}\\n\\q[{prev_lbl},__narrate_prev__] \\q[{resume_lbl},__narrate_toggle_pause__] \\q[{next_lbl},__narrate_next__] \\q[{stop_lbl},__narrate_stop__]\\_q\\e",
+                    i + 1,
+                    total
+                );
+                on_balloon(parse_dialogue(&paused_script));
+                while NARRATION_PAUSED.load(Ordering::SeqCst) {
+                    if NARRATION_STOP.load(Ordering::SeqCst)
+                        || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
+                    {
+                        break;
+                    }
+                    let delta = NARRATION_SKIP_DELTA.swap(0, Ordering::SeqCst);
+                    if delta != 0 {
+                        NARRATION_PAUSED.store(false, Ordering::SeqCst);
+                        i = ((i as i64) + delta).clamp(0, (total - 1) as i64) as usize;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if NARRATION_STOP.load(Ordering::SeqCst)
+                    || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
+                {
+                    break;
+                }
+            }
+
+            let utt = &doc.utterances[i];
             let (speaker_id, sp_name) =
                 resolve_emotional_speaker(&voices, preset, utt.kind, utt.emotion, fallback_speaker)
                     .unwrap_or_else(|| {
@@ -1381,11 +1711,21 @@ pub fn start_narration_async(
 
             if let Ok(mut st) = status_slot().lock() {
                 st.active = true;
+                st.paused = false;
                 st.speaker_name = sp_name.clone();
                 st.current_index = i + 1;
                 st.current_emotion = utt.emotion.as_str().to_string();
                 st.current_text = utt.text.clone();
             }
+            save_narration_bookmark(NarrationBookmark {
+                source_key: source_key.clone(),
+                title: doc.title.clone(),
+                source_kind: doc.source_kind.clone(),
+                utterance_index: i,
+                total_utterances: total,
+                snippet: utt.text.chars().take(64).collect(),
+                updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            });
             if let Some(ref cb) = on_status {
                 cb(format!(
                     "📖 {} [{}/{} · {}]",
@@ -1400,7 +1740,7 @@ pub fn start_narration_async(
             let surf = utt.emotion.sakura_surface();
             let emo_lbl = utt.emotion.label(ui_lang);
             let script = format!(
-                "\\0\\s[{surf}]\\_q📖 [{}/{} · {emo_lbl}]\\n{preview}\\n\\q[{stop_label},__narrate_stop__]\\_q\\e",
+                "\\0\\s[{surf}]\\_q📖 [{}/{} · {emo_lbl}]\\n{preview}\\n\\q[{prev_lbl},__narrate_prev__] \\q[{pause_lbl},__narrate_toggle_pause__] \\q[{next_lbl},__narrate_next__] \\q[{stop_lbl},__narrate_stop__]\\_q\\e",
                 i + 1,
                 total
             );
@@ -1410,25 +1750,23 @@ pub fn start_narration_async(
                 NarratorAudioBackend::Http(base_url) => {
                     match synthesize_emotional_wav_bytes(base_url, speaker_id, &utt.text, &prosody) {
                         Ok(wav) => {
-                            if NARRATION_STOP.load(Ordering::SeqCst)
-                                || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
-                            {
-                                break;
-                            }
-                            let tmp_wav = std::env::temp_dir().join(format!(
-                                "nanikaai_narrate_{}_{}.wav",
-                                std::process::id(),
-                                my_gen
-                            ));
-                            if fs::write(&tmp_wav, &wav).is_ok() {
-                                let _ = play_wav_interruptible(&tmp_wav, my_gen);
-                                let _ = fs::remove_file(&tmp_wav);
+                            if !should_interrupt_utterance(my_gen) {
+                                let tmp_wav = std::env::temp_dir().join(format!(
+                                    "nanikaai_narrate_{}_{}.wav",
+                                    std::process::id(),
+                                    my_gen
+                                ));
+                                if fs::write(&tmp_wav, &wav).is_ok() {
+                                    let _ = play_wav_interruptible(&tmp_wav, my_gen);
+                                    let _ = fs::remove_file(&tmp_wav);
+                                }
                             }
                         }
                         Err(e) => {
                             if let Ok(mut st) = status_slot().lock() {
                                 st.last_error = e;
                             }
+                            i += 1;
                             continue;
                         }
                     }
@@ -1438,17 +1776,27 @@ pub fn start_narration_async(
                 }
             }
 
-            // Interruptible natural inter-utterance pause
             let mut waited = 0u64;
             while waited < utt.pause_after_ms {
-                if NARRATION_STOP.load(Ordering::SeqCst)
-                    || NARRATION_GEN.load(Ordering::SeqCst) != my_gen
-                {
+                if should_interrupt_utterance(my_gen) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(45));
                 waited += 45;
             }
+
+            if NARRATION_STOP.load(Ordering::SeqCst) || NARRATION_GEN.load(Ordering::SeqCst) != my_gen {
+                break;
+            }
+            let skip_delta = NARRATION_SKIP_DELTA.swap(0, Ordering::SeqCst);
+            if skip_delta != 0 {
+                i = ((i as i64) + skip_delta).clamp(0, (total - 1) as i64) as usize;
+                continue;
+            }
+            if NARRATION_PAUSED.load(Ordering::SeqCst) {
+                continue;
+            }
+            i += 1;
         }
 
         let stopped_early =
@@ -1456,9 +1804,11 @@ pub fn start_narration_async(
         if let Ok(mut st) = status_slot().lock() {
             if NARRATION_GEN.load(Ordering::SeqCst) == my_gen {
                 st.active = false;
+                st.paused = false;
             }
         }
         if !stopped_early {
+            let _ = remove_narration_bookmark(&source_key);
             let done_msg = match ui_lang {
                 UiLang::Ko => format!("\\0\\s[5]「{}」 낭독을 마쳤어요!\\e", doc.title),
                 UiLang::Ja => format!("\\0\\s[5]「{}」の朗読が終わりましたよ！\\e", doc.title),
@@ -2597,8 +2947,10 @@ pub fn start_kindle_narration_async(
     let delay_ms = kcfg.page_turn_delay_ms.clamp(600, 5000);
     let initial = NarrationStatus {
         active: !kcfg.dry_run,
+        paused: false,
         title: "Kindle Cloud Reader".to_string(),
         source_kind: format!("kindle:{}", kcfg.direction.as_str()),
+        source_key: "kindle:cloud".to_string(),
         preset: kcfg.preset.as_str().to_string(),
         speaker_name: String::new(),
         current_index: 0,
@@ -2991,4 +3343,67 @@ pub fn start_kindle_narration_async(
     });
 
     Ok(initial)
+}
+
+#[cfg(test)]
+mod bookmark_transport_tests {
+    use super::*;
+
+    #[test]
+    fn bookmark_persistence_dirty_skip_and_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanikaai_narr_bm_unit_{}",
+            std::process::id()
+        ));
+        let path = dir.join("narration_bookmarks.json");
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut list = Vec::new();
+        for i in 0..55 {
+            list.push(NarrationBookmark {
+                source_key: format!("text:Book{i}"),
+                title: format!("Book {i}"),
+                source_kind: "epub".to_string(),
+                utterance_index: i,
+                total_utterances: 100,
+                snippet: "sample".to_string(),
+                updated_at: "2026-12-10 23:00".to_string(),
+            });
+        }
+        list.truncate(MAX_NARRATION_BOOKMARKS);
+        let w1 = save_bookmarks_to_path(&path, &list).expect("first write");
+        assert!(w1);
+        let w2 = save_bookmarks_to_path(&path, &list).expect("second write");
+        assert!(!w2, "identical bookmark payload should skip disk I/O");
+        let loaded = load_bookmarks_from_path(&path);
+        assert_eq!(loaded.len(), MAX_NARRATION_BOOKMARKS);
+        assert_eq!(loaded[0].source_key, "text:Book0");
+
+        let k1 = narration_source_key(Some(Path::new("novel.epub")), "Novel");
+        let k2 = narration_source_key(Some(Path::new("novel.epub")), "Novel");
+        assert_eq!(k1, k2);
+        assert!(k1.starts_with("file:novel.epub:"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transport_pause_resume_and_skip_clamp() {
+        stop_narration();
+        if let Ok(mut st) = status_slot().lock() {
+            st.active = true;
+            st.paused = false;
+            st.current_index = 2;
+            st.total_utterances = 5;
+            st.source_key = String::new();
+        }
+        let p = pause_narration();
+        assert!(p.paused);
+        let r = toggle_pause_narration();
+        assert!(!r.paused);
+        let fwd = skip_narration(2);
+        assert_eq!(fwd.current_index, 4);
+        let back = skip_narration(-10);
+        assert_eq!(back.current_index, 1);
+        stop_narration();
+    }
 }

@@ -70,8 +70,14 @@ pub trait ServerBackend: Send + Sync + 'static {
         Err("calendar not supported".to_string())
     }
     fn get_narration(&self) -> Value {
-        serde_json::to_value(crate::narrator::current_narration_status())
-            .unwrap_or_else(|_| json!({ "active": false }))
+        let st = crate::narrator::current_narration_status();
+        let bookmarks = crate::narrator::list_narration_bookmarks();
+        let mut obj = serde_json::to_value(st).unwrap_or_else(|_| json!({ "active": false }));
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("bookmark_count".to_string(), json!(bookmarks.len()));
+            map.insert("bookmarks".to_string(), json!(bookmarks));
+        }
+        obj
     }
     fn on_narrate_action(&self, _req: NarrateReq) -> Result<Value, String> {
         Err("narration not supported".to_string())
@@ -145,6 +151,12 @@ pub struct NarrateReq {
     pub preset: Option<String>,
     #[serde(default)]
     pub episode: Option<String>,
+    #[serde(default)]
+    pub start_index: Option<usize>,
+    #[serde(default)]
+    pub resume: bool,
+    #[serde(default)]
+    pub source_key: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
 }

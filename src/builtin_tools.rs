@@ -1791,19 +1791,24 @@ pub fn query_ram_gb() -> (f64, f64) {
             .ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
-        let page_size = Regex::new(r"page size of (\d+) bytes")
-            .ok()
-            .and_then(|re| re.captures(&vm))
-            .and_then(|c| c[1].parse::<u64>().ok())
-            .unwrap_or(16384);
+        let mut page_size = 16384u64;
         let mut free_pages = 0u64;
-        for key in ["Pages free", "Pages speculative", "Pages inactive"] {
-            if let Some(val) = Regex::new(&format!(r"{key}:\s+(\d+)"))
-                .ok()
-                .and_then(|re| re.captures(&vm))
-                .and_then(|c| c[1].parse::<u64>().ok())
-            {
-                free_pages += val;
+        for line in vm.lines() {
+            if let Some(rest) = line.split("page size of ").nth(1) {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    if let Ok(ps) = tok.parse::<u64>() {
+                        page_size = ps;
+                    }
+                }
+                continue;
+            }
+            for key in ["Pages free:", "Pages speculative:", "Pages inactive:"] {
+                if let Some(rest) = line.strip_prefix(key) {
+                    if let Ok(val) = rest.trim().trim_end_matches('.').parse::<u64>() {
+                        free_pages += val;
+                    }
+                    break;
+                }
             }
         }
         let round2 = |v: f64| (v * 100.0).round() / 100.0;
@@ -1815,17 +1820,23 @@ pub fn query_ram_gb() -> (f64, f64) {
     #[cfg(target_os = "linux")]
     {
         if let Ok(txt) = fs::read_to_string("/proc/meminfo") {
-            let find_kb = |k: &str| -> u64 {
-                Regex::new(&format!(r"{k}:\s+(\d+)\s+kB"))
-                    .ok()
-                    .and_then(|re| re.captures(&txt))
-                    .and_then(|c| c[1].parse::<u64>().ok())
-                    .unwrap_or(0)
-            };
+            let mut mem_total = 0u64;
+            let mut mem_avail = 0u64;
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(v) = rest.split_whitespace().next().and_then(|t| t.parse::<u64>().ok()) {
+                        mem_total = v;
+                    }
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    if let Some(v) = rest.split_whitespace().next().and_then(|t| t.parse::<u64>().ok()) {
+                        mem_avail = v;
+                    }
+                }
+            }
             let round2 = |v: f64| (v * 100.0).round() / 100.0;
             return (
-                round2(find_kb("MemTotal") as f64 / 1_048_576.0),
-                round2(find_kb("MemAvailable") as f64 / 1_048_576.0),
+                round2(mem_total as f64 / 1_048_576.0),
+                round2(mem_avail as f64 / 1_048_576.0),
             );
         }
         (0.0, 0.0)

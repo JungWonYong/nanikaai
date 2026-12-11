@@ -1,7 +1,7 @@
 # 何か藍 (`NanikaAi`) — 現行動作仕様および自動検証基準 (`BEHAVIOR_SPEC`)
 
-- **Document Version**: `v1.23.0`
-- **Target Software**: `nanikaai` `v0.1.17+`
+- **Document Version**: `v1.24.0`
+- **Target Software**: `nanikaai` `v0.1.18+`
 - **Purpose**: テスト実行前の機密・個人情報・AI指示配置境界検査（Phase 0）、改修後の自動動作確認テスト（`cargo test` / `--smoke-test` / 静的監査）における合否基準、変更内容に応じた検証ティアおよび結果報告様式を定義する。
 
 ---
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 現行動作仕様および判定基準一覧（56 項目）
+## 2. 現行動作仕様および判定基準一覧（57 項目）
 
 | 仕様 ID | 領域 | 期待される現行動作（仕様） | 合格基準（パス条件） | 検証手段 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -74,6 +74,7 @@
 | `SPEC-ACC-05` | クイック付箋メモ＆クリップボード質問・メニュー保護 | `~/.nanikaai/memos.json` による付箋 To-Do（AI ツール・吹き出し完了ボタン・`GET/POST /api/memos`）、機密文字列自動遮断付きワンクリッククリップボード質問（`<untrusted_data type="clipboard">` 隔離）、および右クリックメニュー表示中の自動雑談遅延保護を提供すること | `MemoStore` CRUD・完了・クリア、`sanitize_clipboard_for_ai` による API キー/秘密鍵遮断、およびメニュー展開時の 6 行簡潔音声メニューが正常に動作すること | `unit tests` / `behavior_spec` |
 | `SPEC-COMP-06` | AivisSpeech モデル削除・自然な声色調整・試聴 | 設定パネル Tab 2（`🎤 音声・声色`）から標準モデル保護付きで追加導入済み AIVM モデルを `DELETE /aivm_models/{uuid}/uninstall` で削除でき、話速 (`0.75-1.35`)・自然さ (`0.70-1.50`) スライダーおよびワンクリック試聴を提供すること | `voice_speed`/`voice_intonation` 範囲クランプ、`uninstall_aivm_model_blocking` の非ローカル URL・不正 UUID 拒否、および Tab 2 描画 (`> 50,000 px`) が通過すること | `unit tests` / `behavior_spec` |
 | `SPEC-COMP-07` | AivisSpeech 感情朗読（TXT / MD / EPUB / ブラウザ Kindle 自動めくり・雑談抑止・即時停止） | `.epub`・`.txt`・`.md` およびブラウザ上のログイン済み Kindle Cloud Reader（`https://read.amazon.*` 限定・未ログイン時は認証を迂回せずログイン案内）を 7 感情＋発話種別へ解析し、優先ナレーター（`まい`→`天深シノ`→`小夜/SAYO`→`みちのくあいり`）で AivisSpeech 朗読しつつ `\0` 表情・字幕・ページ送り（縦書き `←` / 横書き `→`）・朗読中雑談/時報抑止・`GET/POST /api/narrate`・`/api/narrate/kindle`・即時停止を制御できること | `normalize_xhtml_block_for_tts`、合成 EPUB 抽出＆`.env` 拒否、7 感情判定、`resolve_emotional_speaker`、模擬 AivisSpeech 合成、`should_suppress_interruptions_full(..., true) == true`、`validate_kindle_url`（非 `read.amazon.*` 遮断）、`classify_kindle_tab_url`（`/ap/signin` 検知）、`clean_kindle_ocr_text` が全件 PASS すること | `behavior_spec` (`spec_comp_07_aivis_emotional_narration_epub_text_and_prosody`) |
+| `SPEC-COMP-08` | 感情朗読のしおり永続化・一時停止/再開・前後文スキップ制御 | 感情朗読の読書位置をプライバシー保護ハッシュキー（生パス非保存）で `~/.nanikaai/narration_bookmarks.json` へ最大 50 件・同一内容書込スキップ付き原子保存し、再読込時の `resume: true` 自動復帰・`start_index` 指定開始、再生中の一時停止/再開（`pause`/`resume`/`toggle_pause`）・前後文スキップ（`prev`/`next`）・吹き出しミニプレイヤー選択肢（`[⏮][⏸/▶][⏭][⏹]`）、`GET/POST /api/narrate` および MCP `nanikaai_narrate` 拡張制御を提供すること | しおり永続化・50 件上限・同一内容書込スキップ、生ホームパス非露出ハッシュキー生成、`resolve_start_index` 復帰、`pause`/`resume`/`skip` 状態遷移クランプ、HTTP `GET/POST /api/narrate` および MCP `nanikaai_narrate`（`bookmarks`/`clear_bookmark` 含む）が全件 PASS すること | `behavior_spec` (`spec_comp_08_narration_bookmarks_pause_resume_and_sentence_skip`) / unit tests |
 | `SPEC-ACC-06` | マルチカレンダー移動時間出発通知＆チャット画像添付 | Google・OS 標準（macOS Calendar / Windows Outlook / Linux）・Apple iCloud/iCal (`webcal://`)・Yahoo! Japan・Yahoo・ローカル `.ics` を統合同期し、移動要否（オンライン会議除外）と移動時間＋準備時間を逆算した出発前通知・定期リマインド・`GET/POST /api/calendar`・AI ツール `list_upcoming_events` を提供し、さらにチャット欄の `[🖼]` ボタンおよび画像 D&D で PNG/JPG/BMP を安全縮小・Base64 化して Ollama / Gemini / OpenAI / Claude へ送信できること | `webcal://`→`https://` 正規化・SSRF 遮断、各プロバイダ識別、OS 標準 TSV / ICS 解析、出発前通知重複抑止、`load_image_attachment` の縮小・Base64 化・機密パス拒否が通過すること | `unit tests` / `behavior_spec` |
 | `SPEC-ACC-07` | 見開き紙ダイアリー型タスク進捗ウィンドウ（左: 一覧＆進捗バー / 右: 実行結果） | 複数タスク（2件以上）実行時に見開きノートイラスト調ウィンドウ（罫線・背表紙影・しおり付き）を自動表示し、左ページにチェックボックス（`[ ]`/`[▶]`/`[✓]`/`[✗]`）と `□`→`■` 文字進捗バー、右ページに各タスク実行結果を表示すること。AI ツール（`diary_plan`/`diary_update`）・マルチツール自動ミラー・右クリックメニュー・`GET/POST /api/diary` から操作可能であること | `format_progress_bar` の `□`→`■` 比率、`diary_plan`/`diary_update` ツール実行、見開きキャンバス描画（`720x470`, 不透明 `> 250,000 px`）が全件 PASS すること | `behavior_spec` (`spec_acc_07_illustrated_open_book_task_diary_rendering_and_tools`) |
 | `SPEC-ACC-08` | 見開きタスクダイアリー履歴永続化・行クリック詳細フォーカス・Markdown コピー強化 | 直近 20 件のタスク実行履歴を `~/.nanikaai/diary_history.json` へアトミック永続化し、右ページ上部の `[◀]` `1/N` `[▶]` 履歴切替と `[MD]` ワンクリック Markdown コピー（`[✓MD]` フィードバック付き）、左ページタスク行クリックによる選択ハイライト＋右ページ下部詳細カード（複数行折り返し全文表示）、`POST /api/diary`（`history`/`select_history`/`select_task`/`export_markdown`）および MCP `nanikaai_diary_export_markdown` を提供すること | 20 件上限永続化、`step_diary_history`/`select_diary_task`・左ページ行ヒット判定、最小幅 `520px` 含むツールバー非重畳配置、詳細カード付き描画（不透明 `> 250,000 px`）、GFM Markdown 整形、HTTP `/api/diary`・MCP `nanikaai_diary_export_markdown` が全件 PASS すること | `behavior_spec` (`spec_acc_08_diary_history_row_focus_and_markdown_export`) / unit tests |

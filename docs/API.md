@@ -12,7 +12,7 @@ NanikaAi exposes a local **HTTP JSON API** (`127.0.0.1:9821`) and a classic **SS
 | Switch skin | `POST http://127.0.0.1:9821/api/skin` | `{"shell": "neo_default", "balloon": "clean_default"}` |
 | Switch AI provider | `POST http://127.0.0.1:9821/api/provider` | `{"provider": "ollama", "model": "auto"}` |
 | Voices / TTS | `GET /api/voices` · `POST /api/voice` | `{"tts_engine": "auto", "kero_voice_archetype": "boy"}` |
-| Emotional Narration | `GET/POST /api/narrate` · `POST /api/narrate/kindle` · `POST /api/narrate/stop` | `{"path": "/path/to/novel.epub"}` or `{"direction": "rtl", "max_pages": 50}` |
+| Emotional Narration & Bookmarks | `GET/POST /api/narrate` · `POST /api/narrate/kindle` · `POST /api/narrate/stop` | `{"path": "/path/to/novel.epub", "resume": true}` · `{"action": "pause"}` · `{"action": "resume"}` · `{"action": "next"}` · `{"action": "prev"}` · `{"action": "bookmarks"}` · `{"action": "clear_bookmark"}` |
 | Task Diary (Open Book) | `GET/POST /api/diary` | `{"action": "plan", "title": "Routine", "tasks": ["Step 1", "Step 2"]}` · `{"action": "update", "task_index": 1, "status": "done", "result": "OK"}` · `{"action": "history"}` · `{"action": "select_history", "history_index": 1}` · `{"action": "select_task", "task_index": 1}` · `{"action": "export_markdown"}` · `{"action": "resize", "width": 920, "height": 600}` |
 | Local Knowledge RAG (Offline) | `GET/POST /api/knowledge` | `{"action": "add_folder", "folder": "~/Notes"}` · `{"action": "search", "query": "design notes", "top_k": 5}` · `{"action": "reindex"}` |
 | Pomodoro & Focus Streak | `GET/POST /api/focus` | `{"action": "start", "preset_idx": 0}` · `{"action": "record_session", "minutes": 25, "label": "Deep work"}` · `{"action": "report"}` · `{"action": "skip"}` |

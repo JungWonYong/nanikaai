@@ -350,7 +350,7 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
         }),
         json!({
             "name": "nanikaai_narrate",
-            "description": "Start emotional voice narration from raw `text` or a safe local `.txt`/`.md`/`.epub` `path`, or set `action` to `stop` to halt active narration.",
+            "description": "Control emotional voice narration: `start` from raw `text` or a safe local `.txt`/`.md`/`.epub` `path` (with optional `resume: true` bookmark recovery or `start_index`), `pause`, `resume`, `toggle_pause`, `next`/`prev` sentence skip, `stop`, or manage saved bookmarks (`bookmarks`/`clear_bookmark`).",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -362,8 +362,8 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["start", "stop"],
-                        "description": "Use `stop` to halt active narration (default: `start`)."
+                        "enum": ["start", "stop", "pause", "resume", "toggle_pause", "next", "prev", "bookmarks", "clear_bookmark"],
+                        "description": "Narration transport or bookmark action (default: `start`)."
                     },
                     "text": {
                         "type": "string",
@@ -381,6 +381,19 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                         "type": "string",
                         "enum": ["auto", "mai", "shino", "sayo", "airi"],
                         "description": "Narrator voice preset."
+                    },
+                    "start_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional 0-based utterance index to begin reading from."
+                    },
+                    "resume": {
+                        "type": "boolean",
+                        "description": "If true, resumes from the persisted reading bookmark for this file or title."
+                    },
+                    "source_key": {
+                        "type": "string",
+                        "description": "Bookmark source_key to clear when `action` is `clear_bookmark`."
                     },
                     "dry_run": {
                         "type": "boolean",
@@ -970,19 +983,26 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 .map(str::trim)
                 .unwrap_or("start")
                 .to_ascii_lowercase();
-            if action == "stop" {
+            if matches!(
+                action.as_str(),
+                "stop" | "pause" | "resume" | "toggle_pause" | "next" | "prev" | "bookmarks" | "clear_bookmark"
+            ) {
                 let req = NarrateReq {
-                    action: Some("stop".to_string()),
+                    action: Some(action.clone()),
+                    source_key: args
+                        .get("source_key")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string()),
                     ..Default::default()
                 };
                 return match backend.on_narrate_action(req) {
-                    Ok(val) => Ok(tool_ok("Stopped emotional narration.", val)),
+                    Ok(val) => Ok(tool_ok(format!("Narration action '{action}' completed."), val)),
                     Err(e) => Ok(tool_err(e)),
                 };
             }
             if action != "start" {
                 return Ok(tool_err(format!(
-                    "Invalid action '{action}': expected `start` or `stop`."
+                    "Invalid action '{action}': expected start, stop, pause, resume, toggle_pause, next, prev, bookmarks, or clear_bookmark."
                 )));
             }
 
@@ -1063,6 +1083,18 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                     .map(|s| s.trim().to_string()),
                 preset: preset_opt,
                 episode: None,
+                start_index: args
+                    .get("start_index")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+                resume: args
+                    .get("resume")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                source_key: args
+                    .get("source_key")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string()),
                 dry_run: args
                     .get("dry_run")
                     .and_then(Value::as_bool)

@@ -879,6 +879,7 @@ struct GpuPartLayer {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     tex_size: (u32, u32),
+    last_uniform_bytes: [u8; 64],
 }
 
 struct GpuOffscreenTarget {
@@ -1028,9 +1029,10 @@ impl WindowSurface {
                     view_formats: &[],
                 });
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let init_uniform_bytes = part.uniform.to_bytes();
                 let uniform_buffer = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("part-uniform-buf"),
-                    contents: &part.uniform.to_bytes(),
+                    contents: &init_uniform_bytes,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 });
                 let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1052,6 +1054,7 @@ impl WindowSurface {
                     uniform_buffer,
                     bind_group,
                     tex_size: (bw, bh),
+                    last_uniform_bytes: init_uniform_bytes,
                 });
                 part.dirty_gpu = true;
             }
@@ -1116,9 +1119,19 @@ impl WindowSurface {
                 );
                 part.dirty_gpu = false;
             }
-            gpu.queue
-                .write_buffer(&gpu_layer.uniform_buffer, 0, &part.uniform.to_bytes());
+            let next_uniform_bytes = part.uniform.to_bytes();
+            if next_uniform_bytes != gpu_layer.last_uniform_bytes {
+                gpu.queue
+                    .write_buffer(&gpu_layer.uniform_buffer, 0, &next_uniform_bytes);
+                gpu_layer.last_uniform_bytes = next_uniform_bytes;
+            }
         }
+    }
+
+    fn release_transient_gpu_texture(&mut self) {
+        self.texture = None;
+        self.bind_group = None;
+        self.tex_size = (0, 0);
     }
 
     fn ensure_offscreen_target(&mut self, gpu: &GpuContext, w: u32, h: u32) {
@@ -2736,6 +2749,13 @@ impl BalloonWindowState {
         self.ws.window.request_redraw();
         size_changed
     }
+
+    fn hide_and_release(&mut self) {
+        self.visible = false;
+        self.ws.window.set_visible(false);
+        self.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
+        self.ws.release_transient_gpu_texture();
+    }
 }
 
 struct CommunicateWindowState {
@@ -3051,6 +3071,17 @@ impl CommunicateWindowState {
         self.ws.upload_rgba(gpu, &canvas);
         self.last_render_bmp = canvas;
         self.ws.window.request_redraw();
+    }
+
+    fn hide_and_release(&mut self) {
+        self.visible = false;
+        self.focused = false;
+        self.hovered_close = false;
+        self.hovered_send = false;
+        self.hovered_attach = false;
+        self.ws.window.set_visible(false);
+        self.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
+        self.ws.release_transient_gpu_texture();
     }
 }
 
@@ -4037,25 +4068,70 @@ impl ServerBackend for GuiServerBackend {
     }
 
     fn on_narrate_action(&self, req: crate::sstp_server::NarrateReq) -> Result<Value, String> {
-        if req
+        let act = req
             .action
             .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case("stop"))
-        {
-            let stopped = crate::narrator::stop_narration();
-            let _ = self.proxy.send_event(UserEvent::RefreshMenus);
-            return Ok(json!({
-                "stopped": stopped,
-                "status": crate::narrator::current_narration_status(),
-            }));
+            .unwrap_or("start")
+            .trim()
+            .to_ascii_lowercase();
+        match act.as_str() {
+            "stop" => {
+                let stopped = crate::narrator::stop_narration();
+                let _ = self.proxy.send_event(UserEvent::RefreshMenus);
+                return Ok(json!({
+                    "stopped": stopped,
+                    "status": crate::narrator::current_narration_status(),
+                }));
+            }
+            "pause" => {
+                let st = crate::narrator::pause_narration();
+                return Ok(json!({ "status": st }));
+            }
+            "resume" => {
+                let st = crate::narrator::resume_narration();
+                return Ok(json!({ "status": st }));
+            }
+            "toggle_pause" => {
+                let st = crate::narrator::toggle_pause_narration();
+                return Ok(json!({ "status": st }));
+            }
+            "next" => {
+                let st = crate::narrator::skip_narration(1);
+                return Ok(json!({ "status": st }));
+            }
+            "prev" => {
+                let st = crate::narrator::skip_narration(-1);
+                return Ok(json!({ "status": st }));
+            }
+            "bookmarks" => {
+                let bms = crate::narrator::list_narration_bookmarks();
+                return Ok(json!({ "bookmark_count": bms.len(), "bookmarks": bms }));
+            }
+            "clear_bookmark" => {
+                if let Some(ref k) = req.source_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let removed = crate::narrator::remove_narration_bookmark(k);
+                    let bms = crate::narrator::list_narration_bookmarks();
+                    return Ok(json!({ "removed": removed, "bookmark_count": bms.len(), "bookmarks": bms }));
+                }
+                crate::narrator::clear_narration_bookmarks();
+                return Ok(json!({ "cleared": true, "bookmark_count": 0, "bookmarks": [] }));
+            }
+            "start" => {}
+            other => {
+                return Err(format!(
+                    "Invalid narrate action '{other}': expected start, stop, pause, resume, toggle_pause, next, prev, bookmarks, or clear_bookmark."
+                ));
+            }
         }
 
-        let doc = if let Some(ref p_str) = req.path {
+        let (doc, computed_key) = if let Some(ref p_str) = req.path {
             let p = Path::new(p_str.trim());
             if p_str.trim().is_empty() {
                 return Err("path が空です。".to_string());
             }
-            crate::narrator::load_narration_document(p, req.episode.as_deref())?
+            let d = crate::narrator::load_narration_document(p, req.episode.as_deref())?;
+            let key = crate::narrator::narration_source_key(Some(p), &d.title);
+            (d, key)
         } else if let Some(ref raw_text) = req.text {
             let t = raw_text.trim();
             if t.is_empty() {
@@ -4072,11 +4148,15 @@ impl ServerBackend for GuiServerBackend {
             if utterances.is_empty() {
                 return Err("朗読可能なテキストがありません。".to_string());
             }
-            crate::narrator::NarrationDocument {
-                title,
-                source_kind: "text".to_string(),
-                utterances,
-            }
+            let key = crate::narrator::narration_source_key(None, &title);
+            (
+                crate::narrator::NarrationDocument {
+                    title,
+                    source_kind: "text".to_string(),
+                    utterances,
+                },
+                key,
+            )
         } else {
             return Err("path または text を指定してください。".to_string());
         };
@@ -4089,7 +4169,7 @@ impl ServerBackend for GuiServerBackend {
         let preset = crate::narrator::NarratorPreset::parse(req.preset.as_deref());
         let proxy_b = self.proxy.clone();
         let proxy_s = self.proxy.clone();
-        let st = crate::narrator::start_narration_async(
+        let st = crate::narrator::start_narration_async_with_options(
             doc,
             preset,
             cfg.voicevox_url,
@@ -4099,6 +4179,9 @@ impl ServerBackend for GuiServerBackend {
             cfg.voice_intonation,
             ui_lang,
             req.dry_run,
+            req.source_key.or(Some(computed_key)),
+            req.start_index,
+            req.resume,
             Arc::new(move |actions| {
                 let _ = proxy_b.send_event(UserEvent::PlayActionsNoBacklog(actions));
             }),
@@ -5433,6 +5516,7 @@ impl AppRuntime {
                 sw.model.dragging_slider = None;
                 sw.ws.window.set_visible(false);
                 sw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
+                sw.ws.release_transient_gpu_texture();
             }
         }
     }
@@ -5485,6 +5569,7 @@ impl AppRuntime {
                 dw.resizing_corner = false;
                 dw.ws.window.set_visible(false);
                 dw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
+                dw.ws.release_transient_gpu_texture();
             }
         }
     }
@@ -5803,9 +5888,7 @@ impl AppRuntime {
             }
             if let Some(ref mut cw) = self.communicate {
                 if cw.visible {
-                    cw.visible = false;
-                    cw.focused = false;
-                    cw.ws.window.set_visible(false);
+                    cw.hide_and_release();
                 }
             }
             self.hide_menu();
@@ -8638,7 +8721,8 @@ impl AppRuntime {
                 let count = doc.utterances.len();
                 let proxy_b = self.proxy.clone();
                 let proxy_s = self.proxy.clone();
-                crate::narrator::start_narration_async(
+                let src_key = crate::narrator::narration_source_key(Some(path), &title);
+                crate::narrator::start_narration_async_with_options(
                     doc,
                     crate::narrator::NarratorPreset::Auto,
                     cfg.voicevox_url,
@@ -8648,6 +8732,9 @@ impl AppRuntime {
                     cfg.voice_intonation,
                     ui_lang,
                     self.smoke_mode,
+                    Some(src_key),
+                    None,
+                    true,
                     Arc::new(move |actions| {
                         let _ = proxy_b.send_event(UserEvent::PlayActionsNoBacklog(actions));
                     }),
@@ -8858,6 +8945,7 @@ impl AppRuntime {
                 m.visible = false;
                 m.ws.window.set_visible(false);
                 m.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
+                m.ws.release_transient_gpu_texture();
             }
         }
         if !self.communicate.as_ref().is_some_and(|c| c.visible) {
@@ -9405,8 +9493,7 @@ impl AppRuntime {
                             should_ff = true;
                         } else {
                             should_hide = true;
-                            b.visible = false;
-                            b.ws.window.set_visible(false);
+                            b.hide_and_release();
                         }
                     }
                     if let Some((lbl, cid, is_url)) = picked_choice {
@@ -9425,6 +9512,12 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.start_one_click_local_ai_setup();
+                        } else if cid == "__narrate_prev__" {
+                            let _ = crate::narrator::skip_narration(-1);
+                        } else if cid == "__narrate_next__" {
+                            let _ = crate::narrator::skip_narration(1);
+                        } else if cid == "__narrate_toggle_pause__" {
+                            let _ = crate::narrator::toggle_pause_narration();
                         } else if cid == "__narrate_stop__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -9613,13 +9706,8 @@ impl AppRuntime {
                     };
                     if let Some(pos) = cw.last_local_cursor {
                         if in_rect(cw.close_rect, pos) {
-                            cw.visible = false;
-                            cw.focused = false;
-                            cw.hovered_close = false;
-                            cw.hovered_send = false;
-                            cw.hovered_attach = false;
                             cw.ime_preedit.clear();
-                            cw.ws.window.set_visible(false);
+                            cw.hide_and_release();
                             closed_now = true;
                         } else if in_rect(cw.attach_rect, pos) {
                             if cw.attached_image.is_some() {
@@ -9635,12 +9723,7 @@ impl AppRuntime {
                                 submit_payload = Some((trimmed, imgs));
                                 cw.text.clear();
                                 cw.ime_preedit.clear();
-                                cw.visible = false;
-                                cw.focused = false;
-                                cw.hovered_close = false;
-                                cw.hovered_send = false;
-                                cw.hovered_attach = false;
-                                cw.ws.window.set_visible(false);
+                                cw.hide_and_release();
                                 closed_now = true;
                             }
                         }
@@ -9980,13 +10063,8 @@ impl AppRuntime {
             let cmd_or_ctrl = self.modifiers.super_key() || self.modifiers.control_key();
             match logical_key {
                 Key::Named(NamedKey::Escape) => {
-                    cw.visible = false;
-                    cw.focused = false;
-                    cw.hovered_close = false;
-                    cw.hovered_send = false;
-                    cw.hovered_attach = false;
                     cw.ime_preedit.clear();
-                    cw.ws.window.set_visible(false);
+                    cw.hide_and_release();
                     self.pending_auto_talk_actions = None;
                 }
                 Key::Named(NamedKey::Enter) => {
@@ -9994,12 +10072,7 @@ impl AppRuntime {
                         let imgs: Vec<_> = cw.attached_image.take().into_iter().collect();
                         submit_payload = Some((cw.text.clone(), imgs));
                         cw.text.clear();
-                        cw.visible = false;
-                        cw.focused = false;
-                        cw.hovered_close = false;
-                        cw.hovered_send = false;
-                        cw.hovered_attach = false;
-                        cw.ws.window.set_visible(false);
+                        cw.hide_and_release();
                         self.pending_auto_talk_actions = None;
                     }
                 }
@@ -10195,12 +10268,10 @@ impl AppRuntime {
                 self.playback.sakura_show = false;
                 self.playback.kero_show = false;
                 if let Some(ref mut sb) = self.sakura_balloon {
-                    sb.visible = false;
-                    sb.ws.window.set_visible(false);
+                    sb.hide_and_release();
                 }
                 if let Some(ref mut kb) = self.kero_balloon {
-                    kb.visible = false;
-                    kb.ws.window.set_visible(false);
+                    kb.hide_and_release();
                 }
             }
         }
@@ -11513,7 +11584,7 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
             surface_id: 0,
             base_bmp: None,
             overlays: HashMap::new(),
-            composited: sak_init.clone(),
+            composited: sak_init,
             win_size: (sak_lw, sak_lh),
             display_scale: init_ds,
             user_scale: init_user_scale,
@@ -11556,7 +11627,7 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 surface_id: 10,
                 base_bmp: None,
                 overlays: HashMap::new(),
-                composited: kero_init.clone(),
+                composited: kero_init,
                 win_size: (kero_lw, kero_lh),
                 display_scale: init_ds,
                 user_scale: init_user_scale,
@@ -12212,8 +12283,7 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
             WindowEvent::CloseRequested => {
                 if is_comm {
                     if let Some(ref mut c) = self.communicate {
-                        c.visible = false;
-                        c.ws.window.set_visible(false);
+                        c.hide_and_release();
                     }
                 } else if is_menu {
                     self.hide_menu();
