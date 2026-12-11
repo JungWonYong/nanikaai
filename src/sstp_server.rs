@@ -128,6 +128,14 @@ pub trait ServerBackend: Send + Sync + 'static {
     fn on_capture_action(&self, _req: CaptureReq) -> Result<Value, String> {
         Err("quick capture not supported".to_string())
     }
+    fn get_briefing(&self) -> Value {
+        let dir = crate::config_store::default_user_data_dir();
+        let b = crate::morning_briefing::collect_morning_briefing(&dir, crate::i18n::UiLang::En);
+        crate::morning_briefing::briefing_to_json(&b)
+    }
+    fn on_briefing_action(&self, _req: BriefingActionReq) -> Result<Value, String> {
+        Err("morning briefing not supported".to_string())
+    }
 }
 
 #[derive(Clone)]
@@ -241,6 +249,14 @@ pub struct CaptureReq {
     pub dry_run: bool,
 }
 
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct BriefingActionReq {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct SpeakReq {
     script: Option<String>,
@@ -332,6 +348,8 @@ pub struct SettingsPatchReq {
     pub always_on_top: Option<bool>,
     pub live2d_motion: Option<bool>,
     pub hourly_chime: Option<bool>,
+    pub morning_briefing_enabled: Option<bool>,
+    pub morning_briefing_hour: Option<u8>,
     pub auto_talk_interval_sec: Option<u64>,
     pub interest_news_weight: Option<f32>,
     pub interests: Option<Vec<String>>,
@@ -455,6 +473,18 @@ pub fn validate_settings_patch(req: &SettingsPatchReq) -> Result<(), String> {
             return Err(
                 "Invalid voice_intonation: must be finite and within 0.70..=1.50".to_string(),
             );
+        }
+    }
+    if let Some(h) = req.morning_briefing_hour {
+        if !(crate::morning_briefing::MIN_BRIEFING_HOUR
+            ..=crate::morning_briefing::MAX_BRIEFING_HOUR)
+            .contains(&h)
+        {
+            return Err(format!(
+                "Invalid morning_briefing_hour: must be within {}..={}",
+                crate::morning_briefing::MIN_BRIEFING_HOUR,
+                crate::morning_briefing::MAX_BRIEFING_HOUR
+            ));
         }
     }
     Ok(())
@@ -966,6 +996,40 @@ async fn handle_post_capture(
     }
 }
 
+async fn handle_get_briefing(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_briefing())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_briefing(
+    State(st): State<AppState>,
+    Json(req): Json<BriefingActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_briefing_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -1216,7 +1280,7 @@ pub fn start_dual_server(
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .worker_threads(4)
+                .worker_threads(2)
                 .build()
             {
                 Ok(r) => r,
@@ -1266,6 +1330,10 @@ pub fn start_dual_server(
                     .route("/api/knowledge", get(handle_get_knowledge).post(handle_post_knowledge))
                     .route("/api/focus", get(handle_get_focus).post(handle_post_focus))
                     .route("/api/capture", post(handle_post_capture))
+                    .route(
+                        "/api/briefing",
+                        get(handle_get_briefing).post(handle_post_briefing),
+                    )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))
                     .route("/api/chat", post(handle_chat))

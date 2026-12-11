@@ -112,7 +112,11 @@ impl RgbaBitmap {
         if nw == self.width && nh == self.height {
             return self.clone();
         }
-        if let Some(img) = image::RgbaImage::from_raw(self.width, self.height, self.data.clone()) {
+        if let Some(img) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+            self.width,
+            self.height,
+            &self.data[..],
+        ) {
             let scaled = image::imageops::resize(
                 &img,
                 nw,
@@ -532,48 +536,55 @@ impl RgbaBitmap {
         if cap < 2 {
             return horiz.resized(nw, nh);
         }
-        let Some(img) = image::RgbaImage::from_raw(horiz.width, horiz.height, horiz.data.clone()) else {
+        let Some(img) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+            horiz.width,
+            horiz.height,
+            &horiz.data[..],
+        ) else {
             return horiz.resized(nw, nh);
         };
-        let top_view = image::imageops::crop_imm(&img, 0, 0, nw, cap).to_image();
-        let bot_view = image::imageops::crop_imm(&img, 0, horiz.height - cap, nw, cap).to_image();
         let src_mid_h = horiz.height - cap * 2;
         let dst_mid_h = nh.saturating_sub(cap * 2);
 
         let mut out = Self::new_transparent(nw, nh);
         let row_bytes = (nw as usize) * 4;
-        for y in 0..cap {
-            let s0 = (y as usize) * row_bytes;
-            let d0 = (y as usize) * row_bytes;
-            out.data[d0..d0 + row_bytes].copy_from_slice(&top_view.as_raw()[s0..s0 + row_bytes]);
-        }
+        let cap_bytes = (cap as usize) * row_bytes;
+        out.data[..cap_bytes].copy_from_slice(&horiz.data[..cap_bytes]);
         if dst_mid_h > 0 && src_mid_h > 0 {
-            let mid_view = image::imageops::crop_imm(&img, 0, cap, nw, src_mid_h).to_image();
+            let mid_view = image::imageops::crop_imm(&img, 0, cap, nw, src_mid_h);
             let mid_scaled = image::imageops::resize(
-                &mid_view,
+                &*mid_view,
                 nw,
                 dst_mid_h,
                 image::imageops::FilterType::CatmullRom,
             );
-            for y in 0..dst_mid_h {
-                let s0 = (y as usize) * row_bytes;
-                let d0 = ((cap + y) as usize) * row_bytes;
-                out.data[d0..d0 + row_bytes].copy_from_slice(&mid_scaled.as_raw()[s0..s0 + row_bytes]);
-            }
+            let mid_bytes = (dst_mid_h as usize) * row_bytes;
+            let dst_mid_off = cap_bytes;
+            out.data[dst_mid_off..dst_mid_off + mid_bytes]
+                .copy_from_slice(&mid_scaled.as_raw()[..mid_bytes]);
         }
-        let bot_dst_y = nh - cap;
-        for y in 0..cap {
-            let s0 = (y as usize) * row_bytes;
-            let d0 = ((bot_dst_y + y) as usize) * row_bytes;
-            out.data[d0..d0 + row_bytes].copy_from_slice(&bot_view.as_raw()[s0..s0 + row_bytes]);
-        }
+        let bot_src_off = ((horiz.height - cap) as usize) * row_bytes;
+        let bot_dst_off = ((nh - cap) as usize) * row_bytes;
+        out.data[bot_dst_off..bot_dst_off + cap_bytes]
+            .copy_from_slice(&horiz.data[bot_src_off..bot_src_off + cap_bytes]);
         out
     }
 
     pub fn save_png(&self, path: &Path) -> Result<(), String> {
-        let img = image::RgbaImage::from_raw(self.width, self.height, self.data.clone())
-            .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
-        img.save(path).map_err(|e| e.to_string())
+        let expected = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        if self.data.len() != expected {
+            return Err("Invalid RGBA buffer dimensions".to_string());
+        }
+        image::save_buffer(
+            path,
+            &self.data,
+            self.width,
+            self.height,
+            image::ColorType::Rgba8,
+        )
+        .map_err(|e| e.to_string())
     }
 }
 

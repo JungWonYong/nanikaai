@@ -76,6 +76,7 @@ pub const SAFE_PRE_ROUTE_TOOLS: &[&str] = &[
     "list_memos",
     "list_reminders",
     "list_upcoming_events",
+    "get_morning_briefing",
     "memory_search",
     "search_local_notes",
     "calculate",

@@ -235,6 +235,10 @@ fn default_calendar_briefing_mins() -> u32 {
     120
 }
 
+fn default_morning_briefing_hour() -> u8 {
+    crate::morning_briefing::DEFAULT_BRIEFING_HOUR
+}
+
 pub fn clamp_pomodoro_preset_idx(v: usize) -> usize {
     v.min(crate::accessory_utils::POMODORO_PRESETS.len().saturating_sub(1))
 }
@@ -564,6 +568,10 @@ pub struct AgentConfig {
     pub calendar_remind_mins: u32,
     #[serde(default = "default_calendar_briefing_mins")]
     pub calendar_briefing_interval_mins: u32,
+    #[serde(default)]
+    pub morning_briefing_enabled: bool,
+    #[serde(default = "default_morning_briefing_hour")]
+    pub morning_briefing_hour: u8,
     #[serde(default = "default_true")]
     pub macos_accept_first_mouse: bool,
     #[serde(default)]
@@ -649,6 +657,8 @@ impl Default for AgentConfig {
             calendar_prep_mins: default_calendar_prep_mins(),
             calendar_remind_mins: default_calendar_remind_mins(),
             calendar_briefing_interval_mins: default_calendar_briefing_mins(),
+            morning_briefing_enabled: false,
+            morning_briefing_hour: default_morning_briefing_hour(),
             macos_accept_first_mouse: true,
             macos_window_shadow: false,
             macos_show_in_dock: false,
@@ -719,6 +729,8 @@ pub struct ConfigPatch {
     pub calendar_prep_mins: Option<u32>,
     pub calendar_remind_mins: Option<u32>,
     pub calendar_briefing_interval_mins: Option<u32>,
+    pub morning_briefing_enabled: Option<bool>,
+    pub morning_briefing_hour: Option<u8>,
     pub knowledge_folders: Option<Vec<String>>,
     pub macos_accept_first_mouse: Option<bool>,
     pub macos_window_shadow: Option<bool>,
@@ -1064,6 +1076,12 @@ impl ConfigStore {
         if let Some(v) = patch.calendar_briefing_interval_mins {
             guard.calendar_briefing_interval_mins = v.clamp(0, 720);
         }
+        if let Some(v) = patch.morning_briefing_enabled {
+            guard.morning_briefing_enabled = v;
+        }
+        if let Some(v) = patch.morning_briefing_hour {
+            guard.morning_briefing_hour = crate::morning_briefing::clamp_briefing_hour(v);
+        }
         if let Some(v) = patch.power_save_mode {
             guard.power_save_mode = crate::accessory_utils::normalize_power_save_mode(&v);
         }
@@ -1105,6 +1123,8 @@ impl ConfigStore {
         guard.always_on_top = defs.always_on_top;
         guard.live2d_motion = defs.live2d_motion;
         guard.hourly_chime = defs.hourly_chime;
+        guard.morning_briefing_enabled = defs.morning_briefing_enabled;
+        guard.morning_briefing_hour = defs.morning_briefing_hour;
         guard.voice_speed = defs.voice_speed;
         guard.voice_intonation = defs.voice_intonation;
         guard.skin_opacity = defs.skin_opacity;

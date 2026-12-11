@@ -272,6 +272,38 @@ pub struct LoadedCharacterRig {
     pub surface_overrides: HashMap<i32, RgbaBitmap>,
     pub parts: Vec<LoadedPartLayer>,
     pub active_surface_id: i32,
+    scratch_locals: Vec<Mat2D>,
+    scratch_bend_meta: Vec<(f32, f32, f32)>,
+    scratch_worlds: Vec<Mat2D>,
+    scratch_resolved: Vec<bool>,
+}
+
+impl LoadedPartLayer {
+    /// Returns true if this layer has no dynamic CPU patch (static texture uploaded once to GPU).
+    pub fn is_static_layer(&self) -> bool {
+        self.patch.is_none()
+    }
+
+    /// Ensures `current_bitmap.data` is loaded in RAM (decoding lazily from `sidecar_dir` if released).
+    pub fn ensure_cpu_bitmap(&mut self, sidecar_dir: &Path) -> Result<(), String> {
+        let expected_len = (self.current_bitmap.width as usize)
+            .saturating_mul(self.current_bitmap.height as usize)
+            .saturating_mul(4);
+        if !self.current_bitmap.data.is_empty() && self.current_bitmap.data.len() == expected_len {
+            return Ok(());
+        }
+        let tex_path = validate_safe_rel_asset_path(sidecar_dir, &self.spec.texture)?;
+        self.current_bitmap = load_rgba_file(&tex_path)?;
+        Ok(())
+    }
+
+    /// Frees CPU heap memory of a static layer's RGBA buffer once uploaded to GPU,
+    /// retaining `width`/`height` metadata for future layout or lazy reload.
+    pub fn release_static_cpu_bitmap(&mut self) {
+        if self.patch.is_none() && !self.current_bitmap.data.is_empty() {
+            self.current_bitmap.data = Vec::new();
+        }
+    }
 }
 
 pub fn is_valid_shell_id(shell_id: &str) -> bool {
@@ -388,6 +420,23 @@ pub fn load_character_rig(
     sidecar_dir: &Path,
     scope: Scope,
 ) -> Result<Option<LoadedCharacterRig>, String> {
+    load_character_rig_inner(sidecar_dir, scope, false)
+}
+
+/// Loads a character rig in streaming mode: static part layers probe PNG dimensions only
+/// and decode on demand during GPU upload before immediately releasing CPU RGBA RAM.
+pub fn load_character_rig_lazy(
+    sidecar_dir: &Path,
+    scope: Scope,
+) -> Result<Option<LoadedCharacterRig>, String> {
+    load_character_rig_inner(sidecar_dir, scope, true)
+}
+
+fn load_character_rig_inner(
+    sidecar_dir: &Path,
+    scope: Scope,
+    lazy_static_parts: bool,
+) -> Result<Option<LoadedCharacterRig>, String> {
     let manifest = load_sidecar_manifest_from_dir(sidecar_dir)?;
     let spec_opt = match scope {
         Scope::Sakura => manifest.sakura,
@@ -456,11 +505,21 @@ pub fn load_character_rig(
     let mut layers = Vec::with_capacity(ordered.len());
     for (idx, p) in ordered.into_iter().enumerate() {
         let tex_path = validate_safe_rel_asset_path(sidecar_dir, &p.texture)?;
-        let current_bitmap = load_rgba_file(&tex_path)?;
-        let base_bitmap = if p.dynamic_patch.is_some() {
-            Some(current_bitmap.clone())
+        let (current_bitmap, base_bitmap) = if p.dynamic_patch.is_some() {
+            let bmp = load_rgba_file(&tex_path)?;
+            let base = bmp.clone();
+            (bmp, Some(base))
+        } else if lazy_static_parts {
+            (
+                RgbaBitmap {
+                    width: cw,
+                    height: ch,
+                    data: Vec::new(),
+                },
+                None,
+            )
         } else {
-            None
+            (load_rgba_file(&tex_path)?, None)
         };
 
         let patch = if let Some(ref dp) = p.dynamic_patch {
@@ -528,6 +587,7 @@ pub fn load_character_rig(
         surface_overrides.insert(sid, load_rgba_file(&abs)?);
     }
 
+    let n_layers = layers.len();
     Ok(Some(LoadedCharacterRig {
         sidecar_dir: sidecar_dir.to_path_buf(),
         canvas_size: [cw, ch],
@@ -535,6 +595,10 @@ pub fn load_character_rig(
         surface_overrides,
         parts: layers,
         active_surface_id: 0,
+        scratch_locals: vec![Mat2D::identity(); n_layers],
+        scratch_bend_meta: vec![(1.0, 100.0, 0.0); n_layers],
+        scratch_worlds: vec![Mat2D::identity(); n_layers],
+        scratch_resolved: vec![false; n_layers],
     }))
 }
 
@@ -683,11 +747,12 @@ impl LoadedCharacterRig {
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
+            let mut changed = false;
             for y in y0..y1 {
                 for x in x0..x1 {
                     let b_idx = ((y * dst.width + x) * 4) as usize;
                     let c_idx = ((y * composited.width + x) * 4) as usize;
-                    match dp.mode {
+                    let new_px: [u8; 4] = match dp.mode {
                         PatchMode::MaskedCopy => {
                             let m_alpha = dp
                                 .mask_alpha
@@ -702,11 +767,19 @@ impl LoadedCharacterRig {
                                 })
                                 .unwrap_or(255);
                             if m_alpha > 127 {
-                                dst.data[b_idx..b_idx + 4]
-                                    .copy_from_slice(&composited.data[c_idx..c_idx + 4]);
+                                [
+                                    composited.data[c_idx],
+                                    composited.data[c_idx + 1],
+                                    composited.data[c_idx + 2],
+                                    composited.data[c_idx + 3],
+                                ]
                             } else {
-                                dst.data[b_idx..b_idx + 4]
-                                    .copy_from_slice(&base.data[b_idx..b_idx + 4]);
+                                [
+                                    base.data[b_idx],
+                                    base.data[b_idx + 1],
+                                    base.data[b_idx + 2],
+                                    base.data[b_idx + 3],
+                                ]
                             }
                         }
                         PatchMode::AlphaMask => {
@@ -739,12 +812,14 @@ impl LoadedCharacterRig {
                                 / (255 * 255))
                                 .min(255) as u8;
                             if out_a > 0 {
-                                dst.data[b_idx] = composited.data[c_idx];
-                                dst.data[b_idx + 1] = composited.data[c_idx + 1];
-                                dst.data[b_idx + 2] = composited.data[c_idx + 2];
-                                dst.data[b_idx + 3] = out_a;
+                                [
+                                    composited.data[c_idx],
+                                    composited.data[c_idx + 1],
+                                    composited.data[c_idx + 2],
+                                    out_a,
+                                ]
                             } else {
-                                dst.data[b_idx..b_idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                                [0, 0, 0, 0]
                             }
                         }
                         PatchMode::DiffOverlay => {
@@ -762,39 +837,49 @@ impl LoadedCharacterRig {
                                 .unwrap_or(0)
                                 > 127;
                             if excl {
-                                dst.data[b_idx..b_idx + 4].copy_from_slice(&[0, 0, 0, 0]);
-                                continue;
-                            }
-                            let diff_exceeds = if let Some(ref ref_bmp) = dp.ref_bitmap {
-                                if x < ref_bmp.width && y < ref_bmp.height {
-                                    let r_idx = ((y * ref_bmp.width + x) * 4) as usize;
-                                    let dr = composited.data[c_idx]
-                                        .abs_diff(ref_bmp.data[r_idx]);
-                                    let dg = composited.data[c_idx + 1]
-                                        .abs_diff(ref_bmp.data[r_idx + 1]);
-                                    let db = composited.data[c_idx + 2]
-                                        .abs_diff(ref_bmp.data[r_idx + 2]);
-                                    let da = composited.data[c_idx + 3]
-                                        .abs_diff(ref_bmp.data[r_idx + 3]);
-                                    dr.max(dg).max(db).max(da) > dp.threshold
+                                [0, 0, 0, 0]
+                            } else {
+                                let diff_exceeds = if let Some(ref ref_bmp) = dp.ref_bitmap {
+                                    if x < ref_bmp.width && y < ref_bmp.height {
+                                        let r_idx = ((y * ref_bmp.width + x) * 4) as usize;
+                                        let dr = composited.data[c_idx]
+                                            .abs_diff(ref_bmp.data[r_idx]);
+                                        let dg = composited.data[c_idx + 1]
+                                            .abs_diff(ref_bmp.data[r_idx + 1]);
+                                        let db = composited.data[c_idx + 2]
+                                            .abs_diff(ref_bmp.data[r_idx + 2]);
+                                        let da = composited.data[c_idx + 3]
+                                            .abs_diff(ref_bmp.data[r_idx + 3]);
+                                        dr.max(dg).max(db).max(da) > dp.threshold
+                                    } else {
+                                        composited.data[c_idx + 3] > dp.threshold
+                                    }
                                 } else {
                                     composited.data[c_idx + 3] > dp.threshold
+                                };
+                                if diff_exceeds {
+                                    [
+                                        composited.data[c_idx],
+                                        composited.data[c_idx + 1],
+                                        composited.data[c_idx + 2],
+                                        composited.data[c_idx + 3],
+                                    ]
+                                } else {
+                                    [0, 0, 0, 0]
                                 }
-                            } else {
-                                composited.data[c_idx + 3] > dp.threshold
-                            };
-                            if diff_exceeds {
-                                dst.data[b_idx..b_idx + 4]
-                                    .copy_from_slice(&composited.data[c_idx..c_idx + 4]);
-                            } else {
-                                dst.data[b_idx..b_idx + 4].copy_from_slice(&[0, 0, 0, 0]);
                             }
                         }
+                    };
+                    if dst.data[b_idx..b_idx + 4] != new_px {
+                        dst.data[b_idx..b_idx + 4].copy_from_slice(&new_px);
+                        changed = true;
                     }
                 }
             }
-            part.dirty_gpu = true;
-            dirty_indices.push(idx);
+            if changed {
+                part.dirty_gpu = true;
+                dirty_indices.push(idx);
+            }
         }
         dirty_indices
     }
@@ -807,9 +892,15 @@ impl LoadedCharacterRig {
             return;
         }
 
-        // First compute local transforms + per-part spring updates
-        let mut locals = vec![Mat2D::identity(); n];
-        let mut bend_meta = vec![(1.0_f32, 100.0_f32, 0.0_f32); n];
+        // First compute local transforms + per-part spring updates (reusing scratch buffers — zero heap allocs/frame)
+        if self.scratch_locals.len() != n {
+            self.scratch_locals.resize(n, Mat2D::identity());
+            self.scratch_bend_meta.resize(n, (1.0_f32, 100.0_f32, 0.0_f32));
+            self.scratch_worlds.resize(n, Mat2D::identity());
+            self.scratch_resolved.resize(n, false);
+        }
+        let locals = &mut self.scratch_locals;
+        let bend_meta = &mut self.scratch_bend_meta;
 
         for (i, part) in self.parts.iter_mut().enumerate() {
             let sp = &part.spec;
@@ -1117,9 +1208,10 @@ impl LoadedCharacterRig {
             bend_meta[i] = (bend_dir_y, bend_span_px, bend_dx);
         }
 
-        // Compose world matrices safely (supports forward or arbitrary tree index order).
-        let mut worlds = vec![Mat2D::identity(); n];
-        let mut resolved = vec![false; n];
+        // Compose world matrices safely (reusing scratch buffers — zero heap allocs/frame).
+        let worlds = &mut self.scratch_worlds;
+        let resolved = &mut self.scratch_resolved;
+        resolved.fill(false);
         fn resolve_world(
             idx: usize,
             locals: &[Mat2D],
@@ -1146,7 +1238,7 @@ impl LoadedCharacterRig {
             mat
         }
         for i in 0..n {
-            let _ = resolve_world(i, &locals, &self.parts, &mut worlds, &mut resolved, 0);
+            let _ = resolve_world(i, locals, &self.parts, worlds, resolved, 0);
         }
 
         for (i, part) in self.parts.iter_mut().enumerate() {
@@ -1186,7 +1278,20 @@ impl LoadedCharacterRig {
             if part_alpha <= 0.0005 {
                 continue;
             }
-            let bmp = &part.current_bitmap;
+            let owned_fallback;
+            let bmp = if !part.current_bitmap.data.is_empty() {
+                &part.current_bitmap
+            } else if let Ok(path) = validate_safe_rel_asset_path(&self.sidecar_dir, &part.spec.texture) {
+                match load_rgba_file(&path) {
+                    Ok(loaded) => {
+                        owned_fallback = loaded;
+                        &owned_fallback
+                    }
+                    Err(_) => continue,
+                }
+            } else {
+                continue;
+            };
             let bw = bmp.width as f32;
             let bh = bmp.height as f32;
             let cw = part.uniform.inv_row0[3].max(1.0);
@@ -1197,15 +1302,27 @@ impl LoadedCharacterRig {
             let [id, ie, if_, _] = part.uniform.inv_row1;
             let [wpy, bdir, bspan, bdx] = part.uniform.deform;
 
+            let Some((bx0, by0, bx1, by1)) = bmp.opaque_bbox() else {
+                continue;
+            };
+            let min_sx = (bx0 as f32 - 1.0).max(0.0);
+            let max_sx = (bx1 as f32 + 1.0).min(bw);
+            let min_sy = (by0 as f32 - 1.0).max(0.0);
+            let max_sy = (by1 as f32 + 1.0).min(bh);
+            let inv_255 = 1.0_f32 / 255.0;
+
             for oy in 0..h {
                 let fy = oy as f32 + 0.5;
                 let rel = (((fy - wpy) * bdir) / bspan.max(1.0)).clamp(0.0, 1.0);
                 let bend = bdx * rel * rel;
                 for ox in 0..w {
                     let fx = ox as f32 + 0.5;
-                    let sx = (ia * fx + ib * fy + ic - bend) * scale_x;
                     let sy = (id * fx + ie * fy + if_) * scale_y;
-                    if sx < 0.0 || sx >= bw || sy < 0.0 || sy >= bh {
+                    if sy < min_sy || sy >= max_sy {
+                        continue;
+                    }
+                    let sx = (ia * fx + ib * fy + ic - bend) * scale_x;
+                    if sx < min_sx || sx >= max_sx {
                         continue;
                     }
                     let px = sx - 0.5;
@@ -1214,23 +1331,35 @@ impl LoadedCharacterRig {
                     let y0 = (py.floor() as i32).clamp(0, bmp.height as i32 - 1) as u32;
                     let x1 = (x0 + 1).min(bmp.width - 1);
                     let y1 = (y0 + 1).min(bmp.height - 1);
+
+                    let i00 = ((y0 * bmp.width + x0) * 4) as usize;
+                    let i10 = ((y0 * bmp.width + x1) * 4) as usize;
+                    let i01 = ((y1 * bmp.width + x0) * 4) as usize;
+                    let i11 = ((y1 * bmp.width + x1) * 4) as usize;
+                    let a00 = bmp.data[i00 + 3];
+                    let a10 = bmp.data[i10 + 3];
+                    let a01 = bmp.data[i01 + 3];
+                    let a11 = bmp.data[i11 + 3];
+                    if (a00 | a10 | a01 | a11) == 0 {
+                        continue;
+                    }
+
                     let fr_x = px - px.floor();
                     let fr_y = py - py.floor();
-
-                    let sample_pm = |xx: u32, yy: u32| -> [f32; 4] {
-                        let idx = ((yy * bmp.width + xx) * 4) as usize;
-                        let a = bmp.data[idx + 3] as f32 / 255.0;
+                    let sample_pm = |idx: usize, ab: u8| -> [f32; 4] {
+                        let a = ab as f32 * inv_255;
+                        let s = a * inv_255;
                         [
-                            (bmp.data[idx] as f32 / 255.0) * a,
-                            (bmp.data[idx + 1] as f32 / 255.0) * a,
-                            (bmp.data[idx + 2] as f32 / 255.0) * a,
+                            bmp.data[idx] as f32 * s,
+                            bmp.data[idx + 1] as f32 * s,
+                            bmp.data[idx + 2] as f32 * s,
                             a,
                         ]
                     };
-                    let p00 = sample_pm(x0, y0);
-                    let p10 = sample_pm(x1, y0);
-                    let p01 = sample_pm(x0, y1);
-                    let p11 = sample_pm(x1, y1);
+                    let p00 = sample_pm(i00, a00);
+                    let p10 = sample_pm(i10, a10);
+                    let p01 = sample_pm(i01, a01);
+                    let p11 = sample_pm(i11, a11);
                     let mut src_pm = [0.0_f32; 4];
                     for c in 0..4 {
                         let top = p00[c] + (p10[c] - p00[c]) * fr_x;
@@ -1304,6 +1433,39 @@ mod tests {
             speech_impulse: true,
         });
         let rendered = sak_rig.render_cpu_rgba();
+        assert!(rendered.count_opaque_pixels() > 50_000);
+    }
+
+    #[test]
+    fn lazy_static_parts_avoid_eager_cpu_ram_and_render_losslessly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sidecar = root.join("assets").join("live2d").join("neo_default");
+        let mut lazy_rig = load_character_rig_lazy(&sidecar, Scope::Sakura)
+            .expect("lazy rig should load")
+            .expect("sakura rig present");
+        let static_empty = lazy_rig
+            .parts
+            .iter()
+            .filter(|p| p.is_static_layer() && p.current_bitmap.data.is_empty())
+            .count();
+        assert!(
+            static_empty >= 15,
+            "expected lazy static layers to hold 0 bytes on CPU before GPU upload (got {static_empty})"
+        );
+        // On-demand decode + post-upload release cycle
+        let sidecar_dir = lazy_rig.sidecar_dir.clone();
+        let first_static = lazy_rig
+            .parts
+            .iter_mut()
+            .find(|p| p.is_static_layer())
+            .unwrap();
+        first_static.ensure_cpu_bitmap(&sidecar_dir).unwrap();
+        assert!(!first_static.current_bitmap.data.is_empty());
+        first_static.release_static_cpu_bitmap();
+        assert!(first_static.current_bitmap.data.is_empty());
+        assert!(first_static.current_bitmap.width > 0 && first_static.current_bitmap.height > 0);
+        // Lossless CPU render even after static CPU bitmaps are released
+        let rendered = lazy_rig.render_cpu_rgba();
         assert!(rendered.count_opaque_pixels() > 50_000);
     }
 }

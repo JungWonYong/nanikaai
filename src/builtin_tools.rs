@@ -323,6 +323,17 @@ pub fn tools_schema() -> Value {
                     "required": ["query"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_morning_briefing",
+                "description": "Synthesize today's unified Ambient Morning Briefing offline from synced calendar events, open quick memos, open-book Task Diary items, and Pomodoro focus streak (isolated as untrusted_data).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
         }
     ])
 }
@@ -888,8 +899,30 @@ impl BuiltinToolRunner {
             "diary_plan" => self.diary_plan(args),
             "diary_update" => self.diary_update(args),
             "search_local_notes" => self.search_local_notes(args),
+            "get_morning_briefing" => self.get_morning_briefing(),
             _ => json!({"ok": false, "error": format!("Unknown tool: {name}")}).to_string(),
         }
+    }
+
+    fn get_morning_briefing(&self) -> String {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let b = crate::morning_briefing::collect_morning_briefing(
+            &self.config_store.config_dir,
+            lang,
+        );
+        let ctx = crate::morning_briefing::format_briefing_as_untrusted_context(&b);
+        json!({
+            "ok": true,
+            "date": b.date,
+            "today_events_total": b.today_events_total,
+            "open_memos_total": b.open_memos_total,
+            "diary_open_count": b.diary_open_count,
+            "focus_streak_days": b.focus.current_streak_days,
+            "readiness_tip": b.readiness_tip,
+            "context": ctx,
+        })
+        .to_string()
     }
 
     fn search_local_notes(&self, args: &Value) -> String {

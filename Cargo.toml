@@ -1,6 +1,6 @@
 [package]
 name = "nanikaai"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
@@ -36,3 +36,4 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+panic = "abort"

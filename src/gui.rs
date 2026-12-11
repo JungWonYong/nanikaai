@@ -1062,9 +1062,16 @@ impl WindowSurface {
 
         for (i, part) in rig.parts.iter_mut().enumerate() {
             let gpu_layer = &mut self.part_layers[i];
-            let bw = part.current_bitmap.width.max(1);
-            let bh = part.current_bitmap.height.max(1);
             if part.dirty_gpu {
+                if part.current_bitmap.data.is_empty() {
+                    if let Err(err) = part.ensure_cpu_bitmap(&rig.sidecar_dir) {
+                        eprintln!("[Live2D GPU] Failed lazy load '{}': {err}", part.spec.id);
+                        part.dirty_gpu = false;
+                        continue;
+                    }
+                }
+                let bw = part.current_bitmap.width.max(1);
+                let bh = part.current_bitmap.height.max(1);
                 if gpu_layer.tex_size != (bw, bh) {
                     let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("part-layer-tex"),
@@ -1118,6 +1125,7 @@ impl WindowSurface {
                     },
                 );
                 part.dirty_gpu = false;
+                part.release_static_cpu_bitmap();
             }
             let next_uniform_bytes = part.uniform.to_bytes();
             if next_uniform_bytes != gpu_layer.last_uniform_bytes {
@@ -1682,7 +1690,7 @@ impl CharacterWindowState {
         // Release prior CPU rig buffers before decoding the next rig to avoid double peak memory.
         self.rig_parts = None;
         self.rig_parts = target_dir.and_then(|dir| {
-            match crate::live2d_rig::load_character_rig(&dir, self.scope) {
+            match crate::live2d_rig::load_character_rig_lazy(&dir, self.scope) {
                 Ok(opt) => opt,
                 Err(err) => {
                     eprintln!("[Live2D Sidecar] Ignored rig '{}': {err}", manifest.shell_id);
@@ -3124,6 +3132,7 @@ enum MenuCommand {
     OpenSettingsTab(usize),
     AskClipboard,
     QuickCaptureClipboard,
+    ShowMorningBriefing,
     ShowQuickMemos,
     ShowCalendarAgenda,
     ResetDefaultSkin,
@@ -4539,6 +4548,63 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(crate::quick_capture::capture_result_json(&res))
     }
+
+    fn get_briefing(&self) -> Value {
+        let ui_lang = crate::i18n::resolve_ui_lang(&self.config_store.get().ui_language);
+        let b = crate::morning_briefing::collect_morning_briefing(
+            &self.config_store.config_dir,
+            ui_lang,
+        );
+        crate::morning_briefing::briefing_to_json(&b)
+    }
+
+    fn on_briefing_action(
+        &self,
+        req: crate::sstp_server::BriefingActionReq,
+    ) -> Result<Value, String> {
+        let act = req
+            .action
+            .as_deref()
+            .unwrap_or("preview")
+            .trim()
+            .to_ascii_lowercase();
+        let ui_lang = match req.lang.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                if !crate::i18n::is_valid_ui_language_setting(raw) {
+                    return Err("Invalid lang: must be one of auto, ja, ko, en".to_string());
+                }
+                crate::i18n::resolve_ui_lang(raw)
+            }
+            None => crate::i18n::resolve_ui_lang(&self.config_store.get().ui_language),
+        };
+        let b = crate::morning_briefing::collect_morning_briefing(
+            &self.config_store.config_dir,
+            ui_lang,
+        );
+        match act.as_str() {
+            "preview" | "summary" => Ok(crate::morning_briefing::briefing_to_json(&b)),
+            "export_markdown" | "markdown" => Ok(json!({
+                "date": b.date,
+                "markdown": b.markdown,
+                "readiness_tip": b.readiness_tip,
+            })),
+            "speak" => {
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(
+                        &b.sakura_script,
+                    )));
+                let mut val = crate::morning_briefing::briefing_to_json(&b);
+                if let Some(map) = val.as_object_mut() {
+                    map.insert("spoken".to_string(), json!(true));
+                }
+                Ok(val)
+            }
+            other => Err(format!(
+                "Invalid briefing action '{other}': expected preview, speak, or export_markdown."
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -4673,6 +4739,7 @@ struct AppRuntime {
     modifiers: ModifiersState,
     auto_talk_last: Instant,
     last_chime_key: Option<(i32, u32)>,
+    last_morning_briefing_date: Option<String>,
     reminder_poll_last: Instant,
     closing_at: Option<Instant>,
     os_insets: DesktopInsets,
@@ -5149,6 +5216,14 @@ impl AppRuntime {
             "interests": store.active_interests(),
         });
         if let Some(map) = out.as_object_mut() {
+            map.insert(
+                "morning_briefing_enabled".to_string(),
+                json!(cfg.morning_briefing_enabled),
+            );
+            map.insert(
+                "morning_briefing_hour".to_string(),
+                json!(cfg.morning_briefing_hour),
+            );
             map.insert("voice_speed".to_string(), json!(cfg.voice_speed));
             map.insert("voice_intonation".to_string(), json!(cfg.voice_intonation));
             map.insert("macos_accept_first_mouse".to_string(), json!(cfg.macos_accept_first_mouse));
@@ -6129,6 +6204,39 @@ impl AppRuntime {
         self.apply_status_feedback(msg);
     }
 
+    fn show_morning_briefing(&mut self) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let ui_lang = self.effective_ui_lang();
+        let b = crate::morning_briefing::collect_morning_briefing(
+            &self.config_store.config_dir,
+            ui_lang,
+        );
+        self.last_morning_briefing_date = Some(b.date.clone());
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(
+                &b.sakura_script,
+            )));
+    }
+
+    fn copy_morning_briefing_to_clipboard(&mut self) {
+        let ui_lang = self.effective_ui_lang();
+        let b = crate::morning_briefing::collect_morning_briefing(
+            &self.config_store.config_dir,
+            ui_lang,
+        );
+        if !self.smoke_mode {
+            if let Ok(mut cb) = Clipboard::new() {
+                let _ = cb.set_text(b.markdown);
+            }
+        }
+        let msg = self.ui_strings().status_copied_briefing.to_string();
+        self.apply_status_feedback(msg);
+    }
+
     fn show_backlog_in_balloon(&mut self) {
         if self.characters_effectively_hidden() {
             self.characters_hidden_by_user = false;
@@ -6794,8 +6902,16 @@ impl AppRuntime {
     fn apply_skin_switch(&mut self, shell_id: Option<String>, balloon_id: Option<String>) -> Result<Value, String> {
         let mut cfg = self.config_store.get();
         let prev_shell_id = cfg.active_shell_id.clone();
-        let switched_shell = shell_id.is_some();
-        if let Some(ref sid) = shell_id {
+        let prev_balloon_id = cfg.active_balloon_id.clone();
+        let shell_changed = shell_id
+            .as_deref()
+            .is_some_and(|sid| sid != prev_shell_id.as_str());
+        let balloon_changed = balloon_id
+            .as_deref()
+            .is_some_and(|bid| bid != prev_balloon_id.as_str());
+        let switched_shell = shell_changed;
+        if shell_changed {
+            let sid = shell_id.as_ref().unwrap();
             let loaded = self.shell_manager.load_shell(sid)?;
             let new_ds = loaded.descript.display_scale.clamp(0.5, 4.0);
             let next_binds = self
@@ -6825,7 +6941,8 @@ impl AppRuntime {
                 ker.set_surface(&mut m, gpu, 10, true);
             }
         }
-        if let Some(ref bid) = balloon_id {
+        if balloon_changed {
+            let bid = balloon_id.as_ref().unwrap();
             let loaded = self.balloon_manager.load_balloon(bid)?;
             self.balloon_skin = loaded;
             cfg = self.config_store.update(ConfigPatch {
@@ -6842,6 +6959,15 @@ impl AppRuntime {
                     kb.redraw_content(&self.balloon_skin, &sp_ker, false, &mut self.text_renderer, gpu);
                 }
             }
+        }
+        if !shell_changed && !balloon_changed {
+            let active_name = self.manifest.lock().map(|m| m.descript.name.clone()).unwrap_or_default();
+            return Ok(json!({
+                "shell": cfg.active_shell_id,
+                "shell_name": active_name,
+                "balloon": cfg.active_balloon_id,
+                "balloon_name": self.balloon_skin.name,
+            }));
         }
         if switched_shell {
             self.reset_character_positions();
@@ -7164,6 +7290,10 @@ impl AppRuntime {
             rows.push(MenuRow {
                 label: ui_s.menu_quick_capture.to_string(),
                 cmd: MenuCommand::QuickCaptureClipboard,
+            });
+            rows.push(MenuRow {
+                label: ui_s.menu_morning_briefing.to_string(),
+                cmd: MenuCommand::ShowMorningBriefing,
             });
             rows.push(MenuRow {
                 label: format!("  {}", ui_s.menu_show_backlog),
@@ -7614,6 +7744,11 @@ impl AppRuntime {
             ui_s.menu_quick_capture.trim(),
             MenuCommand::QuickCaptureClipboard,
         );
+        add_item(
+            &view_sub,
+            ui_s.menu_morning_briefing.trim(),
+            MenuCommand::ShowMorningBriefing,
+        );
         add_item(&view_sub, ui_s.menu_show_backlog, MenuCommand::ShowBacklog);
         add_item(&view_sub, ui_s.menu_copy_last, MenuCommand::CopyLastReply);
         add_item(&view_sub, ui_s.menu_next_monitor, MenuCommand::MoveNextMonitor);
@@ -8052,6 +8187,9 @@ impl AppRuntime {
             }
             MenuCommand::QuickCaptureClipboard => {
                 self.quick_capture_from_clipboard();
+            }
+            MenuCommand::ShowMorningBriefing => {
+                self.show_morning_briefing();
             }
             MenuCommand::ShowQuickMemos => {
                 self.show_quick_memos_in_balloon();
@@ -9621,6 +9759,8 @@ impl AppRuntime {
                             self.redraw_settings_panel();
                         } else if cid == "__copy_last_reply__" {
                             self.copy_last_reply_to_clipboard();
+                        } else if cid == "__copy_morning_briefing__" {
+                            self.copy_morning_briefing_to_clipboard();
                         } else if cid == "__pomo_start__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -12174,6 +12314,8 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                     always_on_top: req.always_on_top,
                     live2d_motion: req.live2d_motion,
                     hourly_chime: req.hourly_chime,
+                    morning_briefing_enabled: req.morning_briefing_enabled,
+                    morning_briefing_hour: req.morning_briefing_hour,
                     voice_speed: req.voice_speed,
                     voice_intonation: req.voice_intonation,
                     auto_talk_interval_sec: req.auto_talk_interval_sec,
@@ -12726,6 +12868,27 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                     let reply = self.engine.handle_hourly_chime(now_local.hour());
                     let _ = self.proxy.send_event(UserEvent::PlayActions(reply.actions));
                 }
+            } else if self.playback.steps.is_empty() {
+                let now_local = Local::now();
+                if crate::morning_briefing::should_trigger_auto_morning_briefing(
+                    cfg_now.morning_briefing_enabled,
+                    cfg_now.morning_briefing_hour,
+                    now_local,
+                    self.last_morning_briefing_date.as_deref(),
+                    suppress_interruptions,
+                ) {
+                    let ui_lang = self.effective_ui_lang();
+                    let b = crate::morning_briefing::collect_morning_briefing(
+                        &self.config_store.config_dir,
+                        ui_lang,
+                    );
+                    self.last_morning_briefing_date = Some(b.date);
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::AutoTalkActions(parse_dialogue(
+                            &b.sakura_script,
+                        )));
+                }
             }
         }
 
@@ -12937,6 +13100,7 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
                 None
             }
         },
+        last_morning_briefing_date: None,
         reminder_poll_last: Instant::now(),
         closing_at: None,
         initialized: false,

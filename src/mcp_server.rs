@@ -3,8 +3,8 @@ use crate::builtin_tools::is_sensitive_path;
 use crate::companion_extras::is_blocked_drop_target;
 use crate::narrator::is_narratable_extension;
 use crate::sstp_server::{
-    CaptureReq, DiaryActionReq, FocusActionReq, KnowledgeActionReq, MemoActionReq, NarrateReq,
-    ServerBackend,
+    BriefingActionReq, CaptureReq, DiaryActionReq, FocusActionReq, KnowledgeActionReq,
+    MemoActionReq, NarrateReq, ServerBackend,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -554,6 +554,32 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_morning_briefing",
+            "description": "Synthesize today's Ambient Morning Briefing offline from synced calendar events, open quick memos, open-book Task Diary items, and Pomodoro focus streak; optionally display it in the mascot balloon or return GFM Markdown.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["summary", "speak", "markdown"],
+                        "description": "Action: `summary` returns structured JSON, `speak` plays the briefing in the mascot balloon, `markdown` returns GFM Markdown."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"],
+                        "description": "Optional output language override (default follows NanikaAi UI language)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -605,6 +631,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://focus/stats",
             "name": "Pomodoro Focus Streak & Stats",
             "description": "Persistent daily focus streak, today's completed Pomodoro sessions/minutes, 7-day trend, and live timer state.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://briefing/today",
+            "name": "Ambient Morning Briefing (Today)",
+            "description": "Unified offline daily briefing combining today's schedule, open quick memos, Task Diary progress, Pomodoro focus streak, and readiness tip (secrets redacted).",
             "mimeType": "application/json"
         }),
     ]
@@ -1277,6 +1309,93 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_morning_briefing" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("summary")
+                .trim()
+                .to_ascii_lowercase();
+            let lang = args
+                .get("lang")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if let Some(ref l) = lang {
+                if !crate::i18n::is_valid_ui_language_setting(l) {
+                    return Ok(tool_err(
+                        "`lang` must be one of: auto, ja, ko, en.",
+                    ));
+                }
+            }
+            match action.as_str() {
+                "summary" | "preview" => {
+                    let req = BriefingActionReq {
+                        action: Some("preview".to_string()),
+                        lang,
+                    };
+                    match backend.on_briefing_action(req) {
+                        Ok(mut val) => {
+                            strip_sensitive_fields(&mut val);
+                            let txt = serde_json::to_string_pretty(&val)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            Ok(tool_ok(txt, val))
+                        }
+                        Err(_) => {
+                            let mut val = backend.get_briefing();
+                            strip_sensitive_fields(&mut val);
+                            let txt = serde_json::to_string_pretty(&val)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            Ok(tool_ok(txt, val))
+                        }
+                    }
+                }
+                "speak" => {
+                    let req = BriefingActionReq {
+                        action: Some("speak".to_string()),
+                        lang,
+                    };
+                    match backend.on_briefing_action(req) {
+                        Ok(mut val) => {
+                            strip_sensitive_fields(&mut val);
+                            let txt = serde_json::to_string_pretty(&val)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            Ok(tool_ok(txt, val))
+                        }
+                        Err(e) => Ok(tool_err(e)),
+                    }
+                }
+                "markdown" | "export_markdown" => {
+                    let req = BriefingActionReq {
+                        action: Some("export_markdown".to_string()),
+                        lang,
+                    };
+                    match backend.on_briefing_action(req) {
+                        Ok(mut val) => {
+                            strip_sensitive_fields(&mut val);
+                            let md = val
+                                .get("markdown")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            Ok(tool_ok(md, val))
+                        }
+                        Err(_) => {
+                            let mut val = backend.get_briefing();
+                            strip_sensitive_fields(&mut val);
+                            let md = val
+                                .get("markdown")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            Ok(tool_ok(md, val))
+                        }
+                    }
+                }
+                other => Ok(tool_err(format!(
+                    "Invalid `action` '{other}': expected summary, speak, or markdown."
+                ))),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -1310,6 +1429,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
             k
         }
         "nanikaai://focus/stats" => backend.get_focus(),
+        "nanikaai://briefing/today" => backend.get_briefing(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

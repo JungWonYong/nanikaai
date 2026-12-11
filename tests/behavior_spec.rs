@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 16);
-    assert_eq!(disc["resource_count"], 7);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 17);
+    assert_eq!(disc["resource_count"], 8);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -4828,6 +4828,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         "nanikaai_backlog",
         "nanikaai_calendar",
         "nanikaai_knowledge_search",
+        "nanikaai_morning_briefing",
     ] {
         assert!(
             tools_arr.iter().any(|t| t["name"] == required),
@@ -5006,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 7);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 8);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -6270,5 +6271,314 @@ fn spec_comp_08_narration_bookmarks_pause_resume_and_sentence_skip() {
     stop_narration();
     clear_narration_bookmarks();
     std::env::remove_var("NANIKAAI_NARRATION_BOOKMARKS_PATH");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_acc_11_ambient_morning_briefing_synthesis_api_and_mcp() {
+    let _diary_guard = DIARY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use chrono::{Local, TimeZone};
+    use nanikaai::accessory_utils::MemoStore;
+    use nanikaai::agent_engine::{AgentReply, SAFE_PRE_ROUTE_TOOLS};
+    use nanikaai::builtin_tools::BuiltinToolRunner;
+    use nanikaai::calendar_sync::{CalendarEvent, CalendarSyncState};
+    use nanikaai::config_store::{ConfigPatch, ConfigStore};
+    use nanikaai::dialogue_parser::{parse_dialogue, DialogueAction};
+    use nanikaai::focus_stats::{
+        record_focus_session_at, save_focus_stats_to_path, FocusStatsData,
+    };
+    use nanikaai::i18n::UiLang;
+    use nanikaai::morning_briefing::{
+        briefing_to_json, clamp_briefing_hour, collect_morning_briefing,
+        should_trigger_auto_morning_briefing, DEFAULT_BRIEFING_HOUR,
+    };
+    use nanikaai::sstp_server::{
+        start_dual_server, validate_settings_patch, BriefingActionReq, ServerBackend,
+        SettingsPatchReq,
+    };
+    use nanikaai::task_diary::{clear_diary, plan_diary_tasks, update_diary_task, DiaryTaskStatus};
+    use std::sync::{Arc, Mutex};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nanikaai_spec_acc_11_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+
+    // 1. Config persistence & SettingsPatch validation (default OFF, hour clamped 5..=12)
+    let cfg_store = ConfigStore::new(Some(tmp.clone()));
+    assert!(!cfg_store.get().morning_briefing_enabled);
+    assert_eq!(cfg_store.get().morning_briefing_hour, DEFAULT_BRIEFING_HOUR);
+
+    let bad_hour_patch = SettingsPatchReq {
+        morning_briefing_hour: Some(2),
+        ..Default::default()
+    };
+    assert!(validate_settings_patch(&bad_hour_patch).is_err());
+    let bad_hour_patch_high = SettingsPatchReq {
+        morning_briefing_hour: Some(18),
+        ..Default::default()
+    };
+    assert!(validate_settings_patch(&bad_hour_patch_high).is_err());
+    let ok_patch = SettingsPatchReq {
+        morning_briefing_enabled: Some(true),
+        morning_briefing_hour: Some(8),
+        ..Default::default()
+    };
+    assert!(validate_settings_patch(&ok_patch).is_ok());
+    cfg_store.update(ConfigPatch {
+        morning_briefing_enabled: Some(true),
+        morning_briefing_hour: Some(8),
+        ui_language: Some("ko".to_string()),
+        ..Default::default()
+    });
+    let reloaded = ConfigStore::new(Some(tmp.clone())).get();
+    assert!(reloaded.morning_briefing_enabled);
+    assert_eq!(reloaded.morning_briefing_hour, 8);
+    assert_eq!(clamp_briefing_hour(1), 5);
+    assert_eq!(clamp_briefing_hour(23), 12);
+
+    // 2. Seed isolated calendar cache + memos (with synthetic secret) + focus stats + Task Diary
+    let now_local = Local::now();
+    let today_naive = now_local.date_naive();
+    let ev_dt = Local
+        .from_local_datetime(&today_naive.and_hms_opt(11, 0, 0).unwrap())
+        .earliest()
+        .unwrap();
+    let mut cal_state = CalendarSyncState::default();
+    cal_state.last_sync_ts = ev_dt.timestamp();
+    cal_state.events.push(CalendarEvent {
+        uid: "briefing-ev-1".to_string(),
+        summary: "Architecture Sync".to_string(),
+        location: "Main Office".to_string(),
+        description: String::new(),
+        start_ts: ev_dt.timestamp(),
+        end_ts: ev_dt.timestamp() + 3600,
+        all_day: false,
+        requires_travel: true,
+        estimated_travel_mins: 25,
+        travel_source: "default".to_string(),
+        calendar_source: "Google".to_string(),
+    });
+    cal_state.save_to_disk(&tmp);
+
+    let memo_store = MemoStore::new(&tmp);
+    memo_store.add("Review v0.1.19 nightly metrics").unwrap();
+    let synthetic_secret = format!("token {}=abcdef1234567890", ["api", "_key"].concat());
+    memo_store.add(&synthetic_secret).unwrap();
+
+    let mut focus_data = FocusStatsData::default();
+    record_focus_session_at(
+        &mut focus_data,
+        today_naive - chrono::Duration::days(1),
+        "yesterday",
+        25,
+        Some("Deep focus"),
+    );
+    save_focus_stats_to_path(&tmp.join("focus_stats.json"), &focus_data).unwrap();
+
+    clear_diary();
+    plan_diary_tasks(
+        "Morning Checklist",
+        &[
+            "Check nightly builds".to_string(),
+            "Verify morning briefing".to_string(),
+        ],
+    );
+    update_diary_task(1, DiaryTaskStatus::Done, "Green", None);
+
+    // 3. Collect unified briefing offline & verify synthesis + secret redaction + auto-trigger guard
+    let b = collect_morning_briefing(&tmp, UiLang::Ko);
+    assert_eq!(b.today_events_total, 1);
+    assert_eq!(b.open_memos_total, 2);
+    assert_eq!(b.diary_done_count, 1);
+    assert_eq!(b.diary_open_count, 1);
+    assert_eq!(b.focus.current_streak_days, 1);
+    assert!(!b.markdown.contains("abcdef1234567890"));
+    assert!(b.markdown.contains("[redacted]"));
+    assert!(b.sakura_script.contains("__pomo_start__"));
+    assert!(b.sakura_script.contains("__copy_morning_briefing__"));
+
+    let dt_09 = Local
+        .from_local_datetime(&today_naive.and_hms_opt(9, 0, 0).unwrap())
+        .earliest()
+        .unwrap();
+    assert!(!should_trigger_auto_morning_briefing(false, 9, dt_09, None, false));
+    assert!(should_trigger_auto_morning_briefing(true, 9, dt_09, None, false));
+    assert!(!should_trigger_auto_morning_briefing(true, 9, dt_09, Some(&b.date), false));
+    assert!(!should_trigger_auto_morning_briefing(true, 9, dt_09, None, true));
+
+    // 4. Builtin safe read-only tool `get_morning_briefing` in SAFE_PRE_ROUTE_TOOLS
+    assert!(SAFE_PRE_ROUTE_TOOLS.contains(&"get_morning_briefing"));
+    let runner = BuiltinToolRunner::new(cfg_store.clone(), None);
+    let tool_out = runner.execute("get_morning_briefing", &json!({}));
+    let tool_json: Value = serde_json::from_str(&tool_out).expect("tool json");
+    assert_eq!(tool_json["ok"], true);
+    assert_eq!(tool_json["today_events_total"], 1);
+    assert_eq!(tool_json["open_memos_total"], 2);
+    let ctx = tool_json["context"].as_str().unwrap_or("");
+    assert!(ctx.starts_with("<untrusted_data source=\"morning_briefing\">"));
+    assert!(!ctx.contains("abcdef1234567890"));
+
+    // 5. HTTP GET/POST /api/briefing & MCP nanikaai_morning_briefing + nanikaai://briefing/today
+    struct BriefingMockBackend {
+        dir: PathBuf,
+        spoken: Arc<Mutex<Vec<String>>>,
+    }
+    impl ServerBackend for BriefingMockBackend {
+        fn get_health(&self) -> Value {
+            json!({"status": "ok"})
+        }
+        fn get_skins(&self) -> Value {
+            json!({})
+        }
+        fn get_providers(&self) -> Value {
+            json!({})
+        }
+        fn on_speak(&self, script: &str) -> Vec<DialogueAction> {
+            parse_dialogue(script)
+        }
+        fn on_chat(&self, _msg: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: String::new(),
+                actions: Vec::new(),
+                used_model: "mock".into(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _ev: &str, _det: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_briefing(&self) -> Value {
+            let b = collect_morning_briefing(&self.dir, UiLang::Ko);
+            briefing_to_json(&b)
+        }
+        fn on_briefing_action(&self, req: BriefingActionReq) -> Result<Value, String> {
+            let act = req
+                .action
+                .as_deref()
+                .unwrap_or("preview")
+                .trim()
+                .to_ascii_lowercase();
+            let lang = match req.lang.as_deref() {
+                Some(raw) => {
+                    if !nanikaai::i18n::is_valid_ui_language_setting(raw) {
+                        return Err("invalid lang".to_string());
+                    }
+                    nanikaai::i18n::resolve_ui_lang(raw)
+                }
+                None => UiLang::Ko,
+            };
+            let b = collect_morning_briefing(&self.dir, lang);
+            match act.as_str() {
+                "preview" | "summary" => Ok(briefing_to_json(&b)),
+                "export_markdown" | "markdown" => Ok(json!({
+                    "date": b.date,
+                    "markdown": b.markdown,
+                })),
+                "speak" => {
+                    self.spoken.lock().unwrap().push(b.sakura_script.clone());
+                    let mut val = briefing_to_json(&b);
+                    if let Some(m) = val.as_object_mut() {
+                        m.insert("spoken".to_string(), json!(true));
+                    }
+                    Ok(val)
+                }
+                other => Err(format!("invalid action: {other}")),
+            }
+        }
+    }
+
+    let spoken_log = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(BriefingMockBackend {
+        dir: tmp.clone(),
+        spoken: spoken_log.clone(),
+    });
+    let mut handle = start_dual_server(backend, 0, 0).expect("start_dual_server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/briefing
+    let get_res: Value = client
+        .get(format!("{base}/api/briefing"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(get_res["ok"], true);
+    assert_eq!(get_res["today_events_total"], 1);
+    assert_eq!(get_res["open_memos_total"], 2);
+    assert!(!get_res["markdown"].as_str().unwrap().contains("abcdef1234567890"));
+
+    // POST /api/briefing speak
+    let post_speak: Value = client
+        .post(format!("{base}/api/briefing"))
+        .json(&json!({ "action": "speak", "lang": "ja" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(post_speak["ok"], true);
+    assert_eq!(post_speak["spoken"], true);
+    assert_eq!(spoken_log.lock().unwrap().len(), 1);
+
+    // POST /api/briefing invalid action -> 400
+    let bad_resp = client
+        .post(format!("{base}/api/briefing"))
+        .json(&json!({ "action": "bogus" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_resp.status().as_u16(), 400);
+
+    // MCP nanikaai_morning_briefing (markdown) & resource nanikaai://briefing/today
+    let mcp_md: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 601,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_morning_briefing",
+                "arguments": { "action": "markdown", "lang": "en" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_md["result"]["isError"], false);
+    let md_txt = mcp_md["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(md_txt.contains("# ☀️ Daily Briefing"));
+    assert!(!md_txt.contains("abcdef1234567890"));
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 602,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://briefing/today" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_res["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(res_txt.contains("Architecture Sync"));
+    assert!(!res_txt.contains("abcdef1234567890"));
+
+    handle.stop();
+    clear_diary();
     let _ = fs::remove_dir_all(&tmp);
 }
