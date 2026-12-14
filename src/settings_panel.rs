@@ -239,7 +239,7 @@ impl SettingsPanelModel {
             max_scroll_px: 0.0,
             hovered_key: None,
             dragging_slider: None,
-            hit_targets: Vec::new(),
+            hit_targets: Vec::with_capacity(48),
             header_drag_rect: (8.0, 6.0, 492.0, 48.0),
             vp_rect: (14.0, 92.0, 526.0, 422.0),
         }

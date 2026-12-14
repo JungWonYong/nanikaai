@@ -4751,7 +4751,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
     assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 17);
-    assert_eq!(disc["resource_count"], 8);
+    assert_eq!(disc["resource_count"], 9);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 8);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 9);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -6580,5 +6580,276 @@ fn spec_acc_11_ambient_morning_briefing_synthesis_api_and_mcp() {
 
     handle.stop();
     clear_diary();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_acc_12_backlog_persistent_pins_keyword_search_api_and_mcp() {
+    use nanikaai::accessory_utils::{
+        pinned_backlog_path, DialogueBacklog, MAX_PINNED_BACKLOG,
+    };
+    use nanikaai::sstp_server::BacklogActionReq;
+    use std::sync::Mutex;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nanikaai_spec_acc_12_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+
+    // 1. Core pin persistence, secret masking, 30-entry cap, and dirty-skip write
+    let mut bl = DialogueBacklog::default();
+    let fake_key = format!("{}{}", "sk-proj-", "abcdefghijklmnopqrstuvwxyz123456");
+    let raw_secret_reply = format!(
+        "\\0\\s[0]API setup guide\\n{fake_key}\\nRemember to set env var\\1\\s[10]Safe!\\e"
+    );
+    bl.push_from_actions(&parse_dialogue(&raw_secret_reply), "10:00".to_string());
+    bl.push_from_actions(
+        &parse_dialogue("\\0\\s[0]リリース手順: cargo test と verify_behavior 実行\\e"),
+        "10:05".to_string(),
+    );
+
+    let p1 = bl
+        .pin_latest("2026-12-15T01:10:00+09:00".to_string(), Some(&tmp))
+        .expect("pin latest");
+    let p2 = bl
+        .pin_entry(
+            Some(1),
+            None,
+            "2026-12-15T01:11:00+09:00".to_string(),
+            Some(&tmp),
+        )
+        .expect("pin older");
+    assert!(!p2.sakura_text.contains(&fake_key));
+    assert!(p2.sakura_text.contains("[redacted]"));
+    let disk_raw = fs::read_to_string(pinned_backlog_path(&tmp)).expect("pins json on disk");
+    assert!(!disk_raw.contains(&fake_key));
+    assert!(disk_raw.contains("cargo test"));
+
+    // Dirty-skip: saving unchanged pins leaves file intact
+    bl.save_pins(&tmp).expect("dirty-skip save");
+
+    // 30-entry pin cap enforcement
+    for i in 0..(MAX_PINNED_BACKLOG + 5) {
+        let _ = bl.pin_entry(
+            None,
+            Some(&format!("Pinned note #{i}")),
+            format!("2026-12-15T01:12:{:02}+09:00", i % 60),
+            None,
+        );
+    }
+    assert_eq!(bl.pinned_len(), MAX_PINNED_BACKLOG);
+
+    // Reload clean 2-pin state from disk and verify multilingual search & balloon scripts
+    let mut reloaded = DialogueBacklog::default();
+    reloaded.load_pins(&tmp);
+    assert_eq!(reloaded.pinned_len(), 2);
+    assert_eq!(reloaded.search("リリース cargo", true, 10).len(), 1);
+    assert_eq!(reloaded.search("API setup", false, 10).len(), 1);
+
+    let replay_script = reloaded.format_replay_script(5, UiLang::Ko);
+    assert!(replay_script.contains("발화 백로그"));
+    let pinned_script = reloaded.format_pinned_script(5, UiLang::Ko);
+    assert!(pinned_script.contains(&format!("__copy_pin_{}__", p1.id)));
+    assert!(pinned_script.contains(&format!("__unpin_backlog_{}__", p1.id)));
+    assert!(pinned_script.contains("__show_backlog__"));
+
+    // 2. HTTP GET/POST /api/backlog & MCP nanikaai_backlog / nanikaai://backlog/pinned
+    struct BacklogTestBackend {
+        bl: Mutex<DialogueBacklog>,
+        dir: PathBuf,
+    }
+    impl ServerBackend for BacklogTestBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_backlog(&self) -> Value {
+            self.bl.lock().unwrap().snapshot_json()
+        }
+        fn on_backlog_action(&self, req: BacklogActionReq) -> Result<Value, String> {
+            let mut bl = self.bl.lock().unwrap();
+            match req.action.trim().to_ascii_lowercase().as_str() {
+                "pin_latest" => bl
+                    .pin_latest("2026-12-15T01:15:00+09:00".to_string(), Some(&self.dir))
+                    .map(|pin| {
+                        let mut snap = bl.snapshot_json();
+                        snap.as_object_mut()
+                            .unwrap()
+                            .insert("pinned_entry".to_string(), json!(pin));
+                        snap
+                    }),
+                "pin" => bl
+                    .pin_entry(
+                        req.index,
+                        req.text.as_deref(),
+                        "2026-12-15T01:15:00+09:00".to_string(),
+                        Some(&self.dir),
+                    )
+                    .map(|pin| {
+                        let mut snap = bl.snapshot_json();
+                        snap.as_object_mut()
+                            .unwrap()
+                            .insert("pinned_entry".to_string(), json!(pin));
+                        snap
+                    }),
+                "unpin" => {
+                    let removed = bl.unpin(req.id.as_deref().unwrap_or(""), Some(&self.dir));
+                    let mut snap = bl.snapshot_json();
+                    snap.as_object_mut()
+                        .unwrap()
+                        .insert("removed".to_string(), json!(removed));
+                    Ok(snap)
+                }
+                "clear_pins" => {
+                    let cleared = bl.clear_pins(Some(&self.dir));
+                    let mut snap = bl.snapshot_json();
+                    snap.as_object_mut()
+                        .unwrap()
+                        .insert("cleared".to_string(), json!(cleared));
+                    Ok(snap)
+                }
+                other => Err(format!("invalid action: {other}")),
+            }
+        }
+    }
+
+    reloaded.push_from_actions(
+        &parse_dialogue("\\0\\s[0]오늘 배포 체크리스트: 태그 푸시 및 릴리즈 확인\\e"),
+        "10:30".to_string(),
+    );
+    let backend = Arc::new(BacklogTestBackend {
+        bl: Mutex::new(reloaded),
+        dir: tmp.clone(),
+    });
+    let mut handle = start_dual_server(backend, 0, 0).expect("server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/backlog?q=cargo&pinned_only=true
+    let filtered: Value = client
+        .get(format!("{base}/api/backlog?q=cargo&pinned_only=true"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(filtered["ok"], true);
+    assert_eq!(filtered["pinned_count"], 1);
+    assert_eq!(filtered["count"], 0);
+    assert_eq!(filtered["match_count"], 1);
+
+    // POST /api/backlog invalid action -> 400 Bad Request
+    let bad = client
+        .post(format!("{base}/api/backlog"))
+        .json(&json!({ "action": "drop_table" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad.status().as_u16(), 400);
+
+    // POST /api/backlog unpin missing id -> 400 Bad Request
+    let bad_unpin = client
+        .post(format!("{base}/api/backlog"))
+        .json(&json!({ "action": "unpin" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_unpin.status().as_u16(), 400);
+
+    // POST /api/backlog pin_latest -> 200 OK, pinned_count increases 2 -> 3
+    let pinned_resp: Value = client
+        .post(format!("{base}/api/backlog"))
+        .json(&json!({ "action": "pin_latest" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(pinned_resp["ok"], true);
+    assert_eq!(pinned_resp["pinned_count"], 3);
+    let new_pin_id = pinned_resp["pinned_entry"]["id"].as_str().unwrap().to_string();
+
+    // MCP nanikaai_backlog search & nanikaai://backlog/pinned resource
+    let mcp_search: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 701,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_backlog",
+                "arguments": { "action": "search", "query": "체크리스트", "pinned_only": true }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_search["result"]["isError"], false);
+    assert_eq!(mcp_search["result"]["structuredContent"]["match_count"], 1);
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 702,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://backlog/pinned" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_res["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(res_txt.contains("체크리스트"));
+    assert!(!res_txt.contains(&fake_key));
+
+    // MCP unpin -> removes newly added pin
+    let mcp_unpin: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 703,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_backlog",
+                "arguments": { "action": "unpin", "id": new_pin_id }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_unpin["result"]["isError"], false);
+    assert_eq!(mcp_unpin["result"]["structuredContent"]["removed"], true);
+    assert_eq!(mcp_unpin["result"]["structuredContent"]["pinned_count"], 2);
+
+    handle.stop();
     let _ = fs::remove_dir_all(&tmp);
 }

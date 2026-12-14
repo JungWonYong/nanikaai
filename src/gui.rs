@@ -1357,12 +1357,14 @@ pub struct TextRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
     sentinel_widths: HashMap<u32, f32>,
+    scratch_buf: Buffer,
+    scratch_inline: String,
 }
 
 impl TextRenderer {
     pub fn new() -> Self {
         #[cfg(target_os = "macos")]
-        let font_system = {
+        let mut font_system = {
             let mut db = cosmic_text::fontdb::Database::new();
             let curated_paths = [
                 "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
@@ -1390,30 +1392,33 @@ impl TextRenderer {
             }
         };
         #[cfg(not(target_os = "macos"))]
-        let font_system = FontSystem::new();
+        let mut font_system = FontSystem::new();
+        let scratch_buf = Buffer::new(&mut font_system, Metrics::new(14.0, 18.0));
         Self {
             font_system,
             swash_cache: SwashCache::new(),
             sentinel_widths: HashMap::with_capacity(16),
+            scratch_buf,
+            scratch_inline: String::with_capacity(128),
         }
     }
 
     pub fn measure_lines(&mut self, text: &str, font_px: f32, line_h: f32, max_w: f32) -> (usize, f32) {
-        let mut buf = Buffer::new(&mut self.font_system, Metrics::new(font_px, line_h));
-        buf.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
-        buf.set_size(&mut self.font_system, Some(max_w.max(20.0)), None);
-        buf.set_text(
+        self.scratch_buf
+            .set_metrics(&mut self.font_system, Metrics::new(font_px, line_h));
+        self.scratch_buf
+            .set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
+        self.scratch_buf
+            .set_size(&mut self.font_system, Some(max_w.max(20.0)), None);
+        self.scratch_buf.set_text(
             &mut self.font_system,
             text,
             Attrs::new().family(Family::SansSerif),
             Shaping::Advanced,
         );
-        buf.shape_until_scroll(&mut self.font_system, false);
-        let mut lines = 0usize;
-        for _run in buf.layout_runs() {
-            lines += 1;
-        }
-        let lines = lines.max(1);
+        self.scratch_buf
+            .shape_until_scroll(&mut self.font_system, false);
+        let lines = self.scratch_buf.layout_runs().count().max(1);
         (lines, (lines as f32) * line_h)
     }
 
@@ -1422,26 +1427,51 @@ impl TextRenderer {
             return 0.0;
         }
         let line_h = font_px * 1.3;
-        let measure_raw = |fs: &mut FontSystem, s: &str| -> f32 {
-            let mut b = Buffer::new(fs, Metrics::new(font_px, line_h));
-            b.set_wrap(fs, Wrap::None);
-            b.set_size(fs, None, None);
-            b.set_text(fs, s, Attrs::new().family(Family::SansSerif), Shaping::Advanced);
-            b.shape_until_scroll(fs, false);
-            b.layout_runs().map(|r| r.line_w).fold(0.0_f32, f32::max)
-        };
+        let metrics = Metrics::new(font_px, line_h);
         let key = font_px.to_bits();
         let w_mark = if let Some(&cached) = self.sentinel_widths.get(&key) {
             cached
         } else {
-            let w = measure_raw(&mut self.font_system, "|");
+            self.scratch_buf.set_metrics(&mut self.font_system, metrics);
+            self.scratch_buf.set_wrap(&mut self.font_system, Wrap::None);
+            self.scratch_buf.set_size(&mut self.font_system, None, None);
+            self.scratch_buf.set_text(
+                &mut self.font_system,
+                "|",
+                Attrs::new().family(Family::SansSerif),
+                Shaping::Advanced,
+            );
+            self.scratch_buf
+                .shape_until_scroll(&mut self.font_system, false);
+            let w = self
+                .scratch_buf
+                .layout_runs()
+                .map(|r| r.line_w)
+                .fold(0.0_f32, f32::max);
             if self.sentinel_widths.len() < 64 {
                 self.sentinel_widths.insert(key, w);
             }
             w
         };
-        let with_sentinel = format!("{text}|");
-        let w_all = measure_raw(&mut self.font_system, &with_sentinel);
+        self.scratch_inline.clear();
+        self.scratch_inline.push_str(text);
+        self.scratch_inline.push('|');
+        self.scratch_buf.set_metrics(&mut self.font_system, metrics);
+        self.scratch_buf.set_wrap(&mut self.font_system, Wrap::None);
+        self.scratch_buf.set_size(&mut self.font_system, None, None);
+        self.scratch_buf.set_text(
+            &mut self.font_system,
+            &self.scratch_inline,
+            Attrs::new().family(Family::SansSerif),
+            Shaping::Advanced,
+        );
+        self.scratch_buf
+            .shape_until_scroll(&mut self.font_system, false);
+        let w_all = self
+            .scratch_buf
+            .layout_runs()
+            .map(|r| r.line_w)
+            .fold(0.0_f32, f32::max);
         (w_all - w_mark).max(0.0)
     }
 
@@ -1460,28 +1490,35 @@ impl TextRenderer {
         if text.is_empty() {
             return;
         }
-        let mut buf = Buffer::new(&mut self.font_system, Metrics::new(font_px, line_h));
-        buf.set_wrap(&mut self.font_system, Wrap::None);
-        buf.set_size(&mut self.font_system, None, None);
-        buf.set_text(
+        self.scratch_buf
+            .set_metrics(&mut self.font_system, Metrics::new(font_px, line_h));
+        self.scratch_buf.set_wrap(&mut self.font_system, Wrap::None);
+        self.scratch_buf.set_size(&mut self.font_system, None, None);
+        self.scratch_buf.set_text(
             &mut self.font_system,
             text,
             Attrs::new().family(Family::SansSerif),
             Shaping::Advanced,
         );
-        buf.shape_until_scroll(&mut self.font_system, false);
+        self.scratch_buf
+            .shape_until_scroll(&mut self.font_system, false);
         let color = TextColor::rgba(rgb.0, rgb.1, rgb.2, 255);
-        buf.draw(&mut self.font_system, &mut self.swash_cache, color, |gx, gy, _gw, _gh, col| {
-            let px = x + gx;
-            let py = y + gy;
-            if px < clip_x0 || px >= clip_x1 || py < 0 || py >= bmp.height as i32 {
-                return;
-            }
-            let (r, g, b, a) = col.as_rgba_tuple();
-            if a > 0 {
-                bmp.blend_pixel(px, py, r, g, b, a);
-            }
-        });
+        self.scratch_buf.draw(
+            &mut self.font_system,
+            &mut self.swash_cache,
+            color,
+            |gx, gy, _gw, _gh, col| {
+                let px = x + gx;
+                let py = y + gy;
+                if px < clip_x0 || px >= clip_x1 || py < 0 || py >= bmp.height as i32 {
+                    return;
+                }
+                let (r, g, b, a) = col.as_rgba_tuple();
+                if a > 0 {
+                    bmp.blend_pixel(px, py, r, g, b, a);
+                }
+            },
+        );
     }
 
     pub fn draw_text(
@@ -1497,41 +1534,47 @@ impl TextRenderer {
         rgb: (u8, u8, u8),
         scroll_px: f32,
     ) -> f32 {
-        let mut buf = Buffer::new(&mut self.font_system, Metrics::new(font_px, line_h));
-        buf.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
+        self.scratch_buf
+            .set_metrics(&mut self.font_system, Metrics::new(font_px, line_h));
+        self.scratch_buf
+            .set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
         // Keep vertical layout unbounded so scrolled lines remain shapeable prior to clipping.
-        buf.set_size(&mut self.font_system, Some(max_w.max(20.0)), None);
-        buf.set_text(
+        self.scratch_buf
+            .set_size(&mut self.font_system, Some(max_w.max(20.0)), None);
+        self.scratch_buf.set_text(
             &mut self.font_system,
             text,
             Attrs::new().family(Family::SansSerif),
             Shaping::Advanced,
         );
-        buf.shape_until_scroll(&mut self.font_system, false);
+        self.scratch_buf
+            .shape_until_scroll(&mut self.font_system, false);
         let color = TextColor::rgba(rgb.0, rgb.1, rgb.2, 255);
         let clip_top = y;
         let clip_bot = max_h
             .map(|h| y + h.ceil() as i32)
             .unwrap_or(bmp.height as i32);
-        let mut total_lines = 0usize;
-        for _ in buf.layout_runs() {
-            total_lines += 1;
-        }
+        let total_lines = self.scratch_buf.layout_runs().count();
         let off_y = y - scroll_px.round() as i32;
-        buf.draw(&mut self.font_system, &mut self.swash_cache, color, |gx, gy, _gw, _gh, col| {
-            let py = off_y + gy;
-            if py < clip_top || py >= clip_bot {
-                return;
-            }
-            let px = x + gx;
-            if px < 0 || px >= bmp.width as i32 || py < 0 || py >= bmp.height as i32 {
-                return;
-            }
-            let (r, g, b, a) = col.as_rgba_tuple();
-            if a > 0 {
-                bmp.blend_pixel(px, py, r, g, b, a);
-            }
-        });
+        self.scratch_buf.draw(
+            &mut self.font_system,
+            &mut self.swash_cache,
+            color,
+            |gx, gy, _gw, _gh, col| {
+                let py = off_y + gy;
+                if py < clip_top || py >= clip_bot {
+                    return;
+                }
+                let px = x + gx;
+                if px < 0 || px >= bmp.width as i32 || py < 0 || py >= bmp.height as i32 {
+                    return;
+                }
+                let (r, g, b, a) = col.as_rgba_tuple();
+                if a > 0 {
+                    bmp.blend_pixel(px, py, r, g, b, a);
+                }
+            },
+        );
         (total_lines.max(1) as f32) * line_h
     }
 }
@@ -3619,6 +3662,10 @@ enum UserEvent {
     ServerGetSkins(mpsc::Sender<Value>),
     ServerGetVoices(mpsc::Sender<Value>),
     ServerGetBacklog(mpsc::Sender<Value>),
+    ServerBacklogAction {
+        req: crate::sstp_server::BacklogActionReq,
+        reply: mpsc::Sender<Result<Value, String>>,
+    },
     ServerConfigureVoice {
         req: crate::sstp_server::VoiceConfigReq,
         reply: mpsc::Sender<Result<Value, String>>,
@@ -3962,7 +4009,19 @@ impl ServerBackend for GuiServerBackend {
                 return v;
             }
         }
-        json!({ "count": 0, "entries": [] })
+        json!({ "count": 0, "entries": [], "pinned_count": 0, "pinned": [] })
+    }
+
+    fn on_backlog_action(
+        &self,
+        req: crate::sstp_server::BacklogActionReq,
+    ) -> Result<Value, String> {
+        let (tx, rx) = mpsc::channel();
+        self.proxy
+            .send_event(UserEvent::ServerBacklogAction { req, reply: tx })
+            .map_err(|e| format!("GUI 이벤트 전송 실패: {e}"))?;
+        rx.recv_timeout(Duration::from_secs(3))
+            .map_err(|e| format!("백로그 제어 타임아웃: {e}"))?
     }
 
     fn on_update_settings(&self, req: SettingsPatchReq) -> Result<Value, String> {
@@ -6248,6 +6307,67 @@ impl AppRuntime {
         let _ = self
             .proxy
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn show_pinned_backlog_in_balloon(&mut self) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let script = self
+            .backlog
+            .format_pinned_script(8, self.effective_ui_lang());
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn pin_last_reply_to_backlog(&mut self) {
+        let now_iso = Local::now().to_rfc3339();
+        let save_dir = if self.smoke_mode {
+            None
+        } else {
+            Some(self.config_store.config_dir.as_path())
+        };
+        let lang = self.effective_ui_lang();
+        match self.backlog.pin_latest(now_iso, save_dir) {
+            Ok(_) => {
+                let msg = match lang {
+                    crate::i18n::UiLang::Ja => format!(
+                        "📌 最新回答をピン留めしました（合計 {}件）",
+                        self.backlog.pinned_len()
+                    ),
+                    crate::i18n::UiLang::Ko => format!(
+                        "📌 최신 응답을 핀 고정했어요 (총 {}건)",
+                        self.backlog.pinned_len()
+                    ),
+                    crate::i18n::UiLang::En => format!(
+                        "📌 Pinned latest reply ({} total)",
+                        self.backlog.pinned_len()
+                    ),
+                };
+                self.apply_status_feedback(msg);
+            }
+            Err(_) => {
+                let msg = self.ui_strings().status_copy_empty.to_string();
+                self.apply_status_feedback(msg);
+            }
+        }
+    }
+
+    fn copy_pinned_backlog_to_clipboard(&mut self, id: &str) {
+        let Some(text) = self.backlog.pin_plain_text(id) else {
+            let msg = self.ui_strings().status_copy_empty.to_string();
+            self.apply_status_feedback(msg);
+            return;
+        };
+        if !self.smoke_mode {
+            if let Ok(mut cb) = Clipboard::new() {
+                let _ = cb.set_text(text);
+            }
+        }
+        let msg = self.ui_strings().status_copied_reply.to_string();
+        self.apply_status_feedback(msg);
     }
 
     fn cycle_pomodoro_preset(&mut self, delta: i32) {
@@ -9759,6 +9879,34 @@ impl AppRuntime {
                             self.redraw_settings_panel();
                         } else if cid == "__copy_last_reply__" {
                             self.copy_last_reply_to_clipboard();
+                        } else if cid == "__pin_last_reply__" {
+                            self.pin_last_reply_to_backlog();
+                        } else if cid == "__show_pinned_backlog__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_pinned_backlog_in_balloon();
+                        } else if cid == "__show_backlog__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_backlog_in_balloon();
+                        } else if let Some(pin_id) = cid
+                            .strip_prefix("__copy_pin_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.copy_pinned_backlog_to_clipboard(pin_id);
+                        } else if let Some(pin_id) = cid
+                            .strip_prefix("__unpin_backlog_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let save_dir = if self.smoke_mode {
+                                None
+                            } else {
+                                Some(self.config_store.config_dir.as_path())
+                            };
+                            let _ = self.backlog.unpin(pin_id, save_dir);
+                            self.show_pinned_backlog_in_balloon();
                         } else if cid == "__copy_morning_briefing__" {
                             self.copy_morning_briefing_to_clipboard();
                         } else if cid == "__pomo_start__" {
@@ -12272,11 +12420,54 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 let _ = reply.send(Ok(self.build_focus_snapshot()));
             }
             UserEvent::ServerGetBacklog(tx) => {
-                let entries = self.backlog.entries_newest_first();
-                let _ = tx.send(json!({
-                    "count": entries.len(),
-                    "entries": entries,
-                }));
+                let _ = tx.send(self.backlog.snapshot_json());
+            }
+            UserEvent::ServerBacklogAction { req, reply } => {
+                let act = req.action.trim().to_ascii_lowercase();
+                let save_dir = if self.smoke_mode {
+                    None
+                } else {
+                    Some(self.config_store.config_dir.as_path())
+                };
+                let now_iso = Local::now().to_rfc3339();
+                let res = match act.as_str() {
+                    "pin_latest" => self.backlog.pin_latest(now_iso, save_dir).map(|pin| {
+                        let mut snap = self.backlog.snapshot_json();
+                        if let Some(m) = snap.as_object_mut() {
+                            m.insert("pinned_entry".to_string(), json!(pin));
+                        }
+                        snap
+                    }),
+                    "pin" => self
+                        .backlog
+                        .pin_entry(req.index, req.text.as_deref(), now_iso, save_dir)
+                        .map(|pin| {
+                            let mut snap = self.backlog.snapshot_json();
+                            if let Some(m) = snap.as_object_mut() {
+                                m.insert("pinned_entry".to_string(), json!(pin));
+                            }
+                            snap
+                        }),
+                    "unpin" => {
+                        let id = req.id.as_deref().unwrap_or("");
+                        let removed = self.backlog.unpin(id, save_dir);
+                        let mut snap = self.backlog.snapshot_json();
+                        if let Some(m) = snap.as_object_mut() {
+                            m.insert("removed".to_string(), json!(removed));
+                        }
+                        Ok(snap)
+                    }
+                    "clear_pins" => {
+                        let cleared = self.backlog.clear_pins(save_dir);
+                        let mut snap = self.backlog.snapshot_json();
+                        if let Some(m) = snap.as_object_mut() {
+                            m.insert("cleared".to_string(), json!(cleared));
+                        }
+                        Ok(snap)
+                    }
+                    other => Err(format!("invalid backlog action: {other}")),
+                };
+                let _ = reply.send(res);
             }
             UserEvent::ServerUpdateSettings { req, reply } => {
                 if let Err(err) = crate::sstp_server::validate_settings_patch(&req) {
@@ -13110,7 +13301,13 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
         last_fullscreen_state: crate::accessory_utils::FullscreenMonitorState::default(),
         dock_left_edge: false,
         pomodoro: crate::accessory_utils::PomodoroTimer::new(cfg.pomodoro_preset_idx),
-        backlog: crate::accessory_utils::DialogueBacklog::default(),
+        backlog: {
+            let mut bl = crate::accessory_utils::DialogueBacklog::default();
+            if !smoke_test {
+                bl.load_pins(&cfg_dir_for_cal);
+            }
+            bl
+        },
         battery_status: crate::accessory_utils::BatteryStatus::default(),
         low_battery_notified: false,
         last_pomo_ui_refresh: Instant::now(),

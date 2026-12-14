@@ -405,16 +405,43 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
         }),
         json!({
             "name": "nanikaai_backlog",
-            "description": "Read recent mascot speech backlog entries (newest first).",
+            "description": "Read, search, pin, or unpin mascot speech backlog entries (newest first; pinned favorites persist across restarts with secret redaction).",
             "annotations": {
-                "readOnlyHint": true,
+                "readOnlyHint": false,
                 "destructiveHint": false,
-                "idempotentHint": true,
+                "idempotentHint": false,
                 "openWorldHint": false
             },
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "search", "pin_latest", "pin", "unpin", "clear_pins"],
+                        "description": "Action to perform (default: 'list')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional multi-token keyword filter across pinned and recent replies (JA/KO/EN)."
+                    },
+                    "pinned_only": {
+                        "type": "boolean",
+                        "description": "When true, return/search pinned favorites only."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Pinned entry ID (required for action='unpin')."
+                    },
+                    "index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 29,
+                        "description": "Newest-first backlog index to pin (for action='pin', default: 0)."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Optional custom plain text to pin directly (secret lines auto-redacted)."
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -612,7 +639,13 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
         json!({
             "uri": "nanikaai://backlog",
             "name": "Speech Backlog",
-            "description": "Recent mascot dialogue history (up to 30 entries).",
+            "description": "Recent mascot dialogue history (up to 30 entries) and pinned favorites.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://backlog/pinned",
+            "name": "Pinned Speech Backlog Favorites",
+            "description": "Persistent pinned mascot dialogue favorites (up to 30 entries, secrets auto-redacted).",
             "mimeType": "application/json"
         }),
         json!({
@@ -1138,27 +1171,68 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
             }
         }
         "nanikaai_backlog" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "list".to_string());
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(10)
                 .clamp(1, 30) as usize;
-            let mut raw = backend.get_backlog();
-            if let Some(entries) = raw.get_mut("entries").and_then(Value::as_array_mut) {
-                if entries.len() > limit {
-                    entries.truncate(limit);
+            let query = args.get("query").and_then(Value::as_str);
+            let pinned_only = args
+                .get("pinned_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match action.as_str() {
+                "list" | "search" => {
+                    let mut raw = crate::sstp_server::filter_backlog_snapshot(
+                        backend.get_backlog(),
+                        query,
+                        pinned_only,
+                        Some(limit),
+                    );
+                    if let Some(obj) = raw.as_object_mut() {
+                        let shown = obj
+                            .get("matches")
+                            .and_then(Value::as_array)
+                            .or_else(|| obj.get("entries").and_then(Value::as_array))
+                            .map(Vec::len)
+                            .unwrap_or(0);
+                        obj.insert("returned".to_string(), json!(shown));
+                    }
+                    let text =
+                        serde_json::to_string_pretty(&raw).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, raw))
                 }
+                "pin_latest" | "pin" | "unpin" | "clear_pins" => {
+                    let req = crate::sstp_server::BacklogActionReq {
+                        action: action.clone(),
+                        id: args.get("id").and_then(Value::as_str).map(String::from),
+                        index: args
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as usize),
+                        text: args.get("text").and_then(Value::as_str).map(String::from),
+                        query: query.map(String::from),
+                        pinned_only: Some(pinned_only),
+                        limit: Some(limit),
+                    };
+                    match backend.on_backlog_action(req) {
+                        Ok(val) => {
+                            let text = serde_json::to_string_pretty(&val)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            Ok(tool_ok(text, val))
+                        }
+                        Err(e) => Ok(tool_err(e)),
+                    }
+                }
+                other => Ok(tool_err(format!(
+                    "Invalid `action` '{other}': expected list, search, pin_latest, pin, unpin, or clear_pins."
+                ))),
             }
-            if let Some(obj) = raw.as_object_mut() {
-                let shown = obj
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                    .unwrap_or(0);
-                obj.insert("returned".to_string(), json!(shown));
-            }
-            let text = serde_json::to_string_pretty(&raw).unwrap_or_else(|_| "{}".to_string());
-            Ok(tool_ok(text, raw))
         }
         "nanikaai_calendar" => {
             let mut cal = backend.get_calendar();
@@ -1406,6 +1480,18 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://diary" => backend.get_diary(),
         "nanikaai://memos" => backend.get_memos(),
         "nanikaai://backlog" => backend.get_backlog(),
+        "nanikaai://backlog/pinned" => {
+            let raw = backend.get_backlog();
+            let pinned = raw
+                .get("pinned")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            json!({
+                "pinned_count": pinned.len(),
+                "pinned": pinned,
+            })
+        }
         "nanikaai://calendar" => backend.get_calendar(),
         "nanikaai://knowledge" => {
             let mut k = backend.get_knowledge();

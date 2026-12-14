@@ -1,5 +1,5 @@
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -52,7 +52,10 @@ pub trait ServerBackend: Send + Sync + 'static {
         json!({"error": "settings configuration not supported"})
     }
     fn get_backlog(&self) -> Value {
-        json!({ "count": 0, "entries": [] })
+        json!({ "count": 0, "entries": [], "pinned_count": 0, "pinned": [] })
+    }
+    fn on_backlog_action(&self, _req: BacklogActionReq) -> Result<Value, String> {
+        Err("backlog actions not supported".to_string())
     }
     fn on_update_settings(&self, _req: SettingsPatchReq) -> Result<Value, String> {
         Err("settings configuration not supported".to_string())
@@ -143,6 +146,34 @@ struct AppState {
     backend: Arc<dyn ServerBackend>,
     http_port: u16,
     tcp_port: u16,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct BacklogQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub pinned_only: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct BacklogActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub pinned_only: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -781,15 +812,183 @@ async fn handle_get_settings(State(st): State<AppState>) -> Json<Value> {
     Json(obj)
 }
 
-async fn handle_get_backlog(State(st): State<AppState>) -> Json<Value> {
+pub fn filter_backlog_snapshot(
+    mut obj: Value,
+    query: Option<&str>,
+    pinned_only: bool,
+    limit: Option<usize>,
+) -> Value {
+    let q_trimmed = query.map(str::trim).unwrap_or("");
+    let tokens: Vec<String> = q_trimmed
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let max_items = limit.map(|l| l.clamp(1, 60));
+
+    let item_matches = |v: &Value| -> bool {
+        if tokens.is_empty() {
+            return true;
+        }
+        let sak = v.get("sakura_text").and_then(Value::as_str).unwrap_or("");
+        let ker = v.get("kero_text").and_then(Value::as_str).unwrap_or("");
+        let mut hay = String::with_capacity(sak.len() + ker.len() + 16);
+        hay.push_str(&sak.to_lowercase());
+        hay.push('\n');
+        hay.push_str(&ker.to_lowercase());
+        if let Some(urls) = v.get("urls").and_then(Value::as_array) {
+            for pair in urls {
+                if let Some(arr) = pair.as_array() {
+                    for s in arr.iter().filter_map(Value::as_str) {
+                        hay.push(' ');
+                        hay.push_str(&s.to_lowercase());
+                    }
+                }
+            }
+        }
+        tokens.iter().all(|tok| hay.contains(tok.as_str()))
+    };
+
+    if let Some(map) = obj.as_object_mut() {
+        let mut pinned_arr: Vec<Value> = map
+            .get("pinned")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut entries_arr: Vec<Value> = map
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        if !tokens.is_empty() {
+            pinned_arr.retain(&item_matches);
+            entries_arr.retain(&item_matches);
+        }
+        if pinned_only {
+            entries_arr.clear();
+        }
+        if let Some(lim) = max_items {
+            if pinned_arr.len() > lim {
+                pinned_arr.truncate(lim);
+            }
+            if entries_arr.len() > lim {
+                entries_arr.truncate(lim);
+            }
+        }
+        let mut matches: Vec<Value> = Vec::new();
+        for p in &pinned_arr {
+            let mut item = p.clone();
+            if let Some(m) = item.as_object_mut() {
+                m.insert("pinned".to_string(), json!(true));
+            }
+            matches.push(item);
+        }
+        if !pinned_only {
+            for e in &entries_arr {
+                let mut item = e.clone();
+                if let Some(m) = item.as_object_mut() {
+                    m.insert("pinned".to_string(), json!(false));
+                }
+                matches.push(item);
+            }
+        }
+        if let Some(lim) = max_items {
+            if matches.len() > lim {
+                matches.truncate(lim);
+            }
+        }
+        map.insert("count".to_string(), json!(entries_arr.len()));
+        map.insert("entries".to_string(), Value::Array(entries_arr));
+        map.insert("pinned_count".to_string(), json!(pinned_arr.len()));
+        map.insert("pinned".to_string(), Value::Array(pinned_arr));
+        if !q_trimmed.is_empty() || pinned_only {
+            map.insert("query".to_string(), json!(q_trimmed));
+            map.insert("pinned_only".to_string(), json!(pinned_only));
+            map.insert("match_count".to_string(), json!(matches.len()));
+            map.insert("matches".to_string(), Value::Array(matches));
+        }
+    }
+    obj
+}
+
+async fn handle_get_backlog(
+    State(st): State<AppState>,
+    Query(q): Query<BacklogQuery>,
+) -> Json<Value> {
     let b = st.backend.clone();
-    let mut obj = tokio::task::spawn_blocking(move || b.get_backlog())
+    let raw = tokio::task::spawn_blocking(move || b.get_backlog())
         .await
-        .unwrap_or_else(|_| json!({ "count": 0, "entries": [] }));
+        .unwrap_or_else(|_| json!({ "count": 0, "entries": [], "pinned_count": 0, "pinned": [] }));
+    let mut obj = filter_backlog_snapshot(
+        raw,
+        q.q.as_deref(),
+        q.pinned_only.unwrap_or(false),
+        q.limit,
+    );
     if let Some(map) = obj.as_object_mut() {
         map.insert("ok".to_string(), json!(true));
     }
     Json(obj)
+}
+
+async fn handle_post_backlog(
+    State(st): State<AppState>,
+    Json(req): Json<BacklogActionReq>,
+) -> Response {
+    let act = req.action.trim().to_ascii_lowercase();
+    if !matches!(
+        act.as_str(),
+        "list" | "search" | "pin_latest" | "pin" | "unpin" | "clear_pins"
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "invalid backlog action (expected list|search|pin_latest|pin|unpin|clear_pins)"
+            })),
+        )
+            .into_response();
+    }
+    if act == "unpin" && req.id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "id is required for unpin" })),
+        )
+            .into_response();
+    }
+    let b = st.backend.clone();
+    if act == "list" || act == "search" {
+        let query = req.query.clone();
+        let pinned_only = req.pinned_only.unwrap_or(false);
+        let limit = req.limit;
+        let raw = tokio::task::spawn_blocking(move || b.get_backlog())
+            .await
+            .unwrap_or_else(|_| json!({ "count": 0, "entries": [], "pinned_count": 0, "pinned": [] }));
+        let mut obj = filter_backlog_snapshot(raw, query.as_deref(), pinned_only, limit);
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("ok".to_string(), json!(true));
+        }
+        return (StatusCode::OK, Json(obj)).into_response();
+    }
+    match tokio::task::spawn_blocking(move || b.on_backlog_action(req)).await {
+        Ok(Ok(mut val)) => {
+            if let Some(map) = val.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("backlog task failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_get_memos(State(st): State<AppState>) -> Json<Value> {
@@ -1320,7 +1519,7 @@ pub fn start_dual_server(
                     .route("/api/skins", get(handle_skins))
                     .route("/api/providers", get(handle_providers))
                     .route("/api/voices", get(handle_get_voices))
-                    .route("/api/backlog", get(handle_get_backlog))
+                    .route("/api/backlog", get(handle_get_backlog).post(handle_post_backlog))
                     .route("/api/memos", get(handle_get_memos).post(handle_post_memos))
                     .route("/api/calendar", get(handle_get_calendar).post(handle_post_calendar))
                     .route("/api/narrate", get(handle_get_narrate).post(handle_post_narrate))

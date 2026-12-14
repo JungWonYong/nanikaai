@@ -267,19 +267,16 @@ pub fn load_diary_history_from(dir: &Path) -> Vec<TaskDiary> {
 /// Atomically persist task diary history into `<dir>/diary_history.json`.
 pub fn save_diary_history_to(dir: &Path, history: &[TaskDiary]) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("create diary dir failed: {e}"))?;
-    let trimmed: Vec<TaskDiary> = history
+    let trimmed: Vec<&TaskDiary> = history
         .iter()
         .filter(|d| !d.tasks.is_empty())
         .take(MAX_DIARY_HISTORY)
-        .cloned()
         .collect();
     let payload = serde_json::to_string_pretty(&trimmed)
         .map_err(|e| format!("serialize diary history failed: {e}"))?;
     let dst_path = dir.join("diary_history.json");
-    if let Ok(existing) = fs::read_to_string(&dst_path) {
-        if existing == payload {
-            return Ok(());
-        }
+    if fs::read(&dst_path).ok().as_deref() == Some(payload.as_bytes()) {
+        return Ok(());
     }
     let tmp_path = dir.join("diary_history.json.tmp");
     fs::write(&tmp_path, payload).map_err(|e| format!("write diary tmp failed: {e}"))?;

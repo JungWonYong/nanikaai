@@ -12,6 +12,7 @@ pub const POMODORO_PRESETS: &[(u32, u32)] = &[(25, 5), (50, 10), (15, 3), (45, 1
 pub const POMODORO_LONG_BREAK_MINS: &[u32] = &[15, 20, 10, 30, 25];
 pub const POMODORO_LONG_BREAK_EVERY: u32 = 4;
 pub const MAX_BACKLOG_ENTRIES: usize = 30;
+pub const MAX_PINNED_BACKLOG: usize = 30;
 
 pub fn normalize_power_save_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -981,13 +982,111 @@ pub struct BacklogEntry {
     pub urls: Vec<(String, String)>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinnedBacklogEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub pinned_at: String,
+    pub sakura_text: String,
+    pub kero_text: String,
+    #[serde(default)]
+    pub urls: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BacklogSearchHit {
+    pub pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub timestamp: String,
+    pub sakura_text: String,
+    pub kero_text: String,
+    #[serde(default)]
+    pub urls: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DialogueBacklog {
     entries: VecDeque<BacklogEntry>,
+    pinned: Vec<PinnedBacklogEntry>,
+}
+
+pub fn pinned_backlog_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("pinned_backlog.json")
+}
+
+fn deterministic_pin_id(sakura: &str, kero: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in sakura.as_bytes().iter().chain(b"\x1f").chain(kero.as_bytes()) {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("pin_{hash:016x}")
+}
+
+/// Mask secret-looking lines before persisting pinned dialogue entries to disk.
+pub fn redact_backlog_text_for_persistence(raw: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(sanitize_clipboard_for_ai(trimmed), Err(ref e) if e == "secret_detected") {
+            out_lines.push("[redacted]".to_string());
+        } else {
+            out_lines.push(trimmed.chars().take(600).collect());
+        }
+    }
+    out_lines.join("\n")
 }
 
 fn sanitize_script_fragment(raw: &str) -> String {
     raw.replace('\\', "/").trim().to_string()
+}
+
+fn format_entry_plain_text(sakura: &str, kero: &str, urls: &[(String, String)]) -> Option<String> {
+    let mut parts = Vec::new();
+    if !sakura.is_empty() {
+        parts.push(sakura.to_string());
+    }
+    if !kero.is_empty() {
+        parts.push(format!("(Partner) {kero}"));
+    }
+    for (url, lbl) in urls {
+        if lbl.is_empty() || lbl == url {
+            parts.push(url.clone());
+        } else {
+            parts.push(format!("{lbl}: {url}"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn entry_matches_tokens(
+    sakura: &str,
+    kero: &str,
+    urls: &[(String, String)],
+    tokens: &[String],
+) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let mut haystack = String::with_capacity(sakura.len() + kero.len() + 32);
+    haystack.push_str(&sakura.to_lowercase());
+    haystack.push('\n');
+    haystack.push_str(&kero.to_lowercase());
+    for (u, l) in urls {
+        haystack.push('\n');
+        haystack.push_str(&u.to_lowercase());
+        haystack.push(' ');
+        haystack.push_str(&l.to_lowercase());
+    }
+    tokens.iter().all(|tok| haystack.contains(tok.as_str()))
 }
 
 impl DialogueBacklog {
@@ -997,6 +1096,214 @@ impl DialogueBacklog {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn pinned_len(&self) -> usize {
+        self.pinned.len()
+    }
+
+    pub fn pinned_entries(&self) -> &[PinnedBacklogEntry] {
+        &self.pinned
+    }
+
+    pub fn load_pins(&mut self, config_dir: &Path) {
+        let path = pinned_backlog_path(config_dir);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(mut loaded) = serde_json::from_str::<Vec<PinnedBacklogEntry>>(&raw) else {
+            return;
+        };
+        loaded.retain(|e| {
+            !e.id.trim().is_empty()
+                && (!e.sakura_text.trim().is_empty() || !e.kero_text.trim().is_empty())
+        });
+        if loaded.len() > MAX_PINNED_BACKLOG {
+            loaded.truncate(MAX_PINNED_BACKLOG);
+        }
+        self.pinned = loaded;
+    }
+
+    pub fn save_pins(&self, config_dir: &Path) -> Result<(), String> {
+        fs::create_dir_all(config_dir).map_err(|e| format!("create config dir: {e}"))?;
+        let path = pinned_backlog_path(config_dir);
+        let serialized =
+            serde_json::to_string_pretty(&self.pinned).map_err(|e| format!("serialize pins: {e}"))?;
+        if fs::read(&path).ok().as_deref() == Some(serialized.as_bytes()) {
+            return Ok(());
+        }
+        let tmp = config_dir.join("pinned_backlog.json.tmp");
+        fs::write(&tmp, serialized.as_bytes()).map_err(|e| format!("write pins tmp: {e}"))?;
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            if let Err(e) = fs::rename(&tmp, &path) {
+                let _ = fs::write(&path, serialized.as_bytes());
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("rename pins file: {e}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pin_latest(
+        &mut self,
+        pinned_at: String,
+        config_dir: Option<&Path>,
+    ) -> Result<PinnedBacklogEntry, String> {
+        self.pin_entry(Some(0), None, pinned_at, config_dir)
+    }
+
+    pub fn pin_entry(
+        &mut self,
+        index_newest_first: Option<usize>,
+        custom_text: Option<&str>,
+        pinned_at: String,
+        config_dir: Option<&Path>,
+    ) -> Result<PinnedBacklogEntry, String> {
+        let (timestamp, raw_sak, raw_ker, urls) = if let Some(txt) = custom_text.map(str::trim).filter(|s| !s.is_empty()) {
+            (
+                pinned_at.clone(),
+                txt.to_string(),
+                String::new(),
+                Vec::new(),
+            )
+        } else {
+            let idx = index_newest_first.unwrap_or(0);
+            let Some(entry) = self.entries.iter().rev().nth(idx) else {
+                return Err("no backlog entry available to pin".to_string());
+            };
+            (
+                entry.timestamp.clone(),
+                entry.sakura_text.clone(),
+                entry.kero_text.clone(),
+                entry.urls.clone(),
+            )
+        };
+
+        let sak_safe = redact_backlog_text_for_persistence(&raw_sak);
+        let ker_safe = redact_backlog_text_for_persistence(&raw_ker);
+        if sak_safe.is_empty() && ker_safe.is_empty() {
+            return Err("backlog entry text is empty".to_string());
+        }
+        let safe_urls: Vec<(String, String)> = urls
+            .into_iter()
+            .filter(|(u, _)| {
+                !matches!(sanitize_clipboard_for_ai(u), Err(ref e) if e == "secret_detected")
+            })
+            .take(8)
+            .collect();
+
+        let id = deterministic_pin_id(&sak_safe, &ker_safe);
+        let pin = PinnedBacklogEntry {
+            id: id.clone(),
+            timestamp,
+            pinned_at,
+            sakura_text: sak_safe,
+            kero_text: ker_safe,
+            urls: safe_urls,
+        };
+        self.pinned.retain(|p| p.id != id);
+        self.pinned.insert(0, pin.clone());
+        if self.pinned.len() > MAX_PINNED_BACKLOG {
+            self.pinned.truncate(MAX_PINNED_BACKLOG);
+        }
+        if let Some(dir) = config_dir {
+            self.save_pins(dir)?;
+        }
+        Ok(pin)
+    }
+
+    pub fn unpin(&mut self, id: &str, config_dir: Option<&Path>) -> bool {
+        let target = id.trim();
+        let before = self.pinned.len();
+        self.pinned.retain(|p| p.id != target);
+        let removed = self.pinned.len() < before;
+        if removed {
+            if let Some(dir) = config_dir {
+                let _ = self.save_pins(dir);
+            }
+        }
+        removed
+    }
+
+    pub fn clear_pins(&mut self, config_dir: Option<&Path>) -> usize {
+        let removed = self.pinned.len();
+        if removed > 0 {
+            self.pinned.clear();
+            if let Some(dir) = config_dir {
+                let _ = self.save_pins(dir);
+            }
+        }
+        removed
+    }
+
+    pub fn pin_plain_text(&self, id: &str) -> Option<String> {
+        let p = self.pinned.iter().find(|e| e.id == id.trim())?;
+        format_entry_plain_text(&p.sakura_text, &p.kero_text, &p.urls)
+    }
+
+    pub fn search(&self, query: &str, pinned_only: bool, limit: usize) -> Vec<BacklogSearchHit> {
+        let max_hits = limit.clamp(1, MAX_BACKLOG_ENTRIES + MAX_PINNED_BACKLOG);
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut hits: Vec<BacklogSearchHit> = Vec::new();
+        let mut seen_ids: Vec<String> = Vec::new();
+
+        for p in &self.pinned {
+            if entry_matches_tokens(&p.sakura_text, &p.kero_text, &p.urls, &tokens) {
+                seen_ids.push(p.id.clone());
+                hits.push(BacklogSearchHit {
+                    pinned: true,
+                    id: Some(p.id.clone()),
+                    timestamp: p.timestamp.clone(),
+                    sakura_text: p.sakura_text.clone(),
+                    kero_text: p.kero_text.clone(),
+                    urls: p.urls.clone(),
+                });
+                if hits.len() >= max_hits {
+                    return hits;
+                }
+            }
+        }
+        if pinned_only {
+            return hits;
+        }
+        for e in self.entries.iter().rev() {
+            if entry_matches_tokens(&e.sakura_text, &e.kero_text, &e.urls, &tokens) {
+                let cand_id = deterministic_pin_id(
+                    &redact_backlog_text_for_persistence(&e.sakura_text),
+                    &redact_backlog_text_for_persistence(&e.kero_text),
+                );
+                if seen_ids.iter().any(|s| s == &cand_id) {
+                    continue;
+                }
+                hits.push(BacklogSearchHit {
+                    pinned: false,
+                    id: None,
+                    timestamp: e.timestamp.clone(),
+                    sakura_text: e.sakura_text.clone(),
+                    kero_text: e.kero_text.clone(),
+                    urls: e.urls.clone(),
+                });
+                if hits.len() >= max_hits {
+                    break;
+                }
+            }
+        }
+        hits
+    }
+
+    pub fn snapshot_json(&self) -> Value {
+        let entries = self.entries_newest_first();
+        json!({
+            "count": entries.len(),
+            "entries": entries,
+            "pinned_count": self.pinned.len(),
+            "pinned": self.pinned,
+        })
     }
 
     pub fn push_from_actions(&mut self, actions: &[DialogueAction], timestamp: String) {
@@ -1068,25 +1375,7 @@ impl DialogueBacklog {
 
     pub fn latest_plain_text(&self) -> Option<String> {
         let last = self.entries.back()?;
-        let mut parts = Vec::new();
-        if !last.sakura_text.is_empty() {
-            parts.push(last.sakura_text.clone());
-        }
-        if !last.kero_text.is_empty() {
-            parts.push(format!("(Partner) {}", last.kero_text));
-        }
-        for (url, lbl) in &last.urls {
-            if lbl.is_empty() || lbl == url {
-                parts.push(url.clone());
-            } else {
-                parts.push(format!("{lbl}: {url}"));
-            }
-        }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("\n"))
-        }
+        format_entry_plain_text(&last.sakura_text, &last.kero_text, &last.urls)
     }
 
     pub fn entries_newest_first(&self) -> Vec<BacklogEntry> {
@@ -1138,7 +1427,97 @@ impl DialogueBacklog {
                 body.push_str(&format!("\\n  \\_a[{url}]{safe_lbl}\\_a"));
             }
         }
-        body.push_str(&format!("\\n\\q[{copy_lbl},__copy_last_reply__]\\_q\\e"));
+        let pin_lbl = match lang {
+            UiLang::Ja => "📌 最新回答をピン留め",
+            UiLang::Ko => "📌 최신 응답 핀 고정",
+            UiLang::En => "📌 Pin Latest Reply",
+        };
+        body.push_str(&format!(
+            "\\n\\q[{copy_lbl},__copy_last_reply__] \\q[{pin_lbl},__pin_last_reply__]"
+        ));
+        if !self.pinned.is_empty() {
+            let pins_lbl = match lang {
+                UiLang::Ja => format!("⭐ ピン一覧 ({})", self.pinned.len()),
+                UiLang::Ko => format!("⭐ 핀 목록 ({})", self.pinned.len()),
+                UiLang::En => format!("⭐ Pinned ({})", self.pinned.len()),
+            };
+            body.push_str(&format!("\\n\\q[{pins_lbl},__show_pinned_backlog__]"));
+        }
+        body.push_str("\\_q\\e");
+        body
+    }
+
+    pub fn format_pinned_script(&self, limit: usize, lang: UiLang) -> String {
+        if self.pinned.is_empty() || limit == 0 {
+            let back_lbl = match lang {
+                UiLang::Ja => "📜 発話バックログへ戻る",
+                UiLang::Ko => "📜 발화 백로그로 돌아가기",
+                UiLang::En => "📜 Back to Backlog",
+            };
+            return match lang {
+                UiLang::Ja => format!(
+                    "\\_q\\0\\s[0]⭐ ピン留めされた発話はまだないよ。\\nバックログから「📌 最新回答をピン留め」で残せるよ！\\n\\q[{back_lbl},__show_backlog__]\\_q\\e"
+                ),
+                UiLang::Ko => format!(
+                    "\\_q\\0\\s[0]⭐ 고정된 즐겨찾기 발화가 아직 없어요.\\n백로그에서 \"📌 최신 응답 핀 고정\"으로 영구 보관해 보세요!\\n\\q[{back_lbl},__show_backlog__]\\_q\\e"
+                ),
+                UiLang::En => format!(
+                    "\\_q\\0\\s[0]⭐ No pinned replies yet.\\nUse \"📌 Pin Latest Reply\" from the backlog to keep favorites across restarts!\\n\\q[{back_lbl},__show_backlog__]\\_q\\e"
+                ),
+            };
+        }
+
+        let header = match lang {
+            UiLang::Ja => format!("⭐ ピン留め発話 ({}件)", self.pinned.len()),
+            UiLang::Ko => format!("⭐ 핀 고정 발화 ({}건)", self.pinned.len()),
+            UiLang::En => format!("⭐ Pinned Replies ({})", self.pinned.len()),
+        };
+        let partner_prefix = match lang {
+            UiLang::Ja => "相棒",
+            UiLang::Ko => "파트너",
+            UiLang::En => "Partner",
+        };
+        let copy_btn = match lang {
+            UiLang::Ja => "📋 コピー",
+            UiLang::Ko => "📋 복사",
+            UiLang::En => "📋 Copy",
+        };
+        let unpin_btn = match lang {
+            UiLang::Ja => "🗑 解除",
+            UiLang::Ko => "🗑 해제",
+            UiLang::En => "🗑 Unpin",
+        };
+        let back_lbl = match lang {
+            UiLang::Ja => "📜 発話バックログへ戻る",
+            UiLang::Ko => "📜 발화 백로그로 돌아가기",
+            UiLang::En => "📜 Back to Backlog",
+        };
+
+        let mut body = format!("\\_q\\0\\s[0]{header}\\n");
+        for p in self.pinned.iter().take(limit) {
+            let short_ts: String = p.timestamp.chars().take(5).collect();
+            body.push_str(&format!("\\n★ [{short_ts}] "));
+            if !p.sakura_text.is_empty() {
+                body.push_str(&sanitize_script_fragment(&p.sakura_text));
+            }
+            if !p.kero_text.is_empty() {
+                let k = sanitize_script_fragment(&p.kero_text);
+                if !p.sakura_text.is_empty() {
+                    body.push_str(&format!("\\n  ({partner_prefix}) {k}"));
+                } else {
+                    body.push_str(&format!("({partner_prefix}) {k}"));
+                }
+            }
+            for (url, lbl) in &p.urls {
+                let safe_lbl = sanitize_script_fragment(if lbl.is_empty() { url } else { lbl });
+                body.push_str(&format!("\\n  \\_a[{url}]{safe_lbl}\\_a"));
+            }
+            body.push_str(&format!(
+                "\\n  \\q[{copy_btn},__copy_pin_{id}__] \\q[{unpin_btn},__unpin_backlog_{id}__]",
+                id = p.id
+            ));
+        }
+        body.push_str(&format!("\\n\\q[{back_lbl},__show_backlog__]\\_q\\e"));
         body
     }
 }
@@ -1224,10 +1603,8 @@ impl MemoStore {
     fn save(&self, items: &[MemoItem]) -> Result<(), String> {
         let body = serde_json::to_string_pretty(items)
             .map_err(|e| format!("memo serialize error: {e}"))?;
-        if let Ok(existing) = std::fs::read_to_string(&self.file_path) {
-            if existing == body {
-                return Ok(());
-            }
+        if std::fs::read(&self.file_path).ok().as_deref() == Some(body.as_bytes()) {
+            return Ok(());
         }
         if let Some(parent) = self.file_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("memo dir error: {e}"))?;
@@ -2040,5 +2417,68 @@ mod tests {
             sanitize_clipboard_for_ai(&fake_pat).unwrap_err(),
             "secret_detected"
         );
+    }
+
+    #[test]
+    fn dialogue_backlog_pins_persistence_redaction_and_search() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nanikaai_pin_backlog_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut bl = DialogueBacklog::default();
+        let secret_token = format!("{}{}", "ghp_", "9876543210abcdef");
+        let script1 = format!(
+            "\\0\\s[0]Rust borrow checker memo\\n{secret_token}\\1\\s[10]Saved locally!\\e"
+        );
+        bl.push_from_actions(&parse_dialogue(&script1), "09:15".to_string());
+        bl.push_from_actions(
+            &parse_dialogue("\\0\\s[0]오늘 회의 요약: 배포 일정 확정\\e"),
+            "09:20".to_string(),
+        );
+
+        let pin_latest = bl
+            .pin_latest("2026-12-15T01:05:00+09:00".to_string(), Some(&tmp))
+            .expect("pin latest");
+        assert!(pin_latest.id.starts_with("pin_"));
+        assert!(pin_latest.sakura_text.contains("배포 일정 확정"));
+
+        // Pin older entry containing a secret line -> secret must be redacted on disk!
+        let pin_old = bl
+            .pin_entry(Some(1), None, "2026-12-15T01:06:00+09:00".to_string(), Some(&tmp))
+            .expect("pin index 1");
+        assert!(!pin_old.sakura_text.contains(&secret_token));
+        assert!(pin_old.sakura_text.contains("[redacted]"));
+        assert_eq!(bl.pinned_len(), 2);
+
+        // Reload in a fresh DialogueBacklog instance (simulates app restart)
+        let mut reloaded = DialogueBacklog::default();
+        reloaded.load_pins(&tmp);
+        assert_eq!(reloaded.pinned_len(), 2);
+
+        // Multilingual keyword search
+        let hits_ko = reloaded.search("회의 배포", true, 10);
+        assert_eq!(hits_ko.len(), 1);
+        assert!(hits_ko[0].pinned);
+        let hits_en = reloaded.search("borrow", false, 10);
+        assert_eq!(hits_en.len(), 1);
+        assert!(hits_en[0].sakura_text.contains("Rust borrow checker"));
+
+        // Balloon replay & pinned script formatting
+        let replay = bl.format_replay_script(5, UiLang::Ko);
+        assert!(replay.contains("__pin_last_reply__"));
+        assert!(replay.contains("__show_pinned_backlog__"));
+        let pinned_ui = reloaded.format_pinned_script(5, UiLang::Ja);
+        assert!(pinned_ui.contains(&format!("__copy_pin_{}__", pin_latest.id)));
+        assert!(pinned_ui.contains(&format!("__unpin_backlog_{}__", pin_latest.id)));
+
+        // Unpin & verify persisted
+        assert!(reloaded.unpin(&pin_old.id, Some(&tmp)));
+        assert_eq!(reloaded.pinned_len(), 1);
+        let mut reloaded2 = DialogueBacklog::default();
+        reloaded2.load_pins(&tmp);
+        assert_eq!(reloaded2.pinned_len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

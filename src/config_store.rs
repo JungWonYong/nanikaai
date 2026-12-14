@@ -887,10 +887,8 @@ impl ConfigStore {
 
     fn save_to_path(file_path: &Path, cfg: &AgentConfig) {
         if let Ok(json) = serde_json::to_string_pretty(cfg) {
-            if let Ok(existing) = fs::read_to_string(file_path) {
-                if existing == json {
-                    return;
-                }
+            if fs::read(file_path).ok().as_deref() == Some(json.as_bytes()) {
+                return;
             }
             if let Some(parent) = file_path.parent() {
                 let _ = fs::create_dir_all(parent);
