@@ -139,6 +139,81 @@ pub trait ServerBackend: Send + Sync + 'static {
     fn on_briefing_action(&self, _req: BriefingActionReq) -> Result<Value, String> {
         Err("morning briefing not supported".to_string())
     }
+    fn get_ambient(&self) -> Value {
+        crate::ambient_sound::ambient_status_json()
+    }
+    fn on_ambient_action(&self, req: AmbientActionReq) -> Result<Value, String> {
+        let act = req.action.trim().to_ascii_lowercase();
+        match act.as_str() {
+            "" | "status" => Ok(crate::ambient_sound::ambient_status_json()),
+            "start" | "play" => {
+                let _ = crate::ambient_sound::start_ambient_sound(
+                    req.preset.as_deref(),
+                    req.volume,
+                    req.sync_pomodoro,
+                    req.dry_run,
+                )?;
+                Ok(crate::ambient_sound::ambient_status_json())
+            }
+            "stop" => {
+                let _ = crate::ambient_sound::stop_ambient_sound();
+                Ok(crate::ambient_sound::ambient_status_json())
+            }
+            "toggle" => {
+                let st = crate::ambient_sound::current_ambient_status();
+                if st.playing {
+                    let _ = crate::ambient_sound::stop_ambient_sound();
+                } else {
+                    let _ = crate::ambient_sound::start_ambient_sound(
+                        req.preset.as_deref(),
+                        req.volume,
+                        req.sync_pomodoro,
+                        req.dry_run,
+                    )?;
+                }
+                Ok(crate::ambient_sound::ambient_status_json())
+            }
+            "set_preset" | "set_volume" | "configure" => {
+                if let Some(ref p) = req.preset {
+                    if !crate::ambient_sound::is_valid_ambient_preset(p) {
+                        return Err(format!(
+                            "Invalid ambient preset '{p}' (expected rain|fireplace|brown_noise|lofi_drone)"
+                        ));
+                    }
+                }
+                if let Some(v) = req.volume {
+                    if !v.is_finite()
+                        || !(crate::ambient_sound::MIN_AMBIENT_VOLUME
+                            ..=crate::ambient_sound::MAX_AMBIENT_VOLUME)
+                            .contains(&v)
+                    {
+                        return Err(format!(
+                            "Invalid ambient volume: must be within {}..={}",
+                            crate::ambient_sound::MIN_AMBIENT_VOLUME,
+                            crate::ambient_sound::MAX_AMBIENT_VOLUME
+                        ));
+                    }
+                }
+                let prev = crate::ambient_sound::current_ambient_status();
+                let next_p = req.preset.as_deref().unwrap_or(&prev.preset);
+                let next_v = req.volume.unwrap_or(prev.volume);
+                let next_s = req.sync_pomodoro.unwrap_or(prev.sync_pomodoro);
+                crate::ambient_sound::sync_ambient_preferences(next_p, next_v, next_s);
+                if prev.playing {
+                    let _ = crate::ambient_sound::start_ambient_sound(
+                        Some(next_p),
+                        Some(next_v),
+                        Some(next_s),
+                        req.dry_run || prev.dry_run,
+                    )?;
+                }
+                Ok(crate::ambient_sound::ambient_status_json())
+            }
+            other => Err(format!(
+                "Invalid ambient action '{other}' (expected status|start|stop|toggle|set_preset|set_volume|configure)"
+            )),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -146,6 +221,20 @@ struct AppState {
     backend: Arc<dyn ServerBackend>,
     http_port: u16,
     tcp_port: u16,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct AmbientActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub volume: Option<f32>,
+    #[serde(default)]
+    pub sync_pomodoro: Option<bool>,
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -381,6 +470,9 @@ pub struct SettingsPatchReq {
     pub hourly_chime: Option<bool>,
     pub morning_briefing_enabled: Option<bool>,
     pub morning_briefing_hour: Option<u8>,
+    pub ambient_sound_preset: Option<String>,
+    pub ambient_sound_volume: Option<f32>,
+    pub ambient_sync_pomodoro: Option<bool>,
     pub auto_talk_interval_sec: Option<u64>,
     pub interest_news_weight: Option<f32>,
     pub interests: Option<Vec<String>>,
@@ -515,6 +607,26 @@ pub fn validate_settings_patch(req: &SettingsPatchReq) -> Result<(), String> {
                 "Invalid morning_briefing_hour: must be within {}..={}",
                 crate::morning_briefing::MIN_BRIEFING_HOUR,
                 crate::morning_briefing::MAX_BRIEFING_HOUR
+            ));
+        }
+    }
+    if let Some(ref p) = req.ambient_sound_preset {
+        if !crate::ambient_sound::is_valid_ambient_preset(p) {
+            return Err(format!(
+                "Invalid ambient_sound_preset '{p}': expected rain|fireplace|brown_noise|lofi_drone"
+            ));
+        }
+    }
+    if let Some(v) = req.ambient_sound_volume {
+        if !v.is_finite()
+            || !(crate::ambient_sound::MIN_AMBIENT_VOLUME
+                ..=crate::ambient_sound::MAX_AMBIENT_VOLUME)
+                .contains(&v)
+        {
+            return Err(format!(
+                "Invalid ambient_sound_volume: must be finite and within {}..={}",
+                crate::ambient_sound::MIN_AMBIENT_VOLUME,
+                crate::ambient_sound::MAX_AMBIENT_VOLUME
             ));
         }
     }
@@ -1229,6 +1341,40 @@ async fn handle_post_briefing(
     }
 }
 
+async fn handle_get_ambient(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_ambient())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_ambient(
+    State(st): State<AppState>,
+    Json(req): Json<AmbientActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_ambient_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -1532,6 +1678,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/briefing",
                         get(handle_get_briefing).post(handle_post_briefing),
+                    )
+                    .route(
+                        "/api/ambient",
+                        get(handle_get_ambient).post(handle_post_ambient),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

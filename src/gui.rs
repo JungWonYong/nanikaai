@@ -3176,6 +3176,7 @@ enum MenuCommand {
     AskClipboard,
     QuickCaptureClipboard,
     ShowMorningBriefing,
+    ShowAmbientMixer,
     ShowQuickMemos,
     ShowCalendarAgenda,
     ResetDefaultSkin,
@@ -4664,6 +4665,102 @@ impl ServerBackend for GuiServerBackend {
             )),
         }
     }
+
+    fn on_ambient_action(
+        &self,
+        mut req: crate::sstp_server::AmbientActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let act = req.action.trim().to_ascii_lowercase();
+        let force_dry = req.dry_run;
+        req.dry_run = force_dry;
+        if let Some(ref p) = req.preset {
+            if !crate::ambient_sound::is_valid_ambient_preset(p) {
+                return Err(format!(
+                    "Invalid ambient preset '{p}' (expected rain|fireplace|brown_noise|lofi_drone)"
+                ));
+            }
+        }
+        if let Some(v) = req.volume {
+            if !v.is_finite()
+                || !(crate::ambient_sound::MIN_AMBIENT_VOLUME
+                    ..=crate::ambient_sound::MAX_AMBIENT_VOLUME)
+                    .contains(&v)
+            {
+                return Err(format!(
+                    "Invalid ambient volume: must be within {}..={}",
+                    crate::ambient_sound::MIN_AMBIENT_VOLUME,
+                    crate::ambient_sound::MAX_AMBIENT_VOLUME
+                ));
+            }
+        }
+        if !force_dry
+            && (req.preset.is_some() || req.volume.is_some() || req.sync_pomodoro.is_some())
+        {
+            self.config_store.update(ConfigPatch {
+                ambient_sound_preset: req.preset.clone(),
+                ambient_sound_volume: req.volume,
+                ambient_sync_pomodoro: req.sync_pomodoro,
+                ..Default::default()
+            });
+        }
+        let eff_preset = req.preset.as_deref().unwrap_or(&cfg.ambient_sound_preset);
+        let eff_vol = req.volume.unwrap_or(cfg.ambient_sound_volume);
+        let eff_sync = req.sync_pomodoro.unwrap_or(cfg.ambient_sync_pomodoro);
+        crate::ambient_sound::sync_ambient_preferences(eff_preset, eff_vol, eff_sync);
+        match act.as_str() {
+            "" | "status" => Ok(crate::ambient_sound::ambient_status_json()),
+            "start" | "play" => {
+                if cfg.quiet_mode {
+                    let _ = crate::ambient_sound::stop_ambient_sound();
+                    let mut val = crate::ambient_sound::ambient_status_json();
+                    if let Some(m) = val.as_object_mut() {
+                        m.insert("suppressed_by_quiet_mode".to_string(), json!(true));
+                    }
+                    return Ok(val);
+                }
+                let _ = crate::ambient_sound::start_ambient_sound(
+                    Some(eff_preset),
+                    Some(eff_vol),
+                    Some(eff_sync),
+                    force_dry,
+                )?;
+                Ok(crate::ambient_sound::ambient_status_json())
+            }
+            "stop" => {
+                let _ = crate::ambient_sound::stop_ambient_sound();
+                Ok(crate::ambient_sound::ambient_status_json())
+            }
+            "toggle" => {
+                if crate::ambient_sound::current_ambient_status().playing {
+                    let _ = crate::ambient_sound::stop_ambient_sound();
+                } else if !cfg.quiet_mode {
+                    let _ = crate::ambient_sound::start_ambient_sound(
+                        Some(eff_preset),
+                        Some(eff_vol),
+                        Some(eff_sync),
+                        force_dry,
+                    )?;
+                }
+                Ok(crate::ambient_sound::ambient_status_json())
+            }
+            "set_preset" | "set_volume" | "configure" => {
+                let cur = crate::ambient_sound::current_ambient_status();
+                if cur.playing && !cfg.quiet_mode {
+                    let _ = crate::ambient_sound::start_ambient_sound(
+                        Some(eff_preset),
+                        Some(eff_vol),
+                        Some(eff_sync),
+                        force_dry || cur.dry_run,
+                    )?;
+                }
+                Ok(crate::ambient_sound::ambient_status_json())
+            }
+            other => Err(format!(
+                "Invalid ambient action '{other}' (expected status|start|stop|toggle|set_preset|set_volume|configure)"
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -5282,6 +5379,18 @@ impl AppRuntime {
             map.insert(
                 "morning_briefing_hour".to_string(),
                 json!(cfg.morning_briefing_hour),
+            );
+            map.insert(
+                "ambient_sound_preset".to_string(),
+                json!(cfg.ambient_sound_preset),
+            );
+            map.insert(
+                "ambient_sound_volume".to_string(),
+                json!(cfg.ambient_sound_volume),
+            );
+            map.insert(
+                "ambient_sync_pomodoro".to_string(),
+                json!(cfg.ambient_sync_pomodoro),
             );
             map.insert("voice_speed".to_string(), json!(cfg.voice_speed));
             map.insert("voice_intonation".to_string(), json!(cfg.voice_intonation));
@@ -6418,6 +6527,49 @@ impl AppRuntime {
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
     }
 
+    fn show_ambient_mixer_in_balloon(&mut self) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let cfg = self.config_store.get();
+        crate::ambient_sound::sync_ambient_preferences(
+            &cfg.ambient_sound_preset,
+            cfg.ambient_sound_volume,
+            cfg.ambient_sync_pomodoro,
+        );
+        let st = crate::ambient_sound::current_ambient_status();
+        let script =
+            crate::ambient_sound::build_ambient_balloon_script(&st, self.effective_ui_lang());
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn sync_ambient_with_pomodoro(&self) {
+        let cfg = self.config_store.get();
+        let st = crate::ambient_sound::current_ambient_status();
+        let in_focus = self.pomodoro.phase == crate::accessory_utils::PomodoroPhase::Focus
+            && !self.pomodoro.paused;
+        if let Some(should_play) = crate::ambient_sound::decide_pomodoro_ambient_action(
+            cfg.ambient_sync_pomodoro,
+            cfg.quiet_mode,
+            in_focus,
+            st.playing,
+        ) {
+            if should_play {
+                let _ = crate::ambient_sound::start_ambient_sound(
+                    Some(&cfg.ambient_sound_preset),
+                    Some(cfg.ambient_sound_volume),
+                    Some(cfg.ambient_sync_pomodoro),
+                    self.smoke_mode,
+                );
+            } else {
+                let _ = crate::ambient_sound::stop_ambient_sound();
+            }
+        }
+    }
+
     fn apply_pomodoro_action(&mut self, action: &str) {
         match action.trim().to_ascii_lowercase().as_str() {
             "start" => self.pomodoro.start_focus(),
@@ -6451,6 +6603,7 @@ impl AppRuntime {
             _ => self.pomodoro.toggle_start_pause(),
         }
         self.sync_pomodoro_pose();
+        self.sync_ambient_with_pomodoro();
         let lbl = self.pomodoro.format_button_label(self.effective_ui_lang());
         self.apply_status_feedback(lbl);
     }
@@ -7416,6 +7569,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowMorningBriefing,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_ambient_sound.to_string(),
+                cmd: MenuCommand::ShowAmbientMixer,
+            });
+            rows.push(MenuRow {
                 label: format!("  {}", ui_s.menu_show_backlog),
                 cmd: MenuCommand::ShowBacklog,
             });
@@ -7869,6 +8026,11 @@ impl AppRuntime {
             ui_s.menu_morning_briefing.trim(),
             MenuCommand::ShowMorningBriefing,
         );
+        add_item(
+            &view_sub,
+            ui_s.menu_ambient_sound.trim(),
+            MenuCommand::ShowAmbientMixer,
+        );
         add_item(&view_sub, ui_s.menu_show_backlog, MenuCommand::ShowBacklog);
         add_item(&view_sub, ui_s.menu_copy_last, MenuCommand::CopyLastReply);
         add_item(&view_sub, ui_s.menu_next_monitor, MenuCommand::MoveNextMonitor);
@@ -8310,6 +8472,9 @@ impl AppRuntime {
             }
             MenuCommand::ShowMorningBriefing => {
                 self.show_morning_briefing();
+            }
+            MenuCommand::ShowAmbientMixer => {
+                self.show_ambient_mixer_in_balloon();
             }
             MenuCommand::ShowQuickMemos => {
                 self.show_quick_memos_in_balloon();
@@ -8859,6 +9024,7 @@ impl AppRuntime {
 
     fn begin_graceful_quit(&mut self, event_loop: &ActiveEventLoop) {
         crate::narrator::stop_narration();
+        let _ = crate::ambient_sound::stop_ambient_sound();
         if self.smoke_mode || self.closing_at.is_some() {
             crate::companion_extras::stop_managed_tts_engine();
             crate::companion_extras::stop_managed_ollama_engine();
@@ -9909,6 +10075,84 @@ impl AppRuntime {
                             self.show_pinned_backlog_in_balloon();
                         } else if cid == "__copy_morning_briefing__" {
                             self.copy_morning_briefing_to_clipboard();
+                        } else if let Some(preset_id) = cid
+                            .strip_prefix("__ambient_preset_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let cfg = self.config_store.update(ConfigPatch {
+                                ambient_sound_preset: Some(preset_id.to_string()),
+                                ..Default::default()
+                            });
+                            if !cfg.quiet_mode {
+                                let _ = crate::ambient_sound::start_ambient_sound(
+                                    Some(&cfg.ambient_sound_preset),
+                                    Some(cfg.ambient_sound_volume),
+                                    Some(cfg.ambient_sync_pomodoro),
+                                    self.smoke_mode,
+                                );
+                            }
+                            self.show_ambient_mixer_in_balloon();
+                        } else if cid == "__ambient_start__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let cfg = self.config_store.get();
+                            if !cfg.quiet_mode {
+                                let _ = crate::ambient_sound::start_ambient_sound(
+                                    Some(&cfg.ambient_sound_preset),
+                                    Some(cfg.ambient_sound_volume),
+                                    Some(cfg.ambient_sync_pomodoro),
+                                    self.smoke_mode,
+                                );
+                            }
+                            self.show_ambient_mixer_in_balloon();
+                        } else if cid == "__ambient_stop__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let _ = crate::ambient_sound::stop_ambient_sound();
+                            self.show_ambient_mixer_in_balloon();
+                        } else if cid == "__ambient_vol_up__" || cid == "__ambient_vol_down__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let cur = self.config_store.get();
+                            let delta = if cid == "__ambient_vol_up__" { 0.15 } else { -0.15 };
+                            let next_vol = crate::ambient_sound::clamp_ambient_volume(
+                                cur.ambient_sound_volume + delta,
+                            );
+                            let cfg = self.config_store.update(ConfigPatch {
+                                ambient_sound_volume: Some(next_vol),
+                                ..Default::default()
+                            });
+                            crate::ambient_sound::sync_ambient_preferences(
+                                &cfg.ambient_sound_preset,
+                                cfg.ambient_sound_volume,
+                                cfg.ambient_sync_pomodoro,
+                            );
+                            if crate::ambient_sound::current_ambient_status().playing && !cfg.quiet_mode {
+                                let _ = crate::ambient_sound::start_ambient_sound(
+                                    Some(&cfg.ambient_sound_preset),
+                                    Some(cfg.ambient_sound_volume),
+                                    Some(cfg.ambient_sync_pomodoro),
+                                    self.smoke_mode,
+                                );
+                            }
+                            self.show_ambient_mixer_in_balloon();
+                        } else if cid == "__ambient_toggle_sync__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let cur = self.config_store.get();
+                            let cfg = self.config_store.update(ConfigPatch {
+                                ambient_sync_pomodoro: Some(!cur.ambient_sync_pomodoro),
+                                ..Default::default()
+                            });
+                            crate::ambient_sound::sync_ambient_preferences(
+                                &cfg.ambient_sound_preset,
+                                cfg.ambient_sound_volume,
+                                cfg.ambient_sync_pomodoro,
+                            );
+                            self.sync_ambient_with_pomodoro();
+                            self.show_ambient_mixer_in_balloon();
                         } else if cid == "__pomo_start__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -12507,6 +12751,9 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                     hourly_chime: req.hourly_chime,
                     morning_briefing_enabled: req.morning_briefing_enabled,
                     morning_briefing_hour: req.morning_briefing_hour,
+                    ambient_sound_preset: req.ambient_sound_preset,
+                    ambient_sound_volume: req.ambient_sound_volume,
+                    ambient_sync_pomodoro: req.ambient_sync_pomodoro,
                     voice_speed: req.voice_speed,
                     voice_intonation: req.voice_intonation,
                     auto_talk_interval_sec: req.auto_talk_interval_sec,
@@ -12525,6 +12772,14 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                     ..Default::default()
                 });
                 self.pomodoro.set_preset(updated_cfg.pomodoro_preset_idx);
+                crate::ambient_sound::sync_ambient_preferences(
+                    &updated_cfg.ambient_sound_preset,
+                    updated_cfg.ambient_sound_volume,
+                    updated_cfg.ambient_sync_pomodoro,
+                );
+                if updated_cfg.quiet_mode {
+                    let _ = crate::ambient_sound::stop_ambient_sound();
+                }
                 if let Some(ref act) = req.pomodoro_action {
                     self.apply_pomodoro_action(act);
                 }
@@ -13330,6 +13585,7 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
 
     crate::companion_extras::stop_managed_tts_engine();
     crate::companion_extras::stop_managed_ollama_engine();
+    let _ = crate::ambient_sound::stop_ambient_sound();
 
     if smoke_test && !*smoke_passed.lock().expect("smoke mutex poisoned") {
         return Err("스모크 테스트가 통과되지 않았습니다.".to_string());

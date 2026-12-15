@@ -238,6 +238,12 @@ fn default_calendar_briefing_mins() -> u32 {
 fn default_morning_briefing_hour() -> u8 {
     crate::morning_briefing::DEFAULT_BRIEFING_HOUR
 }
+fn default_ambient_sound_preset() -> String {
+    crate::ambient_sound::AmbientPreset::Rain.id().to_string()
+}
+fn default_ambient_sound_volume() -> f32 {
+    crate::ambient_sound::DEFAULT_AMBIENT_VOLUME
+}
 
 pub fn clamp_pomodoro_preset_idx(v: usize) -> usize {
     v.min(crate::accessory_utils::POMODORO_PRESETS.len().saturating_sub(1))
@@ -572,6 +578,12 @@ pub struct AgentConfig {
     pub morning_briefing_enabled: bool,
     #[serde(default = "default_morning_briefing_hour")]
     pub morning_briefing_hour: u8,
+    #[serde(default = "default_ambient_sound_preset")]
+    pub ambient_sound_preset: String,
+    #[serde(default = "default_ambient_sound_volume")]
+    pub ambient_sound_volume: f32,
+    #[serde(default)]
+    pub ambient_sync_pomodoro: bool,
     #[serde(default = "default_true")]
     pub macos_accept_first_mouse: bool,
     #[serde(default)]
@@ -659,6 +671,9 @@ impl Default for AgentConfig {
             calendar_briefing_interval_mins: default_calendar_briefing_mins(),
             morning_briefing_enabled: false,
             morning_briefing_hour: default_morning_briefing_hour(),
+            ambient_sound_preset: default_ambient_sound_preset(),
+            ambient_sound_volume: default_ambient_sound_volume(),
+            ambient_sync_pomodoro: false,
             macos_accept_first_mouse: true,
             macos_window_shadow: false,
             macos_show_in_dock: false,
@@ -731,6 +746,9 @@ pub struct ConfigPatch {
     pub calendar_briefing_interval_mins: Option<u32>,
     pub morning_briefing_enabled: Option<bool>,
     pub morning_briefing_hour: Option<u8>,
+    pub ambient_sound_preset: Option<String>,
+    pub ambient_sound_volume: Option<f32>,
+    pub ambient_sync_pomodoro: Option<bool>,
     pub knowledge_folders: Option<Vec<String>>,
     pub macos_accept_first_mouse: Option<bool>,
     pub macos_window_shadow: Option<bool>,
@@ -1080,6 +1098,15 @@ impl ConfigStore {
         if let Some(v) = patch.morning_briefing_hour {
             guard.morning_briefing_hour = crate::morning_briefing::clamp_briefing_hour(v);
         }
+        if let Some(v) = patch.ambient_sound_preset {
+            guard.ambient_sound_preset = crate::ambient_sound::normalize_ambient_preset(&v);
+        }
+        if let Some(v) = patch.ambient_sound_volume {
+            guard.ambient_sound_volume = crate::ambient_sound::clamp_ambient_volume(v);
+        }
+        if let Some(v) = patch.ambient_sync_pomodoro {
+            guard.ambient_sync_pomodoro = v;
+        }
         if let Some(v) = patch.power_save_mode {
             guard.power_save_mode = crate::accessory_utils::normalize_power_save_mode(&v);
         }
@@ -1123,6 +1150,9 @@ impl ConfigStore {
         guard.hourly_chime = defs.hourly_chime;
         guard.morning_briefing_enabled = defs.morning_briefing_enabled;
         guard.morning_briefing_hour = defs.morning_briefing_hour;
+        guard.ambient_sound_preset = defs.ambient_sound_preset;
+        guard.ambient_sound_volume = defs.ambient_sound_volume;
+        guard.ambient_sync_pomodoro = defs.ambient_sync_pomodoro;
         guard.voice_speed = defs.voice_speed;
         guard.voice_intonation = defs.voice_intonation;
         guard.skin_opacity = defs.skin_opacity;

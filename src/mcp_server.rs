@@ -607,6 +607,46 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_ambient_sound",
+            "description": "Control NanikaAi's built-in 100% offline procedural ambient focus soundscape mixer (rain, fireplace, brown_noise, lofi_drone), volume, and Pomodoro focus auto-sync.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "start", "stop", "toggle", "set_preset", "set_volume", "configure"],
+                        "description": "Action to perform (default: 'status')."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["rain", "fireplace", "brown_noise", "lofi_drone"],
+                        "description": "Procedural soundscape preset."
+                    },
+                    "volume": {
+                        "type": "number",
+                        "minimum": 0.05,
+                        "maximum": 1.0,
+                        "description": "Playback volume (0.05 to 1.0)."
+                    },
+                    "sync_pomodoro": {
+                        "type": "boolean",
+                        "description": "Auto-start on Pomodoro Focus and stop on Break."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, verifies synthesis and state without spawning an OS audio player."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -670,6 +710,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://briefing/today",
             "name": "Ambient Morning Briefing (Today)",
             "description": "Unified offline daily briefing combining today's schedule, open quick memos, Task Diary progress, Pomodoro focus streak, and readiness tip (secrets redacted).",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://ambient",
+            "name": "Procedural Ambient Focus Soundscape",
+            "description": "Current playback state, preset, volume, Pomodoro sync toggle, and available 100% offline procedural soundscape presets.",
             "mimeType": "application/json"
         }),
     ]
@@ -1470,6 +1516,30 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 ))),
             }
         }
+        "nanikaai_ambient_sound" => {
+            let req = crate::sstp_server::AmbientActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                preset: args.get("preset").and_then(Value::as_str).map(String::from),
+                volume: args.get("volume").and_then(Value::as_f64).map(|v| v as f32),
+                sync_pomodoro: args.get("sync_pomodoro").and_then(Value::as_bool),
+                dry_run: args
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            match backend.on_ambient_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -1516,6 +1586,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         }
         "nanikaai://focus/stats" => backend.get_focus(),
         "nanikaai://briefing/today" => backend.get_briefing(),
+        "nanikaai://ambient" => backend.get_ambient(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

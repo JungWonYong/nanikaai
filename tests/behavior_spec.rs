@@ -4751,7 +4751,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
     assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 17);
-    assert_eq!(disc["resource_count"], 9);
+    assert_eq!(disc["resource_count"], 10);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 9);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 10);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -6851,5 +6851,190 @@ fn spec_acc_12_backlog_persistent_pins_keyword_search_api_and_mcp() {
     assert_eq!(mcp_unpin["result"]["structuredContent"]["pinned_count"], 2);
 
     handle.stop();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_acc_13_procedural_ambient_focus_soundscape_api_and_mcp() {
+    use nanikaai::ambient_sound::{
+        build_ambient_balloon_script, decide_pomodoro_ambient_action, stop_ambient_sound,
+        synthesize_ambient_samples, synthesize_ambient_wav, AmbientPreset,
+    };
+    use nanikaai::config_store::{ConfigPatch, ConfigStore};
+    use nanikaai::sstp_server::{validate_settings_patch, SettingsPatchReq};
+
+    // 1. All 4 procedural presets produce valid non-silent, non-clipping 16-bit PCM WAVs
+    for preset in AmbientPreset::ALL {
+        let wav = synthesize_ambient_wav(preset, 0.4, 0.40);
+        assert!(wav.len() > 44);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        let samples = synthesize_ambient_samples(preset, 0.4, 0.40);
+        let peak = samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(peak > 0.01 && peak <= 0.92);
+    }
+
+    // 2. Pomodoro auto-sync & Quiet Mode suppression policy
+    assert_eq!(decide_pomodoro_ambient_action(false, false, true, false), None);
+    assert_eq!(decide_pomodoro_ambient_action(true, false, true, false), Some(true));
+    assert_eq!(decide_pomodoro_ambient_action(true, false, false, true), Some(false));
+    assert_eq!(decide_pomodoro_ambient_action(true, true, true, true), Some(false));
+
+    // 3. ConfigStore persistence & settings validation
+    let tmp = std::env::temp_dir().join(format!(
+        "nanikaai_spec_acc_13_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    let store = ConfigStore::new(Some(tmp.clone()));
+    assert_eq!(store.get().ambient_sound_preset, "rain");
+    assert!(!store.get().ambient_sync_pomodoro);
+    store.update(ConfigPatch {
+        ambient_sound_preset: Some("lofi_drone".to_string()),
+        ambient_sound_volume: Some(0.55),
+        ambient_sync_pomodoro: Some(true),
+        ..Default::default()
+    });
+    let reloaded = ConfigStore::new(Some(tmp.clone()));
+    assert_eq!(reloaded.get().ambient_sound_preset, "lofi_drone");
+    assert!((reloaded.get().ambient_sound_volume - 0.55).abs() < 0.001);
+    assert!(reloaded.get().ambient_sync_pomodoro);
+
+    let bad_preset = SettingsPatchReq {
+        ambient_sound_preset: Some("heavy_metal".to_string()),
+        ..Default::default()
+    };
+    assert!(validate_settings_patch(&bad_preset).is_err());
+    let bad_vol = SettingsPatchReq {
+        ambient_sound_volume: Some(2.5),
+        ..Default::default()
+    };
+    assert!(validate_settings_patch(&bad_vol).is_err());
+
+    // 4. HTTP GET/POST /api/ambient & MCP nanikaai_ambient_sound / nanikaai://ambient (dry_run)
+    struct AmbientTestBackend;
+    impl ServerBackend for AmbientTestBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+    }
+
+    let _ = stop_ambient_sound();
+    let mut handle = start_dual_server(Arc::new(AmbientTestBackend), 0, 0).expect("server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/ambient returns status + 4 presets
+    let g: Value = client
+        .get(format!("{base}/api/ambient"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(g["ok"], true);
+    assert_eq!(g["presets"].as_array().unwrap().len(), 4);
+
+    // POST /api/ambient start (dry_run)
+    let started: Value = client
+        .post(format!("{base}/api/ambient"))
+        .json(&json!({
+            "action": "start",
+            "preset": "brown_noise",
+            "volume": 0.45,
+            "sync_pomodoro": true,
+            "dry_run": true
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(started["ok"], true);
+    assert_eq!(started["playing"], true);
+    assert_eq!(started["preset"], "brown_noise");
+    assert_eq!(started["sync_pomodoro"], true);
+
+    // Balloon script contains interactive controls
+    let script = build_ambient_balloon_script(
+        &nanikaai::ambient_sound::current_ambient_status(),
+        UiLang::Ja,
+    );
+    assert!(script.contains("__ambient_preset_brown_noise__"));
+    assert!(script.contains("__ambient_stop__"));
+
+    // POST /api/ambient invalid preset -> 400 Bad Request
+    let bad = client
+        .post(format!("{base}/api/ambient"))
+        .json(&json!({ "action": "start", "preset": "unknown_noise", "dry_run": true }))
+        .send()
+        .unwrap();
+    assert_eq!(bad.status().as_u16(), 400);
+
+    // MCP nanikaai://ambient resource & nanikaai_ambient_sound stop
+    let res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 801,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://ambient" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let txt = res["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(txt.contains("brown_noise"));
+
+    let mcp_stop: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 802,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_ambient_sound",
+                "arguments": { "action": "stop" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_stop["result"]["isError"], false);
+    assert_eq!(mcp_stop["result"]["structuredContent"]["playing"], false);
+
+    handle.stop();
+    let _ = stop_ambient_sound();
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -18,9 +18,10 @@ NanikaAi exposes a local **HTTP JSON API** (`127.0.0.1:9821`) and a classic **SS
 | Pomodoro & Focus Streak | `GET/POST /api/focus` | `{"action": "start", "preset_idx": 0}` · `{"action": "record_session", "minutes": 25, "label": "Deep work"}` · `{"action": "report"}` · `{"action": "skip"}` |
 | Quick Brain-Dump Capture | `POST /api/capture` | `{"text": "# Sprint\n- [ ] Fix bug\nメモ: 次回案", "target": "auto", "dry_run": false}` |
 | Ambient Morning Briefing | `GET/POST /api/briefing` | `{"action": "preview" \| "speak" \| "export_markdown", "lang": "auto" \| "ja" \| "ko" \| "en"}` |
+| Procedural Ambient Soundscape | `GET/POST /api/ambient` | `{"action": "start" \| "stop" \| "toggle" \| "configure", "preset": "rain" \| "fireplace" \| "brown_noise" \| "lofi_drone", "volume": 0.35, "sync_pomodoro": false}` |
 | Settings / Backlog (Pin & Search) | `GET/POST /api/settings` · `GET/POST /api/backlog` | `GET /api/backlog?q=keyword&pinned_only=true` · `POST /api/backlog {"action": "pin_latest" \| "pin" \| "unpin" \| "search" \| "clear_pins"}` |
 | List skins / providers | `GET /api/skins` · `GET /api/providers` | `curl -s http://127.0.0.1:9821/api/providers` |
-| Local MCP Server (Streamable HTTP) | `GET http://127.0.0.1:9821/mcp` · `POST http://127.0.0.1:9821/mcp` | `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` (`127.0.0.1` only, Origin CSRF guard, 17 tools & 9 `nanikaai://` resources) |
+| Local MCP Server (Streamable HTTP) | `GET http://127.0.0.1:9821/mcp` · `POST http://127.0.0.1:9821/mcp` | `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` (`127.0.0.1` only, Origin CSRF guard, 18 tools & 10 `nanikaai://` resources) |
 | Classic TCP `SSTP/1.4` | `127.0.0.1:9801` | `SEND SSTP/1.4` (`Charset: UTF-8`, `Script: ...`) |
 
 ## Local MCP Server (`POST /mcp`)

@@ -207,6 +207,7 @@ impl RgbaBitmap {
         }
     }
 
+    #[inline]
     pub fn blend_pixel(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
         if a == 0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
@@ -219,9 +220,24 @@ impl RgbaBitmap {
             self.data[didx + 3] = 255;
             return;
         }
-        let sa = a as u32;
         let da = self.data[didx + 3] as u32;
+        if da == 0 {
+            self.data[didx] = r;
+            self.data[didx + 1] = g;
+            self.data[didx + 2] = b;
+            self.data[didx + 3] = a;
+            return;
+        }
+        let sa = a as u32;
         let inv_sa = 255 - sa;
+        if da == 255 {
+            self.data[didx] = ((r as u32 * sa + self.data[didx] as u32 * inv_sa + 127) / 255) as u8;
+            self.data[didx + 1] =
+                ((g as u32 * sa + self.data[didx + 1] as u32 * inv_sa + 127) / 255) as u8;
+            self.data[didx + 2] =
+                ((b as u32 * sa + self.data[didx + 2] as u32 * inv_sa + 127) / 255) as u8;
+            return;
+        }
         let out_a = sa + (da * inv_sa + 127) / 255;
         if out_a > 0 {
             self.data[didx] = ((r as u32 * sa + (self.data[didx] as u32 * da * inv_sa + 127) / 255) / out_a).min(255) as u8;
@@ -232,9 +248,32 @@ impl RgbaBitmap {
     }
 
     pub fn fill_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, r: u8, g: u8, b: u8, a: u8) {
-        for py in y..(y + h) {
-            for px in x..(x + w) {
-                self.blend_pixel(px, py, r, g, b, a);
+        if a == 0 || w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.max(0) as u32;
+        let y0 = y.max(0) as u32;
+        let x1 = (x + w).min(self.width as i32).max(0) as u32;
+        let y1 = (y + h).min(self.height as i32).max(0) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if a == 255 {
+            let px = [r, g, b, 255];
+            let stride = (self.width as usize) * 4;
+            let row_start = (x0 as usize) * 4;
+            let row_end = (x1 as usize) * 4;
+            for py in y0..y1 {
+                let off = (py as usize) * stride;
+                for chunk in self.data[off + row_start..off + row_end].chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&px);
+                }
+            }
+            return;
+        }
+        for py in y0..y1 {
+            for px in x0..x1 {
+                self.blend_pixel(px as i32, py as i32, r, g, b, a);
             }
         }
     }
@@ -864,36 +903,40 @@ impl ShellManifest {
         sz
     }
 
-    fn overlay_surface_ids(&mut self) -> HashSet<i32> {
-        if let Some(ref cached) = self.overlay_ids_cache {
-            return cached.clone();
-        }
-        let mut alias_targets = HashSet::new();
-        for targets in self.sakura_aliases.values().chain(self.kero_aliases.values()) {
-            for &t in targets {
-                alias_targets.insert(t);
+    fn is_overlay_surface(&mut self, sid: i32) -> bool {
+        if self.overlay_ids_cache.is_none() {
+            let mut alias_targets = HashSet::new();
+            for targets in self.sakura_aliases.values().chain(self.kero_aliases.values()) {
+                for &t in targets {
+                    alias_targets.insert(t);
+                }
             }
-        }
-        let mut overlays = HashSet::new();
-        for sdef in self.surfaces.values() {
-            for anim in &sdef.animations {
-                for pat in &anim.patterns {
-                    if pat.surface_id < 0
-                        || matches!(pat.method.as_str(), "base" | "move" | "alternativestart")
-                    {
-                        continue;
-                    }
-                    if pat.surface_id == 0 || pat.surface_id == 10 || alias_targets.contains(&pat.surface_id) {
-                        continue;
-                    }
-                    if pat.surface_id >= 100 || pat.offset_x != 0 || pat.offset_y != 0 {
-                        overlays.insert(pat.surface_id);
+            let mut overlays = HashSet::new();
+            for sdef in self.surfaces.values() {
+                for anim in &sdef.animations {
+                    for pat in &anim.patterns {
+                        if pat.surface_id < 0
+                            || matches!(pat.method.as_str(), "base" | "move" | "alternativestart")
+                        {
+                            continue;
+                        }
+                        if pat.surface_id == 0
+                            || pat.surface_id == 10
+                            || alias_targets.contains(&pat.surface_id)
+                        {
+                            continue;
+                        }
+                        if pat.surface_id >= 100 || pat.offset_x != 0 || pat.offset_y != 0 {
+                            overlays.insert(pat.surface_id);
+                        }
                     }
                 }
             }
+            self.overlay_ids_cache = Some(overlays);
         }
-        self.overlay_ids_cache = Some(overlays.clone());
-        overlays
+        self.overlay_ids_cache
+            .as_ref()
+            .is_some_and(|c| c.contains(&sid))
     }
 
     pub fn is_full_pose_for_scope(
@@ -914,7 +957,7 @@ impl ShellManifest {
         if scope == Scope::Sakura && (10..=19).contains(&sid) {
             return false;
         }
-        if !allow_explicit_alias && self.overlay_surface_ids().contains(&sid) {
+        if !allow_explicit_alias && self.is_overlay_surface(sid) {
             return false;
         }
 
