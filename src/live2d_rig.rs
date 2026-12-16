@@ -276,6 +276,7 @@ pub struct LoadedCharacterRig {
     scratch_bend_meta: Vec<(f32, f32, f32)>,
     scratch_worlds: Vec<Mat2D>,
     scratch_resolved: Vec<bool>,
+    scratch_comp: RgbaBitmap,
 }
 
 impl LoadedPartLayer {
@@ -599,6 +600,11 @@ fn load_character_rig_inner(
         scratch_bend_meta: vec![(1.0, 100.0, 0.0); n_layers],
         scratch_worlds: vec![Mat2D::identity(); n_layers],
         scratch_resolved: vec![false; n_layers],
+        scratch_comp: RgbaBitmap {
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        },
     }))
 }
 
@@ -713,25 +719,37 @@ impl LoadedCharacterRig {
     ) -> Vec<usize> {
         self.active_surface_id = surface_id;
         if let Some(clean_base) = self.surface_overrides.get(&surface_id) {
-            let mut comp = clean_base.clone();
-            for (ox, oy, replace, ov) in overlays {
-                if replace {
-                    comp.replace_rect(ov, ox, oy);
-                } else {
-                    comp.alpha_composite(ov, ox, oy);
+            let mut ov_iter = overlays.into_iter().peekable();
+            if ov_iter.peek().is_none() {
+                Self::sync_parts_from_composited(&mut self.parts, clean_base)
+            } else {
+                self.scratch_comp.width = clean_base.width;
+                self.scratch_comp.height = clean_base.height;
+                self.scratch_comp.data.clear();
+                self.scratch_comp.data.extend_from_slice(&clean_base.data);
+                for (ox, oy, replace, ov) in ov_iter {
+                    if replace {
+                        self.scratch_comp.replace_rect(ov, ox, oy);
+                    } else {
+                        self.scratch_comp.alpha_composite(ov, ox, oy);
+                    }
                 }
+                Self::sync_parts_from_composited(&mut self.parts, &self.scratch_comp)
             }
-            self.sync_from_composited(&comp)
         } else {
-            self.sync_from_composited(fallback_composited)
+            Self::sync_parts_from_composited(&mut self.parts, fallback_composited)
         }
     }
 
     /// Updates dynamic sub-rectangles (`dynamic_patch`) from the current 2D `composited` surface bitmap.
     /// Returns indices of parts whose RGBA buffer changed and should be re-uploaded to GPU.
     pub fn sync_from_composited(&mut self, composited: &RgbaBitmap) -> Vec<usize> {
+        Self::sync_parts_from_composited(&mut self.parts, composited)
+    }
+
+    fn sync_parts_from_composited(parts: &mut [LoadedPartLayer], composited: &RgbaBitmap) -> Vec<usize> {
         let mut dirty_indices = Vec::new();
-        for (idx, part) in self.parts.iter_mut().enumerate() {
+        for (idx, part) in parts.iter_mut().enumerate() {
             let Some(ref dp) = part.patch else {
                 continue;
             };

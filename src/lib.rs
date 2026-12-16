@@ -3,6 +3,7 @@
 pub mod accessory_utils;
 pub mod agent_engine;
 pub mod ambient_sound;
+pub mod bond_games;
 pub mod builtin_tools;
 pub mod calendar_sync;
 pub mod companion_extras;

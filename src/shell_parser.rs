@@ -137,47 +137,58 @@ impl RgbaBitmap {
         let sh = src.height as i32;
         let dw = self.width as i32;
         let dh = self.height as i32;
+        if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+            return;
+        }
+        let sy_start = (-dst_y).max(0);
+        let sy_end = sh.min(dh - dst_y);
+        let sx_start = (-dst_x).max(0);
+        let sx_end = sw.min(dw - dst_x);
+        if sy_start >= sy_end || sx_start >= sx_end {
+            return;
+        }
+        let span_px = (sx_end - sx_start) as usize;
+        let src_stride = (src.width as usize) * 4;
+        let dst_stride = (self.width as usize) * 4;
+        let sx_off = (sx_start as usize) * 4;
+        let dx_off = ((dst_x + sx_start) as usize) * 4;
+        let span_bytes = span_px * 4;
 
-        for sy in 0..sh {
-            let dy = dst_y + sy;
-            if dy < 0 || dy >= dh {
-                continue;
-            }
-            for sx in 0..sw {
-                let dx = dst_x + sx;
-                if dx < 0 || dx >= dw {
-                    continue;
-                }
-                let sidx = ((sy as u32 * src.width + sx as u32) * 4) as usize;
-                let sa = src.data[sidx + 3] as u32;
+        for sy in sy_start..sy_end {
+            let s_row = (sy as usize) * src_stride + sx_off;
+            let d_row = ((dst_y + sy) as usize) * dst_stride + dx_off;
+            let s_slice = &src.data[s_row..s_row + span_bytes];
+            let d_slice = &mut self.data[d_row..d_row + span_bytes];
+            for i in 0..span_px {
+                let o = i * 4;
+                let sa = s_slice[o + 3] as u32;
                 if sa == 0 {
                     continue;
                 }
-                let didx = ((dy as u32 * self.width + dx as u32) * 4) as usize;
                 if sa == 255 {
-                    self.data[didx..didx + 4].copy_from_slice(&src.data[sidx..sidx + 4]);
+                    d_slice[o..o + 4].copy_from_slice(&s_slice[o..o + 4]);
                     continue;
                 }
-                let da = self.data[didx + 3] as u32;
-                let sr = src.data[sidx] as u32;
-                let sg = src.data[sidx + 1] as u32;
-                let sb = src.data[sidx + 2] as u32;
-                let dr = self.data[didx] as u32;
-                let dg = self.data[didx + 1] as u32;
-                let db = self.data[didx + 2] as u32;
+                let da = d_slice[o + 3] as u32;
+                let sr = s_slice[o] as u32;
+                let sg = s_slice[o + 1] as u32;
+                let sb = s_slice[o + 2] as u32;
+                let dr = d_slice[o] as u32;
+                let dg = d_slice[o + 1] as u32;
+                let db = d_slice[o + 2] as u32;
 
                 let inv_sa = 255 - sa;
                 let out_a = sa + (da * inv_sa + 127) / 255;
                 if out_a == 0 {
-                    self.data[didx..didx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    d_slice[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
                 } else {
                     let r_num = sr * sa + (dr * da * inv_sa + 127) / 255;
                     let g_num = sg * sa + (dg * da * inv_sa + 127) / 255;
                     let b_num = sb * sa + (db * da * inv_sa + 127) / 255;
-                    self.data[didx] = (r_num / out_a).min(255) as u8;
-                    self.data[didx + 1] = (g_num / out_a).min(255) as u8;
-                    self.data[didx + 2] = (b_num / out_a).min(255) as u8;
-                    self.data[didx + 3] = out_a.min(255) as u8;
+                    d_slice[o] = (r_num / out_a).min(255) as u8;
+                    d_slice[o + 1] = (g_num / out_a).min(255) as u8;
+                    d_slice[o + 2] = (b_num / out_a).min(255) as u8;
+                    d_slice[o + 3] = out_a.min(255) as u8;
                 }
             }
         }
@@ -189,21 +200,27 @@ impl RgbaBitmap {
         let sh = src.height as i32;
         let dw = self.width as i32;
         let dh = self.height as i32;
+        if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+            return;
+        }
+        let sy_start = (-dst_y).max(0);
+        let sy_end = sh.min(dh - dst_y);
+        let sx_start = (-dst_x).max(0);
+        let sx_end = sw.min(dw - dst_x);
+        if sy_start >= sy_end || sx_start >= sx_end {
+            return;
+        }
+        let span_bytes = ((sx_end - sx_start) as usize) * 4;
+        let src_stride = (src.width as usize) * 4;
+        let dst_stride = (self.width as usize) * 4;
+        let sx_off = (sx_start as usize) * 4;
+        let dx_off = ((dst_x + sx_start) as usize) * 4;
 
-        for sy in 0..sh {
-            let dy = dst_y + sy;
-            if dy < 0 || dy >= dh {
-                continue;
-            }
-            for sx in 0..sw {
-                let dx = dst_x + sx;
-                if dx < 0 || dx >= dw {
-                    continue;
-                }
-                let sidx = ((sy as u32 * src.width + sx as u32) * 4) as usize;
-                let didx = ((dy as u32 * self.width + dx as u32) * 4) as usize;
-                self.data[didx..didx + 4].copy_from_slice(&src.data[sidx..sidx + 4]);
-            }
+        for sy in sy_start..sy_end {
+            let s_row = (sy as usize) * src_stride + sx_off;
+            let d_row = ((dst_y + sy) as usize) * dst_stride + dx_off;
+            self.data[d_row..d_row + span_bytes]
+                .copy_from_slice(&src.data[s_row..s_row + span_bytes]);
         }
     }
 
@@ -337,17 +354,54 @@ impl RgbaBitmap {
         let max_y = ((y1 + pad).ceil() as i32).min(self.height as i32);
         let inv_w = 1.0 / (x1 - x0).max(1.0);
         let inv_h = 1.0 / (y1 - y0).max(1.0);
+        let bw = border_w.max(0.0);
+        let r_clamped = radius.clamp(0.0, ((x1 - x0) * 0.5).max(0.5).min(((y1 - y0) * 0.5).max(0.5)));
+        let margin = bw + if inner_hi_alpha > 0 { 2.6 } else { 0.6 };
+        let corner_margin = r_clamped.max(margin);
+        let has_shadow = shadow_blur > 0.1 && shadow_rgba[3] > 0;
 
         for py in min_y..max_y {
             let cy = py as f32 + 0.5;
             let ty = ((cy - y0) * inv_h).clamp(0.0, 1.0);
             let fill_c = Self::lerp_rgba(top_rgba, bot_rgba, ty);
-            for px in min_x..max_x {
+
+            // Compute bit-exact interior scanline [span_x0..span_x1] where sd <= -margin:
+            // card_cov == 1.0, shadow skipped, specular rim skipped, border_cov == 0.0.
+            let (span_x0, span_x1) = if cy >= y0 + corner_margin && cy <= y1 - corner_margin {
+                let s0 = ((x0 + margin - 0.5).ceil() as i32).clamp(min_x, max_x);
+                let s1 = ((x1 - margin - 0.5).floor() as i32 + 1).clamp(s0, max_x);
+                (s0, s1)
+            } else if cy >= y0 + margin && cy <= y1 - margin {
+                let s0 = ((x0 + corner_margin - 0.5).ceil() as i32).clamp(min_x, max_x);
+                let s1 = ((x1 - corner_margin - 0.5).floor() as i32 + 1).clamp(s0, max_x);
+                (s0, s1)
+            } else {
+                (max_x, max_x)
+            };
+
+            let mut px = min_x;
+            while px < max_x {
+                if px == span_x0 && span_x1 > span_x0 {
+                    if fill_c[3] > 0 {
+                        self.fill_rect_alpha(
+                            span_x0,
+                            py,
+                            span_x1 - span_x0,
+                            1,
+                            fill_c[0],
+                            fill_c[1],
+                            fill_c[2],
+                            fill_c[3],
+                        );
+                    }
+                    px = span_x1;
+                    continue;
+                }
                 let cx = px as f32 + 0.5;
                 let sd = Self::sdf_rounded_rect(cx, cy, x0, y0, x1, y1, radius);
                 let card_cov = (0.5 - sd).clamp(0.0, 1.0);
 
-                if shadow_blur > 0.1 && shadow_rgba[3] > 0 && card_cov < 1.0 {
+                if has_shadow && card_cov < 1.0 {
                     let sd_sh = Self::sdf_rounded_rect(
                         cx,
                         cy - shadow_off_y,
@@ -368,6 +422,7 @@ impl RgbaBitmap {
                 }
 
                 if card_cov <= 0.0 {
+                    px += 1;
                     continue;
                 }
                 let fa = ((fill_c[3] as f32) * card_cov).round().clamp(0.0, 255.0) as u8;
@@ -375,7 +430,7 @@ impl RgbaBitmap {
                     self.blend_pixel(px, py, fill_c[0], fill_c[1], fill_c[2], fa);
                 }
 
-                let inner_sd = sd + border_w.max(0.0);
+                let inner_sd = sd + bw;
                 if inner_hi_alpha > 0 && inner_sd <= 0.0 && inner_sd >= -2.4 {
                     let rim = (1.0 - ((-inner_sd) / 2.4)).clamp(0.0, 1.0);
                     let top_fade = (1.0 - ty * 1.45).clamp(0.0, 1.0);
@@ -397,6 +452,7 @@ impl RgbaBitmap {
                         }
                     }
                 }
+                px += 1;
             }
         }
     }

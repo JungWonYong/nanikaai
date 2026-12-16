@@ -3177,6 +3177,7 @@ enum MenuCommand {
     QuickCaptureClipboard,
     ShowMorningBriefing,
     ShowAmbientMixer,
+    ShowBondHub,
     ShowQuickMemos,
     ShowCalendarAgenda,
     ResetDefaultSkin,
@@ -4760,6 +4761,40 @@ impl ServerBackend for GuiServerBackend {
                 "Invalid ambient action '{other}' (expected status|start|stop|toggle|set_preset|set_volume|configure)"
             )),
         }
+    }
+
+    fn get_bond(&self) -> Value {
+        let cfg = self.config_store.get();
+        let ui_lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let summary = crate::bond_games::get_shell_bond_summary(
+            &self.config_store.config_dir,
+            &cfg.active_shell_id,
+            ui_lang,
+        );
+        crate::bond_games::bond_summary_json(&summary)
+    }
+
+    fn on_bond_action(&self, req: crate::sstp_server::BondActionReq) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let default_lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let val = crate::sstp_server::execute_bond_action_with_dir(
+            &self.config_store.config_dir,
+            &cfg.active_shell_id,
+            default_lang,
+            req,
+            true,
+        )?;
+        if speak {
+            if let Some(script) = val.get("sakura_script").and_then(|v| v.as_str()) {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(script)));
+                }
+            }
+        }
+        Ok(val)
     }
 }
 
@@ -6546,6 +6581,39 @@ impl AppRuntime {
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
     }
 
+    fn show_bond_hub_in_balloon(&mut self) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let cfg = self.config_store.get();
+        let lang = self.effective_ui_lang();
+        let summary = crate::bond_games::get_shell_bond_summary(
+            &self.config_store.config_dir,
+            &cfg.active_shell_id,
+            lang,
+        );
+        let script = crate::bond_games::build_bond_hub_script(&summary, lang);
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn award_bond_xp_silently(&self, kind: crate::bond_games::BondEventKind) {
+        if self.smoke_mode {
+            return;
+        }
+        let cfg = self.config_store.get();
+        let lang = self.effective_ui_lang();
+        let _ = crate::bond_games::record_bond_event(
+            &self.config_store.config_dir,
+            &cfg.active_shell_id,
+            kind,
+            lang,
+            true,
+        );
+    }
+
     fn sync_ambient_with_pomodoro(&self) {
         let cfg = self.config_store.get();
         let st = crate::ambient_sound::current_ambient_status();
@@ -7573,6 +7641,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowAmbientMixer,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_bond_hub.to_string(),
+                cmd: MenuCommand::ShowBondHub,
+            });
+            rows.push(MenuRow {
                 label: format!("  {}", ui_s.menu_show_backlog),
                 cmd: MenuCommand::ShowBacklog,
             });
@@ -8031,6 +8103,11 @@ impl AppRuntime {
             ui_s.menu_ambient_sound.trim(),
             MenuCommand::ShowAmbientMixer,
         );
+        add_item(
+            &view_sub,
+            ui_s.menu_bond_hub.trim(),
+            MenuCommand::ShowBondHub,
+        );
         add_item(&view_sub, ui_s.menu_show_backlog, MenuCommand::ShowBacklog);
         add_item(&view_sub, ui_s.menu_copy_last, MenuCommand::CopyLastReply);
         add_item(&view_sub, ui_s.menu_next_monitor, MenuCommand::MoveNextMonitor);
@@ -8475,6 +8552,9 @@ impl AppRuntime {
             }
             MenuCommand::ShowAmbientMixer => {
                 self.show_ambient_mixer_in_balloon();
+            }
+            MenuCommand::ShowBondHub => {
+                self.show_bond_hub_in_balloon();
             }
             MenuCommand::ShowQuickMemos => {
                 self.show_quick_memos_in_balloon();
@@ -9393,6 +9473,7 @@ impl AppRuntime {
             return;
         }
         self.auto_talk_last = Instant::now();
+        self.award_bond_xp_silently(crate::bond_games::BondEventKind::Chat);
         // Immediate visual responsiveness: character reacts & thinking indicator appears synchronously (< 50ms)
         if let Some(ref mut s) = self.sakura {
             s.trigger_bounce(0.016);
@@ -10153,6 +10234,104 @@ impl AppRuntime {
                             );
                             self.sync_ambient_with_pomodoro();
                             self.show_ambient_mixer_in_balloon();
+                        } else if cid == "__bond_hub__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_bond_hub_in_balloon();
+                        } else if cid == "__bond_rps_menu__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let script =
+                                crate::bond_games::build_rps_menu_script(self.effective_ui_lang());
+                            let _ = self
+                                .proxy
+                                .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                        } else if let Some(move_raw) = cid
+                            .strip_prefix("__bond_rps_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            if let Some(mv) = crate::bond_games::RpsMove::parse(move_raw) {
+                                let cfg = self.config_store.get();
+                                let (_, _, _, _, script) = crate::bond_games::play_rps_round(
+                                    &self.config_store.config_dir,
+                                    &cfg.active_shell_id,
+                                    mv,
+                                    None,
+                                    self.effective_ui_lang(),
+                                    !self.smoke_mode,
+                                );
+                                if let Some(ref mut s) = self.sakura {
+                                    s.trigger_bounce(0.022);
+                                }
+                                let _ = self.proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                                    parse_dialogue(&script),
+                                ));
+                            }
+                        } else if cid == "__bond_quiz_next__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let q = crate::bond_games::pick_quiz_question(None);
+                            let script = crate::bond_games::build_quiz_question_script(
+                                q,
+                                self.effective_ui_lang(),
+                            );
+                            let _ = self
+                                .proxy
+                                .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                        } else if let Some(ans_rest) = cid
+                            .strip_prefix("__bond_quiz_ans_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let mut parts = ans_rest.split('_');
+                            if let (Some(qid_s), Some(cidx_s)) = (parts.next(), parts.next()) {
+                                if let (Ok(qid), Ok(cidx)) =
+                                    (qid_s.parse::<usize>(), cidx_s.parse::<usize>())
+                                {
+                                    let cfg = self.config_store.get();
+                                    if let Ok((_, _, _, script)) =
+                                        crate::bond_games::answer_quiz_question(
+                                            &self.config_store.config_dir,
+                                            &cfg.active_shell_id,
+                                            qid,
+                                            cidx,
+                                            self.effective_ui_lang(),
+                                            !self.smoke_mode,
+                                        )
+                                    {
+                                        if let Some(ref mut s) = self.sakura {
+                                            s.trigger_bounce(0.022);
+                                        }
+                                        let _ = self.proxy.send_event(
+                                            UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)),
+                                        );
+                                    }
+                                }
+                            }
+                        } else if cid == "__bond_give_treat__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let cfg = self.config_store.get();
+                            let lang = self.effective_ui_lang();
+                            let (summary, gain, leveled_up) = crate::bond_games::record_bond_event(
+                                &self.config_store.config_dir,
+                                &cfg.active_shell_id,
+                                crate::bond_games::BondEventKind::Treat,
+                                lang,
+                                !self.smoke_mode,
+                            );
+                            let script = crate::bond_games::build_treat_reaction_script(
+                                &summary, gain, leveled_up, lang,
+                            );
+                            if let Some(ref mut s) = self.sakura {
+                                s.trigger_bounce(0.028);
+                            }
+                            let _ = self
+                                .proxy
+                                .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
                         } else if cid == "__pomo_start__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -11035,6 +11214,7 @@ impl AppRuntime {
                     }
                 }
             }
+            self.award_bond_xp_silently(crate::bond_games::BondEventKind::Pet);
             self.spawn_touch(scope, "stroke", region);
         }
     }
@@ -11277,6 +11457,74 @@ impl AppRuntime {
                 m.max_visible_rows = 24;
                 let (_, menu_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
                 menu_bmp.save_png(&proof_dir.join("proof-menu.png"))?;
+            }
+
+            // Optional rich feature proofs when NANIKAAI_SMOKE_PROOF_DIR is explicitly requested
+            if std::env::var_os("NANIKAAI_SMOKE_PROOF_DIR").is_some() {
+                let prev_sec = self.expanded_menu_section;
+                let prev_lang = self.config_store.get().ui_language.clone();
+                self.config_store.update(ConfigPatch {
+                    ui_language: Some("ko".to_string()),
+                    ..Default::default()
+                });
+                self.expanded_menu_section = Some(MenuSection::Tools);
+                let tools_rows = self.build_menu_rows();
+                if let Some(ref mut m) = self.menu {
+                    m.rows = tools_rows;
+                    m.scroll_row = 0;
+                    m.scroll_accum = 0.0;
+                    m.hovered_idx = m
+                        .rows
+                        .iter()
+                        .position(|r| matches!(r.cmd, MenuCommand::ShowBondHub));
+                    m.max_visible_rows = 24;
+                    let (_, tools_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
+                    let _ = tools_bmp.save_png(&proof_dir.join("proof-menu-tools-ko.png"));
+                }
+                self.expanded_menu_section = prev_sec;
+
+                let demo_rec = crate::bond_games::ShellBondRecord {
+                    xp: 120,
+                    pets_count: 6,
+                    chats_count: 4,
+                    pomodoros_count: 1,
+                    treats_given: 2,
+                    games_played: 5,
+                    games_won: 3,
+                    last_daily_bonus_date: "2026-12-17".to_string(),
+                    last_interaction_at: "2026-12-17T01:10:00+09:00".to_string(),
+                };
+                let demo_sum = crate::bond_games::summarize_bond(
+                    "neo_default",
+                    &demo_rec,
+                    crate::i18n::UiLang::Ko,
+                );
+                let hub_script = crate::bond_games::build_bond_hub_script(
+                    &demo_sum,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&hub_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-bond-hub-ko.png"));
+                }
+                let rps_script =
+                    crate::bond_games::build_rps_menu_script(crate::i18n::UiLang::Ko);
+                self.playback.enqueue(parse_dialogue(&rps_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-bond-rps-ko.png"));
+                }
+                self.config_store.update(ConfigPatch {
+                    ui_language: Some(prev_lang),
+                    ..Default::default()
+                });
             }
 
             // Phase E: Interactive GUI Operability & <= 3,000 ms Responsiveness SLA Verification
@@ -13244,6 +13492,7 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 crate::accessory_utils::PomodoroTransition::FocusCompleted { .. }
             ) && !self.smoke_mode
             {
+                self.award_bond_xp_silently(crate::bond_games::BondEventKind::PomodoroComplete);
                 crate::focus_stats::record_focus_session(self.pomodoro.work_mins, None)
             } else {
                 crate::focus_stats::current_focus_summary()

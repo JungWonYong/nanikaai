@@ -214,6 +214,153 @@ pub trait ServerBackend: Send + Sync + 'static {
             )),
         }
     }
+    fn get_bond(&self) -> Value {
+        let dir = crate::config_store::default_user_data_dir();
+        let sum = crate::bond_games::get_shell_bond_summary(
+            &dir,
+            "neo_default",
+            crate::i18n::UiLang::En,
+        );
+        crate::bond_games::bond_summary_json(&sum)
+    }
+    fn on_bond_action(&self, req: BondActionReq) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        execute_bond_action_with_dir(&dir, "neo_default", crate::i18n::UiLang::En, req, true)
+    }
+}
+
+pub fn execute_bond_action_with_dir(
+    config_dir: &std::path::Path,
+    default_shell: &str,
+    default_lang: crate::i18n::UiLang,
+    req: BondActionReq,
+    persist: bool,
+) -> Result<Value, String> {
+    let shell = req
+        .shell_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_shell);
+    let lang = match req.lang.as_deref().map(str::trim) {
+        Some("ja") => crate::i18n::UiLang::Ja,
+        Some("ko") => crate::i18n::UiLang::Ko,
+        Some("en") => crate::i18n::UiLang::En,
+        _ => default_lang,
+    };
+    let act = req.action.trim().to_ascii_lowercase();
+    match act.as_str() {
+        "" | "status" => {
+            let sum = crate::bond_games::get_shell_bond_summary(config_dir, shell, lang);
+            Ok(crate::bond_games::bond_summary_json(&sum))
+        }
+        "pet" => {
+            let (sum, gain, leveled_up) = crate::bond_games::record_bond_event(
+                config_dir,
+                shell,
+                crate::bond_games::BondEventKind::Pet,
+                lang,
+                persist,
+            );
+            let mut val = crate::bond_games::bond_summary_json(&sum);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("gained_xp".to_string(), json!(gain));
+                m.insert("leveled_up".to_string(), json!(leveled_up));
+            }
+            Ok(val)
+        }
+        "treat" => {
+            let (sum, gain, leveled_up) = crate::bond_games::record_bond_event(
+                config_dir,
+                shell,
+                crate::bond_games::BondEventKind::Treat,
+                lang,
+                persist,
+            );
+            let script =
+                crate::bond_games::build_treat_reaction_script(&sum, gain, leveled_up, lang);
+            let mut val = crate::bond_games::bond_summary_json(&sum);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("gained_xp".to_string(), json!(gain));
+                m.insert("leveled_up".to_string(), json!(leveled_up));
+                m.insert("sakura_script".to_string(), json!(script));
+            }
+            Ok(val)
+        }
+        "rps" => {
+            let raw_move = req.choice.as_deref().unwrap_or("");
+            let Some(user_move) = crate::bond_games::RpsMove::parse(raw_move) else {
+                return Err(format!(
+                    "Invalid RPS choice '{raw_move}' (expected rock|paper|scissors)"
+                ));
+            };
+            let (bot_move, outcome, sum, gain, script) = crate::bond_games::play_rps_round(
+                config_dir,
+                shell,
+                user_move,
+                None,
+                lang,
+                persist,
+            );
+            let mut val = crate::bond_games::bond_summary_json(&sum);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("user_move".to_string(), json!(user_move.id()));
+                m.insert("bot_move".to_string(), json!(bot_move.id()));
+                m.insert("outcome".to_string(), json!(outcome));
+                m.insert("gained_xp".to_string(), json!(gain));
+                m.insert("sakura_script".to_string(), json!(script));
+            }
+            Ok(val)
+        }
+        "quiz_next" => {
+            let q = crate::bond_games::pick_quiz_question(req.quiz_id);
+            let (prompt, choices) = match lang {
+                crate::i18n::UiLang::Ja => (q.prompt_ja, q.choices_ja),
+                crate::i18n::UiLang::Ko => (q.prompt_ko, q.choices_ko),
+                crate::i18n::UiLang::En => (q.prompt_en, q.choices_en),
+            };
+            Ok(json!({
+                "quiz_id": q.id,
+                "prompt": prompt,
+                "choices": choices,
+                "sakura_script": crate::bond_games::build_quiz_question_script(q, lang),
+            }))
+        }
+        "quiz_answer" => {
+            let Some(qid) = req.quiz_id else {
+                return Err("quiz_id is required for quiz_answer".to_string());
+            };
+            let Some(cidx) = req.choice_idx else {
+                return Err("choice_idx is required for quiz_answer".to_string());
+            };
+            let (correct, sum, gain, script) = crate::bond_games::answer_quiz_question(
+                config_dir, shell, qid, cidx, lang, persist,
+            )?;
+            let mut val = crate::bond_games::bond_summary_json(&sum);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("quiz_id".to_string(), json!(qid));
+                m.insert("correct".to_string(), json!(correct));
+                m.insert("gained_xp".to_string(), json!(gain));
+                m.insert("sakura_script".to_string(), json!(script));
+            }
+            Ok(val)
+        }
+        "reset" => {
+            let sum = if persist {
+                crate::bond_games::reset_shell_bond(config_dir, shell, lang)
+            } else {
+                crate::bond_games::summarize_bond(
+                    shell,
+                    &crate::bond_games::ShellBondRecord::default(),
+                    lang,
+                )
+            };
+            Ok(crate::bond_games::bond_summary_json(&sum))
+        }
+        other => Err(format!(
+            "Invalid bond action '{other}' (expected status|pet|treat|rps|quiz_next|quiz_answer|reset)"
+        )),
+    }
 }
 
 #[derive(Clone)]
@@ -221,6 +368,24 @@ struct AppState {
     backend: Arc<dyn ServerBackend>,
     http_port: u16,
     tcp_port: u16,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct BondActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub choice: Option<String>,
+    #[serde(default)]
+    pub quiz_id: Option<usize>,
+    #[serde(default)]
+    pub choice_idx: Option<usize>,
+    #[serde(default)]
+    pub shell_id: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -1375,6 +1540,40 @@ async fn handle_post_ambient(
     }
 }
 
+async fn handle_get_bond(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_bond())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_bond(
+    State(st): State<AppState>,
+    Json(req): Json<BondActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_bond_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -1682,6 +1881,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/ambient",
                         get(handle_get_ambient).post(handle_post_ambient),
+                    )
+                    .route(
+                        "/api/bond",
+                        get(handle_get_bond).post(handle_post_bond),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

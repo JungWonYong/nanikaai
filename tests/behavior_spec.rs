@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 17);
-    assert_eq!(disc["resource_count"], 10);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 19);
+    assert_eq!(disc["resource_count"], 11);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 10);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 11);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7036,5 +7036,221 @@ fn spec_acc_13_procedural_ambient_focus_soundscape_api_and_mcp() {
 
     handle.stop();
     let _ = stop_ambient_sound();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_comp_09_bond_level_xp_mini_games_api_and_mcp() {
+    use nanikaai::bond_games::{
+        answer_quiz_question, bond_store_path, build_bond_hub_script, build_quiz_question_script,
+        build_rps_menu_script, build_treat_reaction_script, get_shell_bond_summary,
+        pick_quiz_question, play_rps_round, record_bond_event, reset_shell_bond, BondEventKind,
+        RpsMove, RpsOutcome,
+    };
+    use nanikaai::config_store::ConfigStore;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::sstp_server::{
+        execute_bond_action_with_dir, start_dual_server, BondActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nanikaai_spec_comp_09_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Per-shell XP, daily bonus, leveling, badges, and atomic persistence
+    let (s1, g1, _) = record_bond_event(&tmp, "neo_default", BondEventKind::Treat, UiLang::Ko, true);
+    assert_eq!(g1, 18); // +8 treat + 10 daily bonus
+    assert_eq!(s1.xp, 18);
+    assert_eq!(s1.treats_given, 1);
+    assert!(bond_store_path(&tmp).exists());
+
+    // Separate shell stays isolated at Lv.1 / 0 XP
+    let other = get_shell_bond_summary(&tmp, "other_shell", UiLang::En);
+    assert_eq!(other.xp, 0);
+    assert_eq!(other.level, 1);
+
+    // 2. RPS & Quiz mechanics + invalid input rejection
+    let (bot, outcome, s2, g2, rps_script) = play_rps_round(
+        &tmp,
+        "neo_default",
+        RpsMove::Rock,
+        Some(RpsMove::Scissors),
+        UiLang::Ko,
+        true,
+    );
+    assert_eq!(bot, RpsMove::Scissors);
+    assert_eq!(outcome, RpsOutcome::Win);
+    assert_eq!(g2, 10);
+    assert!(s2.xp >= 28);
+    assert!(rps_script.contains("__bond_rps_menu__"));
+
+    let q0 = pick_quiz_question(Some(0));
+    let q_script = build_quiz_question_script(q0, UiLang::Ja);
+    assert!(q_script.contains("__bond_quiz_ans_0_"));
+    let (ok_ans, s3, g3, ans_script) =
+        answer_quiz_question(&tmp, "neo_default", q0.id, q0.correct_idx, UiLang::Ko, true)
+            .expect("valid quiz answer");
+    assert!(ok_ans);
+    assert_eq!(g3, 10);
+    assert!(s3.level >= 2);
+    assert!(ans_script.contains("__bond_quiz_next__"));
+    assert!(answer_quiz_question(&tmp, "neo_default", 999, 0, UiLang::En, false).is_err());
+    assert!(answer_quiz_question(&tmp, "neo_default", 0, 5, UiLang::En, false).is_err());
+
+    let hub_script = build_bond_hub_script(&s3, UiLang::Ko);
+    assert!(hub_script.contains("__bond_rps_menu__"));
+    assert!(hub_script.contains("__bond_quiz_next__"));
+    assert!(hub_script.contains("__bond_give_treat__"));
+    assert!(build_rps_menu_script(UiLang::En).contains("__bond_rps_rock__"));
+    assert!(build_treat_reaction_script(&s3, 8, false, UiLang::Ja).contains("__bond_hub__"));
+
+    // 3. HTTP /api/bond + MCP nanikaai_bond_game & nanikaai://bond
+    struct BondTestBackend {
+        dir: PathBuf,
+        cfg: Arc<ConfigStore>,
+    }
+    impl ServerBackend for BondTestBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_bond(&self) -> Value {
+            let active = self.cfg.get().active_shell_id;
+            let s = get_shell_bond_summary(&self.dir, &active, UiLang::Ko);
+            nanikaai::bond_games::bond_summary_json(&s)
+        }
+        fn on_bond_action(&self, req: BondActionReq) -> Result<Value, String> {
+            let active = self.cfg.get().active_shell_id;
+            execute_bond_action_with_dir(&self.dir, &active, UiLang::Ko, req, true)
+        }
+    }
+
+    let cfg = Arc::new(ConfigStore::new(Some(tmp.clone())));
+    let mut handle = start_dual_server(
+        Arc::new(BondTestBackend {
+            dir: tmp.clone(),
+            cfg,
+        }),
+        0,
+        0,
+    )
+    .expect("start dual server for SPEC-COMP-09");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/bond
+    let g: Value = client
+        .get(format!("{base}/api/bond?lang=ko"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(g["ok"], true);
+    assert!(g["level"].as_u64().unwrap_or(0) >= 2);
+    assert!(g["xp"].as_u64().unwrap_or(0) >= 38);
+
+    // POST /api/bond treat + rps + invalid choice 400
+    let treat_resp: Value = client
+        .post(format!("{base}/api/bond"))
+        .json(&json!({ "action": "treat", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(treat_resp["ok"], true);
+    assert_eq!(treat_resp["gained_xp"], 8);
+
+    let rps_resp: Value = client
+        .post(format!("{base}/api/bond"))
+        .json(&json!({ "action": "rps", "choice": "paper", "lang": "en" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(rps_resp["ok"], true);
+    assert_eq!(rps_resp["user_move"], "paper");
+
+    let bad_resp = client
+        .post(format!("{base}/api/bond"))
+        .json(&json!({ "action": "rps", "choice": "lizard" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_resp.status().as_u16(), 400);
+
+    // MCP nanikaai://bond & nanikaai_bond_game
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://bond" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(mcp_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("neo_default"));
+
+    let mcp_tool: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 902,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_bond_game",
+                "arguments": { "action": "quiz_next", "quiz_id": 1, "lang": "ko" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_tool["result"]["isError"], false);
+    assert_eq!(mcp_tool["result"]["structuredContent"]["quiz_id"], 1);
+
+    let reset = reset_shell_bond(&tmp, "neo_default", UiLang::Ko);
+    assert_eq!(reset.xp, 0);
+    assert_eq!(reset.level, 1);
+
+    handle.stop();
     let _ = fs::remove_dir_all(&tmp);
 }

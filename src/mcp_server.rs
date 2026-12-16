@@ -647,6 +647,52 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_bond_game",
+            "description": "Interact with NanikaAi's per-shell Bond Level (XP/Lv.1-10/badges) and offline 30-second micro-break mini-games (Rock-Paper-Scissors, trivia quiz, giving treats, head-patting).",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "pet", "treat", "rps", "quiz_next", "quiz_answer", "reset"],
+                        "description": "Action to perform (default: 'status')."
+                    },
+                    "choice": {
+                        "type": "string",
+                        "enum": ["rock", "paper", "scissors"],
+                        "description": "User move for action='rps'."
+                    },
+                    "quiz_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Quiz question ID (for quiz_next override or quiz_answer)."
+                    },
+                    "choice_idx": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2,
+                        "description": "Selected choice index 0..=2 (for action='quiz_answer')."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"],
+                        "description": "Optional language override."
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, displays the reaction/game card in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -716,6 +762,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://ambient",
             "name": "Procedural Ambient Focus Soundscape",
             "description": "Current playback state, preset, volume, Pomodoro sync toggle, and available 100% offline procedural soundscape presets.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://bond",
+            "name": "Companion Bond Level & Mini-Game Stats",
+            "description": "Per-shell Bond Level (Lv.1-10), XP progress, relationship title, unlocked badges, and mini-game win stats.",
             "mimeType": "application/json"
         }),
     ]
@@ -1540,6 +1592,35 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_bond_game" => {
+            let req = crate::sstp_server::BondActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                choice: args.get("choice").and_then(Value::as_str).map(String::from),
+                quiz_id: args
+                    .get("quiz_id")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+                choice_idx: args
+                    .get("choice_idx")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+                shell_id: None,
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_bond_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -1587,6 +1668,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://focus/stats" => backend.get_focus(),
         "nanikaai://briefing/today" => backend.get_briefing(),
         "nanikaai://ambient" => backend.get_ambient(),
+        "nanikaai://bond" => backend.get_bond(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);
