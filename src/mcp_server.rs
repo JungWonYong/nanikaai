@@ -693,6 +693,40 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_slash_command",
+            "description": "Execute a fast offline NanikaAi slash command (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings) without invoking an LLM.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Slash command string starting with '/' (e.g., '/help', '/pomo start', '/memo Buy coffee', '/ambient rain')."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"],
+                        "description": "Optional UI language override."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, validates and parses the command without mutating state."
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, displays the command output in the mascot balloon."
+                    }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -768,6 +802,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://bond",
             "name": "Companion Bond Level & Mini-Game Stats",
             "description": "Per-shell Bond Level (Lv.1-10), XP progress, relationship title, unlocked badges, and mini-game win stats.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://commands",
+            "name": "Offline Slash Command Catalog",
+            "description": "Full catalog of 13 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings) with aliases and usage.",
             "mimeType": "application/json"
         }),
     ]
@@ -1621,6 +1661,30 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_slash_command" => {
+            let cmd = args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let req = crate::sstp_server::SlashCommandReq {
+                command: cmd,
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                dry_run: args
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_slash_command(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -1669,6 +1733,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://briefing/today" => backend.get_briefing(),
         "nanikaai://ambient" => backend.get_ambient(),
         "nanikaai://bond" => backend.get_bond(),
+        "nanikaai://commands" => backend.get_commands(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

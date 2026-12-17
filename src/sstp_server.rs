@@ -227,6 +227,193 @@ pub trait ServerBackend: Send + Sync + 'static {
         let dir = crate::config_store::default_user_data_dir();
         execute_bond_action_with_dir(&dir, "neo_default", crate::i18n::UiLang::En, req, true)
     }
+    fn get_commands(&self) -> Value {
+        crate::slash_commands::catalog_json(crate::i18n::UiLang::En)
+    }
+    fn on_slash_command(&self, req: SlashCommandReq) -> Result<Value, String> {
+        execute_slash_command_on_backend(self, req, crate::i18n::UiLang::En)
+    }
+}
+
+pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
+    backend: &B,
+    req: SlashCommandReq,
+    default_lang: crate::i18n::UiLang,
+) -> Result<Value, String> {
+    let raw = req.command.trim();
+    let Some(parsed) = crate::slash_commands::parse_slash_command(raw) else {
+        return Err("Slash command must start with '/' (e.g., '/help' or '/pomo start')".to_string());
+    };
+    let lang = match req.lang.as_deref().map(str::trim) {
+        Some("ja") => crate::i18n::UiLang::Ja,
+        Some("ko") => crate::i18n::UiLang::Ko,
+        Some("en") => crate::i18n::UiLang::En,
+        _ => default_lang,
+    };
+    if !parsed.known {
+        let safe = crate::slash_commands::sanitize_sakura_echo(&parsed.command, 32);
+        return Err(format!("Unknown slash command '/{safe}' (try /help)"));
+    }
+    if req.dry_run {
+        let def = crate::slash_commands::find_command_exact(&parsed.command);
+        return Ok(json!({
+            "dry_run": true,
+            "command": parsed.command,
+            "args": parsed.args,
+            "usage": def.map(|d| d.usage(lang)).unwrap_or(""),
+            "description": def.map(|d| d.desc(lang)).unwrap_or(""),
+        }));
+    }
+    let result = match parsed.command.as_str() {
+        "help" => {
+            let mut cat = crate::slash_commands::catalog_json(lang);
+            if let Some(m) = cat.as_object_mut() {
+                m.insert(
+                    "sakura_script".to_string(),
+                    json!(crate::slash_commands::build_slash_palette_script(lang)),
+                );
+            }
+            cat
+        }
+        "pomo" => {
+            let act = if parsed.args.is_empty() {
+                "toggle".to_string()
+            } else {
+                parsed.args.split_whitespace().next().unwrap_or("toggle").to_string()
+            };
+            backend.on_focus_action(FocusActionReq {
+                action: Some(act),
+                ..Default::default()
+            })?
+        }
+        "ambient" => {
+            let arg = parsed.args.trim().to_ascii_lowercase();
+            let (action, preset) = if arg.is_empty() {
+                ("toggle".to_string(), None)
+            } else if arg == "stop" || arg == "off" {
+                ("stop".to_string(), None)
+            } else if arg == "start" || arg == "on" || arg == "toggle" || arg == "status" {
+                (arg, None)
+            } else {
+                let norm = match arg.as_str() {
+                    "brown" => "brown_noise",
+                    "lofi" => "lofi_drone",
+                    other => other,
+                };
+                ("start".to_string(), Some(norm.to_string()))
+            };
+            backend.on_ambient_action(AmbientActionReq {
+                action,
+                preset,
+                volume: None,
+                sync_pomodoro: None,
+                dry_run: false,
+            })?
+        }
+        "brief" => backend.on_briefing_action(BriefingActionReq {
+            action: Some(if req.speak { "speak" } else { "preview" }.to_string()),
+            lang: req.lang.clone(),
+        })?,
+        "memo" => {
+            if parsed.args.is_empty() {
+                backend.get_memos()
+            } else {
+                if crate::accessory_utils::sanitize_clipboard_for_ai(&parsed.args).is_err() {
+                    return Err("Refused to save sensitive secret/credential into sticky memo.".to_string());
+                }
+                backend.on_memo_action(MemoActionReq {
+                    action: Some("add".to_string()),
+                    text: Some(parsed.args.clone()),
+                    id: None,
+                })?
+            }
+        }
+        "capture" => {
+            if parsed.args.is_empty() {
+                return Err("Provide text after /capture (or trigger from GUI for clipboard capture).".to_string());
+            }
+            backend.on_capture_action(CaptureReq {
+                text: Some(parsed.args.clone()),
+                target: Some("auto".to_string()),
+                title: None,
+                dry_run: false,
+            })?
+        }
+        "diary" => backend.get_diary(),
+        "bond" => {
+            let sub = parsed
+                .args
+                .split_whitespace()
+                .next()
+                .unwrap_or("status")
+                .to_ascii_lowercase();
+            let (action, choice) = match sub.as_str() {
+                "" | "hub" | "status" => ("status".to_string(), None),
+                "treat" | "pet" => (sub, None),
+                "quiz" | "quiz_next" => ("quiz_next".to_string(), None),
+                "rps" => {
+                    let mv = parsed.args.split_whitespace().nth(1).unwrap_or("rock");
+                    ("rps".to_string(), Some(mv.to_string()))
+                }
+                "rock" | "paper" | "scissors" => ("rps".to_string(), Some(sub)),
+                other => return Err(format!("Invalid /bond subcommand '{other}' (expected hub|treat|pet|rps|quiz)")),
+            };
+            backend.on_bond_action(BondActionReq {
+                action,
+                choice,
+                quiz_id: None,
+                choice_idx: None,
+                shell_id: None,
+                lang: req.lang.clone(),
+                speak: req.speak,
+            })?
+        }
+        "backlog" => {
+            if parsed.args.is_empty() {
+                backend.get_backlog()
+            } else {
+                backend.on_backlog_action(BacklogActionReq {
+                    action: "search".to_string(),
+                    query: Some(parsed.args.clone()),
+                    pinned_only: Some(false),
+                    limit: Some(10),
+                    ..Default::default()
+                })?
+            }
+        }
+        "pins" => backend.on_backlog_action(BacklogActionReq {
+            action: "list".to_string(),
+            query: None,
+            pinned_only: Some(true),
+            limit: Some(20),
+            ..Default::default()
+        })?,
+        "calendar" => backend.get_calendar(),
+        "quiet" => {
+            let cur = backend
+                .get_settings()
+                .get("quiet_mode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let next = match parsed.args.trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                "" | "toggle" => !cur,
+                other => return Err(format!("Invalid /quiet argument '{other}' (expected on|off|toggle)")),
+            };
+            backend.on_update_settings(SettingsPatchReq {
+                quiet_mode: Some(next),
+                ..Default::default()
+            })?
+        }
+        "settings" => backend.get_settings(),
+        _ => unreachable!(),
+    };
+    Ok(json!({
+        "command": parsed.command,
+        "args": parsed.args,
+        "result": result,
+    }))
 }
 
 pub fn execute_bond_action_with_dir(
@@ -384,6 +571,18 @@ pub struct BondActionReq {
     pub shell_id: Option<String>,
     #[serde(default)]
     pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct SlashCommandReq {
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
     #[serde(default)]
     pub speak: bool,
 }
@@ -1574,6 +1773,40 @@ async fn handle_post_bond(
     }
 }
 
+async fn handle_get_commands(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_commands())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_commands(
+    State(st): State<AppState>,
+    Json(req): Json<SlashCommandReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_slash_command(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -1885,6 +2118,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/bond",
                         get(handle_get_bond).post(handle_post_bond),
+                    )
+                    .route(
+                        "/api/commands",
+                        get(handle_get_commands).post(handle_post_commands),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

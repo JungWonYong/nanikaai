@@ -2372,7 +2372,15 @@ impl BalloonWindowState {
 
             let phys_w = ((logical_w as f32) * scale).round().max(1.0) as u32;
             let phys_h = ((logical_h as f32) * scale).round().max(1.0) as u32;
-            let mut canvas = RgbaBitmap::new_transparent(phys_w, phys_h);
+            let mut canvas = std::mem::replace(
+                &mut self.last_render_bmp,
+                RgbaBitmap {
+                    width: 0,
+                    height: 0,
+                    data: Vec::new(),
+                },
+            );
+            canvas.reset_transparent(phys_w, phys_h);
 
             let cx0 = left_out * scale;
             let cy0 = top_out * scale;
@@ -2841,7 +2849,15 @@ impl CommunicateWindowState {
         let (logical_w, logical_h) = self.win_size;
         let pw = ((logical_w as f32) * scale).round().max(1.0) as u32;
         let ph = ((logical_h as f32) * scale).round().max(1.0) as u32;
-        let mut canvas = RgbaBitmap::new_transparent(pw, ph);
+        let mut canvas = std::mem::replace(
+            &mut self.last_render_bmp,
+            RgbaBitmap {
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+            },
+        );
+        canvas.reset_transparent(pw, ph);
 
         // Generous 10pt transparent glow margin around pill so shadow/aura never touches window edges
         let px0 = 10.0 * scale;
@@ -2886,11 +2902,28 @@ impl CommunicateWindowState {
         // Generously padded header inside pill localized by UI language (shows attached image chip when present)
         let ui_str = crate::i18n::ui_strings(ui_lang);
         let hdr_font = 10.5 * scale;
-        let (hdr_text, hdr_col) = if let Some(ref img) = self.attached_image {
-            let short_name: String = img.file_name.chars().take(24).collect();
-            (format!("🖼 {short_name} ({}x{})", img.width, img.height), (110, 231, 183))
+        let slash_hint = if self.attached_image.is_none() {
+            crate::slash_commands::format_inline_hint(&self.text, ui_lang)
         } else {
-            (ui_str.comm_header.to_string(), (147, 197, 253))
+            None
+        };
+        let (hdr_text, hdr_col, right_hint, right_col) = if let Some(ref img) = self.attached_image {
+            let short_name: String = img.file_name.chars().take(24).collect();
+            (
+                format!("🖼 {short_name} ({}x{})", img.width, img.height),
+                (110, 231, 183),
+                "Enter · Esc".to_string(),
+                (125, 152, 198),
+            )
+        } else if let Some((s_left, s_right)) = slash_hint {
+            (s_left, (110, 231, 183), s_right, (125, 211, 252))
+        } else {
+            (
+                ui_str.comm_header.to_string(),
+                (147, 197, 253),
+                "Enter · Esc".to_string(),
+                (125, 152, 198),
+            )
         };
         text_renderer.draw_inline_text(
             &mut canvas,
@@ -2906,14 +2939,14 @@ impl CommunicateWindowState {
         let hint_font = 9.5 * scale;
         text_renderer.draw_inline_text(
             &mut canvas,
-            "Enter · Esc",
-            (328.0 * scale).round() as i32,
-            (18.5 * scale).round() as i32,
+            &right_hint,
             (318.0 * scale).round() as i32,
-            (398.0 * scale).round() as i32,
+            (18.5 * scale).round() as i32,
+            (314.0 * scale).round() as i32,
+            (402.0 * scale).round() as i32,
             hint_font,
             hint_font * 1.25,
-            (125, 152, 198),
+            right_col,
         );
 
         // Top-right Close (×) button inside pill header
@@ -3178,6 +3211,7 @@ enum MenuCommand {
     ShowMorningBriefing,
     ShowAmbientMixer,
     ShowBondHub,
+    ShowSlashPalette,
     ShowQuickMemos,
     ShowCalendarAgenda,
     ResetDefaultSkin,
@@ -4787,6 +4821,36 @@ impl ServerBackend for GuiServerBackend {
         )?;
         if speak {
             if let Some(script) = val.get("sakura_script").and_then(|v| v.as_str()) {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(script)));
+                }
+            }
+        }
+        Ok(val)
+    }
+
+    fn get_commands(&self) -> Value {
+        let cfg = self.config_store.get();
+        let ui_lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        crate::slash_commands::catalog_json(ui_lang)
+    }
+
+    fn on_slash_command(
+        &self,
+        req: crate::sstp_server::SlashCommandReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let ui_lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let val = crate::sstp_server::execute_slash_command_on_backend(self, req, ui_lang)?;
+        if speak {
+            if let Some(script) = val
+                .get("result")
+                .and_then(|r| r.get("sakura_script"))
+                .and_then(Value::as_str)
+            {
                 if !script.is_empty() {
                     let _ = self
                         .proxy
@@ -6599,6 +6663,250 @@ impl AppRuntime {
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
     }
 
+    fn show_slash_palette_in_balloon(&mut self) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let script = crate::slash_commands::build_slash_palette_script(self.effective_ui_lang());
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    /// Executes an offline `/` slash command instantaneously (< 5ms, 0 LLM calls).
+    fn try_execute_slash_command(&mut self, raw_input: &str) -> bool {
+        let Some(parsed) = crate::slash_commands::parse_slash_command(raw_input) else {
+            return false;
+        };
+        let lang = self.effective_ui_lang();
+        if !parsed.known {
+            let script =
+                crate::slash_commands::build_unknown_command_script(&parsed.command, lang);
+            let _ = self
+                .proxy
+                .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+            return true;
+        }
+        match parsed.command.as_str() {
+            "help" => self.show_slash_palette_in_balloon(),
+            "pomo" => {
+                let sub = parsed
+                    .args
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("toggle")
+                    .to_ascii_lowercase();
+                if sub == "report" || sub == "stats" {
+                    let summary = crate::focus_stats::current_focus_summary();
+                    let script = crate::focus_stats::build_focus_report_script(&summary, lang);
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                } else {
+                    self.apply_pomodoro_action(&sub);
+                    self.rebuild_tray_menu();
+                    self.redraw_settings_panel();
+                }
+            }
+            "ambient" => {
+                let arg = parsed.args.trim().to_ascii_lowercase();
+                if arg.is_empty() {
+                    self.show_ambient_mixer_in_balloon();
+                } else if arg == "stop" || arg == "off" {
+                    let _ = crate::ambient_sound::stop_ambient_sound();
+                    self.show_ambient_mixer_in_balloon();
+                } else {
+                    let norm = match arg.as_str() {
+                        "brown" => "brown_noise",
+                        "lofi" => "lofi_drone",
+                        other => other,
+                    };
+                    if crate::ambient_sound::is_valid_ambient_preset(norm) {
+                        let cfg = self.config_store.update(ConfigPatch {
+                            ambient_sound_preset: Some(norm.to_string()),
+                            ..Default::default()
+                        });
+                        if !cfg.quiet_mode {
+                            let _ = crate::ambient_sound::start_ambient_sound(
+                                Some(&cfg.ambient_sound_preset),
+                                Some(cfg.ambient_sound_volume),
+                                Some(cfg.ambient_sync_pomodoro),
+                                self.smoke_mode,
+                            );
+                        }
+                    }
+                    self.show_ambient_mixer_in_balloon();
+                }
+            }
+            "brief" => self.show_morning_briefing(),
+            "memo" => {
+                if parsed.args.is_empty() {
+                    self.show_quick_memos_in_balloon();
+                } else if crate::accessory_utils::sanitize_clipboard_for_ai(&parsed.args).is_err() {
+                    let msg = match lang {
+                        crate::i18n::UiLang::Ja => "\\_q\\0\\s[1]🔒 APIキーや機密情報を含むため、付箋メモへの保存をブロックしたよ。\\_q\\e",
+                        crate::i18n::UiLang::Ko => "\\_q\\0\\s[1]🔒 API 키나 기밀 정보가 감지되어 퀵 메모 저장을 차단했어요.\\_q\\e",
+                        crate::i18n::UiLang::En => "\\_q\\0\\s[1]🔒 Blocked saving sensitive secret/credential to sticky memo.\\_q\\e",
+                    };
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(msg)));
+                } else {
+                    let store =
+                        crate::accessory_utils::MemoStore::new(&self.config_store.config_dir);
+                    let _ = store.add(&parsed.args);
+                    self.show_quick_memos_in_balloon();
+                }
+            }
+            "capture" => {
+                if parsed.args.is_empty() {
+                    self.quick_capture_from_clipboard();
+                } else if let Ok(plan) = crate::quick_capture::parse_brain_dump(
+                    &parsed.args,
+                    None,
+                    crate::quick_capture::CaptureTarget::Auto,
+                ) {
+                    let res = crate::quick_capture::execute_quick_capture(
+                        &plan,
+                        &self.config_store.config_dir,
+                        self.smoke_mode,
+                    );
+                    let script = crate::quick_capture::build_capture_summary_script(&res, lang);
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+            "diary" => {
+                if self.diary.as_ref().is_some_and(|d| d.visible) {
+                    self.hide_diary_window();
+                } else {
+                    self.open_diary_window();
+                }
+            }
+            "bond" => {
+                let sub = parsed
+                    .args
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("hub")
+                    .to_ascii_lowercase();
+                let cfg = self.config_store.get();
+                match sub.as_str() {
+                    "treat" => {
+                        let (sum, gain, lvl_up) = crate::bond_games::record_bond_event(
+                            &self.config_store.config_dir,
+                            &cfg.active_shell_id,
+                            crate::bond_games::BondEventKind::Treat,
+                            lang,
+                            !self.smoke_mode,
+                        );
+                        let script =
+                            crate::bond_games::build_treat_reaction_script(&sum, gain, lvl_up, lang);
+                        let _ = self
+                            .proxy
+                            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                    }
+                    "rps" => {
+                        let script = crate::bond_games::build_rps_menu_script(lang);
+                        let _ = self
+                            .proxy
+                            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                    }
+                    "quiz" => {
+                        let q = crate::bond_games::pick_quiz_question(None);
+                        let script = crate::bond_games::build_quiz_question_script(q, lang);
+                        let _ = self
+                            .proxy
+                            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                    }
+                    _ => self.show_bond_hub_in_balloon(),
+                }
+            }
+            "backlog" => {
+                if parsed.args.is_empty() {
+                    self.show_backlog_in_balloon();
+                } else {
+                    let hits = self.backlog.search(&parsed.args, false, 6);
+                    let safe_q = crate::slash_commands::sanitize_sakura_echo(&parsed.args, 32);
+                    let mut script = match lang {
+                        crate::i18n::UiLang::Ja => format!("\\_q\\0\\s[0]🔎 バックログ検索「{safe_q}」（{}件）\\n", hits.len()),
+                        crate::i18n::UiLang::Ko => format!("\\_q\\0\\s[0]🔎 백로그 검색「{safe_q}」({}건)\\n", hits.len()),
+                        crate::i18n::UiLang::En => format!("\\_q\\0\\s[0]🔎 Backlog search \"{safe_q}\" ({} hits)\\n", hits.len()),
+                    };
+                    for h in hits.iter().take(6) {
+                        let raw_txt = if !h.sakura_text.is_empty() {
+                            h.sakura_text.as_str()
+                        } else {
+                            h.kero_text.as_str()
+                        };
+                        let snippet = crate::slash_commands::sanitize_sakura_echo(raw_txt, 56);
+                        let pin_mark = if h.pinned { "📌" } else { "•" };
+                        script.push_str(&format!("{pin_mark} [{}] {snippet}\\n", h.timestamp));
+                    }
+                    let footer = match lang {
+                        crate::i18n::UiLang::Ja => "\\q[🗂 全履歴,__slash_cmd_backlog__] \\q[📌 ピン一覧,__slash_cmd_pins__]\\_q\\e",
+                        crate::i18n::UiLang::Ko => "\\q[🗂 전체 기록,__slash_cmd_backlog__] \\q[📌 핀 목록,__slash_cmd_pins__]\\_q\\e",
+                        crate::i18n::UiLang::En => "\\q[🗂 Full History,__slash_cmd_backlog__] \\q[📌 Pinned,__slash_cmd_pins__]\\_q\\e",
+                    };
+                    script.push_str(footer);
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+            "pins" => self.show_pinned_backlog_in_balloon(),
+            "calendar" => self.show_calendar_agenda_in_balloon(),
+            "quiet" => {
+                let cur = self.config_store.get().quiet_mode;
+                let next = match parsed.args.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => !cur,
+                };
+                self.config_store.update(ConfigPatch {
+                    quiet_mode: Some(next),
+                    ..Default::default()
+                });
+                if next {
+                    let _ = crate::ambient_sound::stop_ambient_sound();
+                }
+                self.rebuild_tray_menu();
+                self.redraw_settings_panel();
+                let msg = match (next, lang) {
+                    (true, crate::i18n::UiLang::Ja) => "\\_q\\0\\s[0]🌙 おやすみモードを ON にしたよ。静かに見守るね。\\_q\\e",
+                    (false, crate::i18n::UiLang::Ja) => "\\_q\\0\\s[5]☀️ おやすみモードを解除したよ！またよろしくね！\\_q\\e",
+                    (true, crate::i18n::UiLang::Ko) => "\\_q\\0\\s[0]🌙 방해 금지 모드를 켰어요. 조용히 곁에 있을게요.\\_q\\e",
+                    (false, crate::i18n::UiLang::Ko) => "\\_q\\0\\s[5]☀️ 방해 금지 모드를 해제했어요! 다시 함께해요!\\_q\\e",
+                    (true, crate::i18n::UiLang::En) => "\\_q\\0\\s[0]🌙 Quiet Mode enabled. I'll stay silent until you call.\\_q\\e",
+                    (false, crate::i18n::UiLang::En) => "\\_q\\0\\s[5]☀️ Quiet Mode disabled! Ready to chat anytime.\\_q\\e",
+                };
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(msg)));
+            }
+            "settings" => {
+                self.open_settings_panel();
+                let tab_opt = match parsed.args.trim().to_ascii_lowercase().as_str() {
+                    "0" | "appearance" | "look" => Some(0),
+                    "1" | "os" | "tools" => Some(1),
+                    "2" | "voice" | "tts" => Some(2),
+                    "3" | "ai" | "model" => Some(3),
+                    _ => None,
+                };
+                if let Some(t) = tab_opt {
+                    if let Some(ref mut sw) = self.settings {
+                        sw.model.select_tab(t);
+                    }
+                }
+                self.redraw_settings_panel();
+            }
+            _ => self.show_slash_palette_in_balloon(),
+        }
+        true
+    }
+
     fn award_bond_xp_silently(&self, kind: crate::bond_games::BondEventKind) {
         if self.smoke_mode {
             return;
@@ -7645,6 +7953,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowBondHub,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_slash_palette.to_string(),
+                cmd: MenuCommand::ShowSlashPalette,
+            });
+            rows.push(MenuRow {
                 label: format!("  {}", ui_s.menu_show_backlog),
                 cmd: MenuCommand::ShowBacklog,
             });
@@ -8108,6 +8420,11 @@ impl AppRuntime {
             ui_s.menu_bond_hub.trim(),
             MenuCommand::ShowBondHub,
         );
+        add_item(
+            &view_sub,
+            ui_s.menu_slash_palette.trim(),
+            MenuCommand::ShowSlashPalette,
+        );
         add_item(&view_sub, ui_s.menu_show_backlog, MenuCommand::ShowBacklog);
         add_item(&view_sub, ui_s.menu_copy_last, MenuCommand::CopyLastReply);
         add_item(&view_sub, ui_s.menu_next_monitor, MenuCommand::MoveNextMonitor);
@@ -8555,6 +8872,9 @@ impl AppRuntime {
             }
             MenuCommand::ShowBondHub => {
                 self.show_bond_hub_in_balloon();
+            }
+            MenuCommand::ShowSlashPalette => {
+                self.show_slash_palette_in_balloon();
             }
             MenuCommand::ShowQuickMemos => {
                 self.show_quick_memos_in_balloon();
@@ -9472,6 +9792,12 @@ impl AppRuntime {
         if trimmed.is_empty() && images.is_empty() {
             return;
         }
+        if images.is_empty() && crate::slash_commands::is_slash_command(&trimmed) {
+            self.auto_talk_last = Instant::now();
+            if self.try_execute_slash_command(&trimmed) {
+                return;
+            }
+        }
         self.auto_talk_last = Instant::now();
         self.award_bond_xp_silently(crate::bond_games::BondEventKind::Chat);
         // Immediate visual responsiveness: character reacts & thinking indicator appears synchronously (< 50ms)
@@ -10238,6 +10564,13 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.show_bond_hub_in_balloon();
+                        } else if let Some(cmd_name) = cid
+                            .strip_prefix("__slash_cmd_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let _ = self.try_execute_slash_command(&format!("/{cmd_name}"));
                         } else if cid == "__bond_rps_menu__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -10785,6 +11118,15 @@ impl AppRuntime {
                         cw.text.clear();
                         cw.hide_and_release();
                         self.pending_auto_talk_actions = None;
+                    }
+                }
+                Key::Named(NamedKey::Tab) => {
+                    if cw.ime_preedit.is_empty() {
+                        if let Some(completed) =
+                            crate::slash_commands::autocomplete_slash_input(&cw.text)
+                        {
+                            cw.text = completed;
+                        }
                     }
                 }
                 Key::Named(NamedKey::Backspace) => {
@@ -11520,6 +11862,26 @@ impl AppRuntime {
                     let _ = sb
                         .last_render_bmp
                         .save_png(&proof_dir.join("proof-bond-rps-ko.png"));
+                }
+                if let Some(ref mut cw) = self.communicate {
+                    cw.focused = true;
+                    cw.cursor_on = true;
+                    cw.ime_preedit.clear();
+                    cw.text = "/po".to_string();
+                    let _ = cw
+                        .render_bitmap(&mut self.text_renderer, 2.0, 0.45, crate::i18n::UiLang::Ko)
+                        .save_png(&proof_dir.join("proof-comm-slash-ko.png"));
+                    cw.text.clear();
+                }
+                let palette_script =
+                    crate::slash_commands::build_slash_palette_script(crate::i18n::UiLang::Ko);
+                self.playback.enqueue(parse_dialogue(&palette_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-slash-palette-ko.png"));
                 }
                 self.config_store.update(ConfigPatch {
                     ui_language: Some(prev_lang),

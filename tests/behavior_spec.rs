@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 19);
-    assert_eq!(disc["resource_count"], 11);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 20);
+    assert_eq!(disc["resource_count"], 12);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 11);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 12);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7250,6 +7250,191 @@ fn spec_comp_09_bond_level_xp_mini_games_api_and_mcp() {
     let reset = reset_shell_bond(&tmp, "neo_default", UiLang::Ko);
     assert_eq!(reset.xp, 0);
     assert_eq!(reset.level, 1);
+
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
+    use nanikaai::accessory_utils::MemoStore;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::slash_commands::{
+        autocomplete_slash_input, build_slash_palette_script, build_unknown_command_script,
+        format_inline_hint, parse_slash_command, suggest_slash_commands, SLASH_COMMANDS,
+    };
+    use nanikaai::sstp_server::{start_dual_server, MemoActionReq, ServerBackend};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
+    assert_eq!(SLASH_COMMANDS.len(), 13);
+    assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
+    assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
+    assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
+    let (h_left, h_right) = format_inline_hint("/po", UiLang::Ko).expect("inline hint");
+    assert!(h_left.contains("/pomo"));
+    assert!(h_right.contains("Tab"));
+    assert_eq!(
+        suggest_slash_commands("/메모", 2).first().map(|d| d.name),
+        Some("memo")
+    );
+    let parsed_ko = parse_slash_command("/포모 report").unwrap();
+    assert!(parsed_ko.known && parsed_ko.command == "pomo" && parsed_ko.args == "report");
+    let pal = build_slash_palette_script(UiLang::Ko);
+    assert!(pal.contains("__slash_cmd_pomo__") && pal.contains("__slash_cmd_bond__"));
+    let unk = build_unknown_command_script("bad\\s[9]cmd", UiLang::Ja);
+    assert!(!unk.contains("\\s[9]"));
+
+    // 2. HTTP GET/POST /api/commands + MCP nanikaai_slash_command & nanikaai://commands
+    let tmp = std::env::temp_dir().join(format!("nanikaai_spec_ui_08_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    struct SlashTestBackend {
+        dir: PathBuf,
+    }
+    impl ServerBackend for SlashTestBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_memos(&self) -> Value {
+            let store = MemoStore::new(&self.dir);
+            json!({ "memos": store.list() })
+        }
+        fn on_memo_action(&self, req: MemoActionReq) -> Result<Value, String> {
+            let store = MemoStore::new(&self.dir);
+            if req.action.as_deref() == Some("add") {
+                let text = req.text.unwrap_or_default();
+                let item = store.add(&text)?;
+                Ok(json!({ "added": item, "memos": store.list() }))
+            } else {
+                Ok(json!({ "memos": store.list() }))
+            }
+        }
+    }
+
+    let mut handle = start_dual_server(Arc::new(SlashTestBackend { dir: tmp.clone() }), 0, 0)
+        .expect("start dual server for SPEC-UI-08");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/commands
+    let cat: Value = client
+        .get(format!("{base}/api/commands"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(cat["ok"], true);
+    assert_eq!(cat["count"], 13);
+
+    // POST /api/commands dry_run
+    let dry: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/pomo start", "dry_run": true, "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(dry["ok"], true);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["command"], "pomo");
+
+    // POST /api/commands /memo <text> adds memo offline
+    let memo_ok: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/memo Buy oat milk" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(memo_ok["ok"], true);
+    assert_eq!(memo_ok["command"], "memo");
+    assert_eq!(memo_ok["result"]["memos"].as_array().unwrap().len(), 1);
+
+    // POST /api/commands /memo with synthetic secret -> 400 Bad Request
+    let secret_str = format!("/memo {}1234567890abcdefghijklmno", "sk-");
+    let memo_sec = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": secret_str }))
+        .send()
+        .unwrap();
+    assert_eq!(memo_sec.status().as_u16(), 400);
+
+    // POST /api/commands unknown command -> 400 Bad Request
+    let unk_resp = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/doesnotexist" }))
+        .send()
+        .unwrap();
+    assert_eq!(unk_resp.status().as_u16(), 400);
+
+    // MCP nanikaai://commands & nanikaai_slash_command
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1001,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://commands" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(mcp_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("/pomo"));
+
+    let mcp_tool: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1002,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_slash_command",
+                "arguments": { "command": "/help", "lang": "ko" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_tool["result"]["isError"], false);
+    assert_eq!(mcp_tool["result"]["structuredContent"]["command"], "help");
 
     handle.stop();
     let _ = fs::remove_dir_all(&tmp);

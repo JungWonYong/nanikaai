@@ -1,7 +1,7 @@
 # 何か藍 (`NanikaAi`) — 現行動作仕様および自動検証基準 (`BEHAVIOR_SPEC`)
 
-- **Document Version**: `v1.28.0`
-- **Target Software**: `nanikaai` `v0.1.22+`
+- **Document Version**: `v1.29.0`
+- **Target Software**: `nanikaai` `v0.1.23+`
 - **Purpose**: テスト実行前の機密・個人情報・AI指示配置境界検査（Phase 0）、改修後の自動動作確認テスト（`cargo test` / `--smoke-test` / 静的監査）における合否基準、変更内容に応じた検証ティアおよび結果報告様式を定義する。
 
 ---
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 現行動作仕様および判定基準一覧（61 項目）
+## 2. 現行動作仕様および判定基準一覧（62 項目）
 
 | 仕様 ID | 領域 | 期待される現行動作（仕様） | 合格基準（パス条件） | 検証手段 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -50,7 +50,7 @@
 | `SPEC-SRV-02` | HTTP 操作 API | `POST /api/speak`・`/api/chat`・`/api/event`・`/api/skin`・`/api/provider`・`/api/voice`・`/api/settings`・`/api/memos`・`/api/calendar` を処理する | 正常ペイロードで `200 OK`、必須項目欠落や不正値（空 `script`/`message`/`provider`、不正 `tts_engine`/`install_aivm_uuid`/`uninstall_aivm_uuid`、範囲外/非有限の透明度・拡大率・話速・抑揚、SSRF 対象 ICS URL）で `400 Bad Request` を返すこと | `behavior_spec` |
 | `SPEC-SRV-03` | SSTP 互換 | HTTP `/sstp` および生 TCP `SSTP/1.4` 要求を受理する | HTTP `/sstp` が `200 OK`＋`X-Actions`、TCP `SSTP/1.4` が `200 OK`＋`Charset: UTF-8` を返し、空 `Script` に `400 Bad Request` を返すこと | `behavior_spec` / `--smoke-test` |
 | `SPEC-SRV-04` | 自動監査・保守 | 個人パス・機密・未処理マーカーをリポジトリへ混入させない | 追跡対象ファイルに未処理の作業待ち・仮置き注記やローカル個人パスが `0` 件であること | `verify_behavior.py` |
-| `SPEC-SRV-05` | ローカル MCP サーバー | `127.0.0.1` 限定で Streamable HTTP JSON-RPC 2.0 MCP サーバー（`GET /mcp` 発見・接続設定スニペット、`POST /mcp` `initialize`/`notifications/initialized`/`ping`/`tools/list`/`tools/call`/`resources/list`/`resources/read`）を提供し、外部 AI エージェントから発話・見開きタスクダイアリー（計画/更新/クリア/Markdown 出力）・付箋メモ・クイック整理（ブレインダンプ自動振分）・デイリーブリーフィング・発話バックログ検索/ピン固定・集中環境音ミキサー制御・絆レベル/ミニ遊び・感情朗読・オフライン知識庫検索・ポモドーロ集中制御/ストリーク参照・状態/履歴/予定参照を安全に実行できること | 外部 `Origin` が `403 Forbidden` で遮断され、ループバック接続で 19 ツール・11 リソースが 3 秒以内 SLA で動作し、`nanikaai_speak` の平文タグ注入防止・`nanikaai_memo_add` の機密遮断・`nanikaai_narrate` の `.env`/秘密パス遮断・`api_key`/`ics_urls` 非露出・`>128 KiB` ペイロード `413` 拒否が全件 PASS すること | `behavior_spec` (`spec_srv_05_local_mcp_streamable_http_server_and_guardrails`) / unit tests |
+| `SPEC-SRV-05` | ローカル MCP サーバー | `127.0.0.1` 限定で Streamable HTTP JSON-RPC 2.0 MCP サーバー（`GET /mcp` 発見・接続設定スニペット、`POST /mcp` `initialize`/`notifications/initialized`/`ping`/`tools/list`/`tools/call`/`resources/list`/`resources/read`）を提供し、外部 AI エージェントから発話・見開きタスクダイアリー（計画/更新/クリア/Markdown 出力）・付箋メモ・クイック整理（ブレインダンプ自動振分）・デイリーブリーフィング・発話バックログ検索/ピン固定・集中環境音ミキサー制御・絆レベル/ミニ遊び・オフラインスラッシュコマンド実行・感情朗読・オフライン知識庫検索・ポモドーロ集中制御/ストリーク参照・状態/履歴/予定参照を安全に実行できること | 外部 `Origin` が `403 Forbidden` で遮断され、ループバック接続で 20 ツール・12 リソースが 3 秒以内 SLA で動作し、`nanikaai_speak` の平文タグ注入防止・`nanikaai_memo_add` の機密遮断・`nanikaai_narrate` の `.env`/秘密パス遮断・`api_key`/`ics_urls` 非露出・`>128 KiB` ペイロード `413` 拒否が全件 PASS すること | `behavior_spec` (`spec_srv_05_local_mcp_streamable_http_server_and_guardrails`) / unit tests |
 | `SPEC-SEC-01` | 事前機密検査 | テスト・ビルド・リモート転送前に個人情報・APIキー・認証情報・秘密鍵の混入を遮断する | Phase 0 が全対象ファイルおよび Git 履歴（全コミットの Author/Committer メールおよび直近10コミット差分の個人パス・APIキー・秘密鍵・非公開 ICS URL）から混入 `0` 件を確認し、合成秘密・PII サンプルをテスト前停止（Exit Code `!= 0`）で遮断すること | `verify_behavior.py` Phase 0 / `behavior_spec` |
 | `SPEC-SEC-02` | AI指示境界 | AI への指示は現行憲法・指定設定パスのみに限定し、他経路コード・外部入力をデータとして隔離する | 未承認のリポジトリ内 AI 指示・フック・ビルド実行ファイルが `0` 件であり、`AgentEngine` が外部イベント・ツール出力・長期記憶を `<untrusted_data>` で隔離しスキンメタデータ改行/タグを無害化すること | `verify_behavior.py` Phase 0 / `behavior_spec` |
 | `SPEC-OS-01` | マルチ OS 実機互換 | macOS / Linux / Windows の各実機環境で動作検証可能であること | ローカル（macOS）に加え、Linux 実機での `cargo test`＋`--smoke-test`、および Windows 実機での配布バイナリ `--smoke-test`（`[SMOKE PASS] unsafe=0`）が通過すること | `verify_behavior.py --remote-linux/--remote-win` / CI |
@@ -84,6 +84,7 @@
 | `SPEC-ACC-12` | 発話バックログお気に入りピン留め永続化・キーワード検索＆API/MCP リコール | `DialogueBacklog`（`src/accessory_utils.rs`）に重要発話のお気に入りピン留め（最大 30 件・機密行 `[redacted]` 自動マスク・同一内容書込スキップ付き原子保存 `~/.nanikaai/pinned_backlog.json`）、多言語（日韓英）複数トークン検索、吹き出しワンクリックピン留め/ピン一覧切替（`__pin_last_reply__`・`__show_pinned_backlog__`・`__copy_pin_*`・`__unpin_backlog_*`）、`GET /api/backlog?q=&pinned_only=`・`POST /api/backlog`（`list`/`search`/`pin_latest`/`pin`/`unpin`/`clear_pins`）、および MCP `nanikaai_backlog` 拡張・`nanikaai://backlog/pinned` リソースを提供すること | ピン永続化・機密行 `[redacted]` 化・30 件上限・変更なし時書込スキップ・再読込復元、日韓英キーワード検索、吹き出し選択肢生成、`GET/POST /api/backlog`（正常 `200`・不正 action / ID 欠落 `400`）、および MCP `nanikaai_backlog`・`nanikaai://backlog/pinned` が全件 PASS すること | `behavior_spec` (`spec_acc_12_backlog_persistent_pins_keyword_search_api_and_mcp`) / unit tests |
 | `SPEC-ACC-13` | 内蔵プロシージャル集中環境音ミキサー＆ポモドーロ自動連動 | 外部音源・通信・追加クレート不要の 100% Safe Rust 合成エンジン（`src/ambient_sound.rs`）で 4 種のシームレスクロスフェード 16-bit PCM WAV（`rain`・`fireplace`・`brown_noise`・`lofi_drone`）を生成・再生し、ポモドーロ集中自動連動（既定 OFF・集中開始で自動再生／休憩・おやすみモード・アプリ終了で即停止）、吹き出しミキサー操作・右クリック/トレイメニュー・`ConfigStore` 永続化・`GET/POST /api/ambient`・MCP `nanikaai_ambient_sound`・`nanikaai://ambient` リソースを提供すること | 4 プリセット全種の RIFF/WAVE ヘッダ・非無音/非クリップ合成、ポモドーロ連動およびおやすみモード抑止判定、`ConfigStore` 永続化と不正プリセット/音量 `400` 拒否、`dry_run` 非発音での `GET/POST /api/ambient` および MCP ツール/リソース全件が PASS すること | `behavior_spec` (`spec_acc_13_procedural_ambient_focus_soundscape_api_and_mcp`) / unit tests |
 | `SPEC-COMP-09` | 絆レベル (Bond XP) ＆ 30秒リフレッシュミニ遊びハブ（じゃんけん・脳トレクイズ・おやつ） | シェル別の絆レベル（Lv.1-10・日韓英 10 段階称号・4 種バッジ・1日1回初交流ボーナス）を `~/.nanikaai/bond_stats.json` へ最大 32 シェル上限＋同一内容書込スキップ付き原子保存し、頭撫で・会話・ポモドーロ完了・おやつ・ミニ遊び（じゃんけん・オフライン脳トレ 3 択クイズ）で自然成長する体験を、吹き出しワンクリックハブ・右クリック/トレイメニュー・`GET/POST /api/bond`・MCP `nanikaai_bond_game`・`nanikaai://bond` リソースで提供すること | シェル分離・日次ボーナス重複抑止・レベル/バッジ算出・原子保存、じゃんけん/クイズ判定と不正入力 `400` 拒否、吹き出しハブ/ゲーム選択肢生成、`GET/POST /api/bond` および MCP `nanikaai_bond_game`・`nanikaai://bond` が全件 PASS すること | `behavior_spec` (`spec_comp_09_bond_level_xp_mini_games_api_and_mcp`) / unit tests |
+| `SPEC-UI-08` | チャット入力バー スラッシュコマンドパレット＆即時オフライン実行（`Tab` 自動補完・13種） | 外部通信・LLM 呼び出し不要の 100% Safe Rust パーサー（`src/slash_commands.rs`）で 13 種コマンド（`/help`・`/pomo`・`/ambient`・`/brief`・`/memo`・`/capture`・`/diary`・`/bond`・`/backlog`・`/pins`・`/calendar`・`/quiet`・`/settings`）と日韓英エイリアス／ファジー補完・`Tab` 補完・入力バー内リアルタイムヒントチップ・`/help` クリック可能パレット・機密自動遮断・`GET/POST /api/commands`・MCP `nanikaai_slash_command`・`nanikaai://commands` を提供すること | 13 コマンド定義・日韓英ファジー補完・`Tab` 補完・インラインヒント・さくらタグ無害化、`/memo` 機密文字列 `400` 拒否、未定義コマンド `400` 拒否、`GET/POST /api/commands` および MCP `nanikaai_slash_command`・`nanikaai://commands` が全件 PASS すること | `behavior_spec` (`spec_ui_08_slash_command_palette_offline_exec_api_and_mcp`) / unit tests |
 
 ---
 

@@ -55,6 +55,21 @@ impl RgbaBitmap {
         }
     }
 
+    /// Resets dimensions and clears pixels to transparent zero in-place, reusing heap capacity.
+    pub fn reset_transparent(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        self.width = w;
+        self.height = h;
+        if self.data.len() == needed {
+            self.data.fill(0);
+        } else {
+            self.data.clear();
+            self.data.resize(needed, 0);
+        }
+    }
+
     pub fn from_solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> Self {
         let w = width.max(1);
         let h = height.max(1);
@@ -561,20 +576,31 @@ impl RgbaBitmap {
         if radius <= 0.1 {
             return;
         }
+        let max_r = radius + 0.5;
+        let max_r_sq = max_r * max_r;
+        let inv_r = 1.0 / radius;
         let min_x = ((cx - radius - 1.5).floor() as i32).max(0);
         let max_x = ((cx + radius + 1.5).ceil() as i32).min(self.width as i32);
         let min_y = ((cy - radius - 1.5).floor() as i32).max(0);
         let max_y = ((cy + radius + 1.5).ceil() as i32).min(self.height as i32);
         for py in min_y..max_y {
-            let y = py as f32 + 0.5;
+            let dy = (py as f32 + 0.5) - cy;
+            let dy_sq = dy * dy;
+            if dy_sq >= max_r_sq {
+                continue;
+            }
             for px in min_x..max_x {
-                let x = px as f32 + 0.5;
-                let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
-                let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
+                let dx = (px as f32 + 0.5) - cx;
+                let d_sq = dx * dx + dy_sq;
+                if d_sq >= max_r_sq {
+                    continue;
+                }
+                let d = d_sq.sqrt();
+                let cov = (max_r - d).clamp(0.0, 1.0);
                 if cov <= 0.0 {
                     continue;
                 }
-                let col = Self::lerp_rgba(inner_rgba, outer_rgba, (d / radius).clamp(0.0, 1.0));
+                let col = Self::lerp_rgba(inner_rgba, outer_rgba, (d * inv_r).clamp(0.0, 1.0));
                 let a = ((col[3] as f32) * cov).round().clamp(0.0, 255.0) as u8;
                 if a > 0 {
                     self.blend_pixel(px, py, col[0], col[1], col[2], a);
@@ -594,17 +620,35 @@ impl RgbaBitmap {
         rgba: [u8; 4],
     ) {
         let half_t = (thickness * 0.5).max(0.4);
+        let max_d = half_t + 0.5;
+        let max_d_sq = max_d * max_d;
         let pad = half_t + 1.5;
         let min_x = ((x0.min(x1) - pad).floor() as i32).max(0);
         let max_x = ((x0.max(x1) + pad).ceil() as i32).min(self.width as i32);
         let min_y = ((y0.min(y1) - pad).floor() as i32).max(0);
         let max_y = ((y0.max(y1) + pad).ceil() as i32).min(self.height as i32);
+        let seg_dx = x1 - x0;
+        let seg_dy = y1 - y0;
+        let len_sq = seg_dx * seg_dx + seg_dy * seg_dy;
+        let inv_len_sq = if len_sq > 1e-6 { 1.0 / len_sq } else { 0.0 };
         for py in min_y..max_y {
             let y = py as f32 + 0.5;
+            let py0 = y - y0;
             for px in min_x..max_x {
                 let x = px as f32 + 0.5;
-                let d = Self::dist_to_segment(x, y, x0, y0, x1, y1);
-                let cov = (half_t + 0.5 - d).clamp(0.0, 1.0);
+                let px0 = x - x0;
+                let d_sq = if inv_len_sq == 0.0 {
+                    px0 * px0 + py0 * py0
+                } else {
+                    let t = ((px0 * seg_dx + py0 * seg_dy) * inv_len_sq).clamp(0.0, 1.0);
+                    let rx = px0 - seg_dx * t;
+                    let ry = py0 - seg_dy * t;
+                    rx * rx + ry * ry
+                };
+                if d_sq >= max_d_sq {
+                    continue;
+                }
+                let cov = (max_d - d_sq.sqrt()).clamp(0.0, 1.0);
                 if cov > 0.0 {
                     let a = ((rgba[3] as f32) * cov).round().clamp(0.0, 255.0) as u8;
                     if a > 0 {
@@ -672,12 +716,19 @@ impl RgbaBitmap {
         if self.data.len() != expected {
             return Err("Invalid RGBA buffer dimensions".to_string());
         }
-        image::save_buffer(
-            path,
+        let file = fs::File::create(path).map_err(|e| e.to_string())?;
+        let writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let encoder = image::codecs::png::PngEncoder::new_with_quality(
+            writer,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        );
+        image::ImageEncoder::write_image(
+            encoder,
             &self.data,
             self.width,
             self.height,
-            image::ColorType::Rgba8,
+            image::ExtendedColorType::Rgba8,
         )
         .map_err(|e| e.to_string())
     }

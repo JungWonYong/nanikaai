@@ -20,5 +20,6 @@ pub mod narrator;
 pub mod quick_capture;
 pub mod settings_panel;
 pub mod shell_parser;
+pub mod slash_commands;
 pub mod sstp_server;
 pub mod task_diary;
