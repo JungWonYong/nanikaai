@@ -233,6 +233,181 @@ pub trait ServerBackend: Send + Sync + 'static {
     fn on_slash_command(&self, req: SlashCommandReq) -> Result<Value, String> {
         execute_slash_command_on_backend(self, req, crate::i18n::UiLang::En)
     }
+    fn get_wellness(&self) -> Value {
+        let dir = crate::config_store::default_user_data_dir();
+        let sum = crate::wellness_guard::get_wellness_summary(
+            &dir,
+            false,
+            crate::wellness_guard::DEFAULT_WELLNESS_INTERVAL_MIN,
+        );
+        crate::wellness_guard::wellness_summary_json(&sum)
+    }
+    fn on_wellness_action(&self, req: WellnessActionReq) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        execute_wellness_action_with_dir(
+            &dir,
+            "neo_default",
+            false,
+            crate::wellness_guard::DEFAULT_WELLNESS_INTERVAL_MIN,
+            crate::i18n::UiLang::En,
+            req,
+            true,
+        )
+        .map(|(val, _, _)| val)
+    }
+}
+
+pub fn execute_wellness_action_with_dir(
+    config_dir: &std::path::Path,
+    shell_id: &str,
+    cur_enabled: bool,
+    cur_interval_min: u32,
+    default_lang: crate::i18n::UiLang,
+    req: WellnessActionReq,
+    persist: bool,
+) -> Result<(Value, Option<bool>, Option<u32>), String> {
+    if let Some(iv) = req.interval_min {
+        if !(crate::wellness_guard::MIN_WELLNESS_INTERVAL_MIN
+            ..=crate::wellness_guard::MAX_WELLNESS_INTERVAL_MIN)
+            .contains(&iv)
+        {
+            return Err(format!(
+                "Invalid wellness interval_min '{iv}' (expected {}..={})",
+                crate::wellness_guard::MIN_WELLNESS_INTERVAL_MIN,
+                crate::wellness_guard::MAX_WELLNESS_INTERVAL_MIN
+            ));
+        }
+    }
+    let lang = match req.lang.as_deref().map(str::trim) {
+        Some("ja") => crate::i18n::UiLang::Ja,
+        Some("ko") => crate::i18n::UiLang::Ko,
+        Some("en") => crate::i18n::UiLang::En,
+        _ => default_lang,
+    };
+    let eff_enabled = req.enabled.unwrap_or(cur_enabled);
+    let eff_interval = req.interval_min.unwrap_or(cur_interval_min);
+    let act = req.action.trim().to_ascii_lowercase();
+    match act.as_str() {
+        "" | "status" => {
+            let sum = crate::wellness_guard::get_wellness_summary(
+                config_dir,
+                eff_enabled,
+                eff_interval,
+            );
+            Ok((
+                crate::wellness_guard::wellness_summary_json(&sum),
+                req.enabled,
+                req.interval_min,
+            ))
+        }
+        "configure" | "toggle" => {
+            let next_en = if act == "toggle" && req.enabled.is_none() {
+                !cur_enabled
+            } else {
+                eff_enabled
+            };
+            let sum =
+                crate::wellness_guard::get_wellness_summary(config_dir, next_en, eff_interval);
+            let script =
+                crate::wellness_guard::build_wellness_nudge_script(&sum, sum.next_kind, lang);
+            let mut val = crate::wellness_guard::wellness_summary_json(&sum);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("sakura_script".to_string(), json!(script));
+            }
+            Ok((val, Some(next_en), req.interval_min))
+        }
+        "nudge" | "now" => {
+            let sum = crate::wellness_guard::get_wellness_summary(
+                config_dir,
+                eff_enabled,
+                eff_interval,
+            );
+            let kind = match req.kind.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => crate::wellness_guard::WellnessKind::parse(raw)
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid wellness kind '{raw}' (expected eye_rest|hydrate|stretch)"
+                        )
+                    })?,
+                _ => sum.next_kind,
+            };
+            let script = crate::wellness_guard::build_wellness_nudge_script(&sum, kind, lang);
+            let mut val = crate::wellness_guard::wellness_summary_json(&sum);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("kind".to_string(), json!(kind.id()));
+                m.insert("sakura_script".to_string(), json!(script));
+            }
+            Ok((val, req.enabled, req.interval_min))
+        }
+        "complete" | "done" => {
+            let cur_sum = crate::wellness_guard::get_wellness_summary(
+                config_dir,
+                eff_enabled,
+                eff_interval,
+            );
+            let kind = match req.kind.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => crate::wellness_guard::WellnessKind::parse(raw)
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid wellness kind '{raw}' (expected eye_rest|hydrate|stretch)"
+                        )
+                    })?,
+                _ => cur_sum.next_kind,
+            };
+            let sum = crate::wellness_guard::record_wellness_completion(
+                config_dir,
+                kind,
+                eff_enabled,
+                eff_interval,
+                persist,
+            );
+            let (_, xp_gain, _) = crate::bond_games::record_bond_event(
+                config_dir,
+                shell_id,
+                crate::bond_games::BondEventKind::Pet,
+                lang,
+                persist,
+            );
+            let script =
+                crate::wellness_guard::build_wellness_done_script(&sum, kind, xp_gain, lang);
+            let mut val = crate::wellness_guard::wellness_summary_json(&sum);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("completed_kind".to_string(), json!(kind.id()));
+                m.insert("bond_xp_gain".to_string(), json!(xp_gain));
+                m.insert("sakura_script".to_string(), json!(script));
+            }
+            Ok((val, req.enabled, req.interval_min))
+        }
+        "snooze" => {
+            let sum = crate::wellness_guard::record_wellness_snooze(
+                config_dir,
+                eff_enabled,
+                eff_interval,
+                persist,
+            );
+            let mut val = crate::wellness_guard::wellness_summary_json(&sum);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("snooze_minutes".to_string(), json!(5));
+            }
+            Ok((val, req.enabled, req.interval_min))
+        }
+        "reset_today" => {
+            let sum = crate::wellness_guard::reset_today_wellness(
+                config_dir,
+                eff_enabled,
+                eff_interval,
+                persist,
+            );
+            Ok((
+                crate::wellness_guard::wellness_summary_json(&sum),
+                req.enabled,
+                req.interval_min,
+            ))
+        }
+        other => Err(format!(
+            "Invalid wellness action '{other}' (expected status|configure|toggle|nudge|complete|snooze|reset_today)"
+        )),
+    }
 }
 
 pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
@@ -407,6 +582,31 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             })?
         }
         "settings" => backend.get_settings(),
+        "wellness" => {
+            let sub = parsed
+                .args
+                .split_whitespace()
+                .next()
+                .unwrap_or("nudge")
+                .to_ascii_lowercase();
+            let (action, enabled) = match sub.as_str() {
+                "on" => ("configure".to_string(), Some(true)),
+                "off" => ("configure".to_string(), Some(false)),
+                "toggle" => ("toggle".to_string(), None),
+                "done" | "complete" => ("complete".to_string(), None),
+                "snooze" => ("snooze".to_string(), None),
+                "stats" | "status" => ("status".to_string(), None),
+                _ => ("nudge".to_string(), None),
+            };
+            backend.on_wellness_action(WellnessActionReq {
+                action,
+                kind: None,
+                enabled,
+                interval_min: None,
+                lang: req.lang.clone(),
+                speak: req.speak,
+            })?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -583,6 +783,22 @@ pub struct SlashCommandReq {
     pub lang: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub speak: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct WellnessActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub interval_min: Option<u32>,
+    #[serde(default)]
+    pub lang: Option<String>,
     #[serde(default)]
     pub speak: bool,
 }
@@ -1807,6 +2023,40 @@ async fn handle_post_commands(
     }
 }
 
+async fn handle_get_wellness(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_wellness())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_wellness(
+    State(st): State<AppState>,
+    Json(req): Json<WellnessActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_wellness_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -2122,6 +2372,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/commands",
                         get(handle_get_commands).post(handle_post_commands),
+                    )
+                    .route(
+                        "/api/wellness",
+                        get(handle_get_wellness).post(handle_post_wellness),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

@@ -727,6 +727,50 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_wellness",
+            "description": "Manage NanikaAi's opt-in 20-20-20 Eye-Rest, Hydration, and Stretch Micro-Wellness companion (status, configure, toggle, nudge, complete with Bond XP reward, snooze 5m).",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "configure", "toggle", "nudge", "complete", "snooze", "reset_today"],
+                        "description": "Action to perform (default: 'status')."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["eye_rest", "hydrate", "stretch"],
+                        "description": "Optional wellness break type."
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Enable or disable automatic wellness nudges."
+                    },
+                    "interval_min": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 90,
+                        "description": "Interval in minutes between micro-break reminders (10-90)."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, displays the wellness card in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -807,7 +851,13 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
         json!({
             "uri": "nanikaai://commands",
             "name": "Offline Slash Command Catalog",
-            "description": "Full catalog of 13 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings) with aliases and usage.",
+            "description": "Full catalog of 14 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings, /wellness) with aliases and usage.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://wellness",
+            "name": "20-20-20 Micro-Wellness Stats",
+            "description": "Daily eye-rest, hydration, and stretch counts, wellness streak days, and automatic reminder status.",
             "mimeType": "application/json"
         }),
     ]
@@ -1685,6 +1735,31 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_wellness" => {
+            let req = crate::sstp_server::WellnessActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                kind: args.get("kind").and_then(Value::as_str).map(String::from),
+                enabled: args.get("enabled").and_then(Value::as_bool),
+                interval_min: args
+                    .get("interval_min")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_wellness_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -1734,6 +1809,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://ambient" => backend.get_ambient(),
         "nanikaai://bond" => backend.get_bond(),
         "nanikaai://commands" => backend.get_commands(),
+        "nanikaai://wellness" => backend.get_wellness(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

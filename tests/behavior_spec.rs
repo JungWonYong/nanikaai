@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 20);
-    assert_eq!(disc["resource_count"], 12);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 21);
+    assert_eq!(disc["resource_count"], 13);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 12);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 13);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7268,7 +7268,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 13);
+    assert_eq!(SLASH_COMMANDS.len(), 14);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7357,7 +7357,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 13);
+    assert_eq!(cat["count"], 14);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -7435,6 +7435,218 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .unwrap();
     assert_eq!(mcp_tool["result"]["isError"], false);
     assert_eq!(mcp_tool["result"]["structuredContent"]["command"], "help");
+
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_comp_10_micro_wellness_20_20_20_companion_api_and_mcp() {
+    use nanikaai::config_store::{AgentConfig, ConfigPatch, ConfigStore};
+    use nanikaai::i18n::UiLang;
+    use nanikaai::sstp_server::{
+        execute_wellness_action_with_dir, start_dual_server, ServerBackend, WellnessActionReq,
+    };
+    use nanikaai::wellness_guard::{
+        build_wellness_nudge_script, clamp_wellness_interval_min, get_wellness_summary,
+        record_wellness_completion, should_fire_wellness_nudge, wellness_store_path, WellnessKind,
+    };
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    // 1. Default OFF opt-in & clamping + busy-state interruption suppression
+    let defs = AgentConfig::default();
+    assert!(!defs.wellness_enabled);
+    assert_eq!(defs.wellness_interval_min, 20);
+    assert_eq!(clamp_wellness_interval_min(2), 10);
+    assert_eq!(clamp_wellness_interval_min(180), 90);
+    assert!(should_fire_wellness_nudge(true, false, false, false, false, false, false, 1200, 20));
+    assert!(!should_fire_wellness_nudge(true, true, false, false, false, false, false, 1200, 20));
+    assert!(!should_fire_wellness_nudge(true, false, true, false, false, false, false, 1200, 20));
+    assert!(!should_fire_wellness_nudge(true, false, false, true, false, false, false, 1200, 20));
+    assert!(!should_fire_wellness_nudge(true, false, false, false, true, false, false, 1200, 20));
+    assert!(!should_fire_wellness_nudge(true, false, false, false, false, true, false, 1200, 20));
+
+    let tmp = std::env::temp_dir().join(format!("nanikaai_spec_comp_10_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 2. ConfigStore persistence & atomic wellness stats + script generation
+    let cfg = Arc::new(ConfigStore::new(Some(tmp.clone())));
+    cfg.update(ConfigPatch {
+        wellness_enabled: Some(true),
+        wellness_interval_min: Some(25),
+        ..Default::default()
+    });
+    let cfg_reloaded = ConfigStore::new(Some(tmp.clone()));
+    assert!(cfg_reloaded.get().wellness_enabled);
+    assert_eq!(cfg_reloaded.get().wellness_interval_min, 25);
+
+    let s1 = record_wellness_completion(&tmp, WellnessKind::EyeRest, true, 25, true);
+    assert_eq!(s1.today_eye_rests, 1);
+    assert_eq!(s1.streak_days, 1);
+    assert!(wellness_store_path(&tmp).exists());
+    let nudge_script = build_wellness_nudge_script(&s1, WellnessKind::EyeRest, UiLang::Ko);
+    assert!(nudge_script.contains("__wellness_done_eye_rest__"));
+    assert!(nudge_script.contains("__wellness_snooze_5__"));
+
+    // 3. HTTP GET/POST /api/wellness + /wellness slash command + MCP nanikaai_wellness & nanikaai://wellness
+    struct WellnessTestBackend {
+        dir: PathBuf,
+        cfg: Arc<ConfigStore>,
+    }
+    impl ServerBackend for WellnessTestBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_wellness(&self) -> Value {
+            let c = self.cfg.get();
+            let sum = get_wellness_summary(&self.dir, c.wellness_enabled, c.wellness_interval_min);
+            nanikaai::wellness_guard::wellness_summary_json(&sum)
+        }
+        fn on_wellness_action(&self, req: WellnessActionReq) -> Result<Value, String> {
+            let c = self.cfg.get();
+            let (val, new_en, new_iv) = execute_wellness_action_with_dir(
+                &self.dir,
+                &c.active_shell_id,
+                c.wellness_enabled,
+                c.wellness_interval_min,
+                UiLang::Ko,
+                req,
+                true,
+            )?;
+            if new_en.is_some() || new_iv.is_some() {
+                self.cfg.update(ConfigPatch {
+                    wellness_enabled: new_en,
+                    wellness_interval_min: new_iv,
+                    ..Default::default()
+                });
+            }
+            Ok(val)
+        }
+    }
+
+    let mut handle = start_dual_server(
+        Arc::new(WellnessTestBackend {
+            dir: tmp.clone(),
+            cfg,
+        }),
+        0,
+        0,
+    )
+    .expect("start dual server for SPEC-COMP-10");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/wellness
+    let g: Value = client
+        .get(format!("{base}/api/wellness"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(g["ok"], true);
+    assert_eq!(g["enabled"], true);
+    assert_eq!(g["today_eye_rests"], 1);
+
+    // POST /api/wellness complete hydrate (awards Bond XP!)
+    let done: Value = client
+        .post(format!("{base}/api/wellness"))
+        .json(&json!({ "action": "complete", "kind": "hydrate", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(done["ok"], true);
+    assert_eq!(done["today_hydrations"], 1);
+    assert_eq!(done["today_total"], 2);
+    assert!(done["bond_xp_gain"].as_u64().unwrap_or(0) >= 5);
+
+    // Invalid interval_min -> 400 Bad Request
+    let bad_iv = client
+        .post(format!("{base}/api/wellness"))
+        .json(&json!({ "action": "configure", "interval_min": 3 }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_iv.status().as_u16(), 400);
+
+    // Slash command /wellness snooze via POST /api/commands
+    let slash_w: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/wellness snooze" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(slash_w["ok"], true);
+    assert_eq!(slash_w["command"], "wellness");
+    assert_eq!(slash_w["result"]["today_snoozes"], 1);
+
+    // MCP nanikaai://wellness & nanikaai_wellness
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1101,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://wellness" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(mcp_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("today_eye_rests"));
+
+    let mcp_tool: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1102,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_wellness",
+                "arguments": { "action": "nudge", "kind": "stretch", "lang": "ko" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_tool["result"]["isError"], false);
+    assert_eq!(mcp_tool["result"]["structuredContent"]["kind"], "stretch");
 
     handle.stop();
     let _ = fs::remove_dir_all(&tmp);

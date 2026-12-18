@@ -1,4 +1,4 @@
-# 何か藍 — NanikaAi (`v0.1.23`)
+# 何か藍 — NanikaAi (`v0.1.24`)
 
 > 🌐 **[日本語](README.md)** | **English** | **[한국어](README.ko.md)** · 🎬 **[Demo Page](https://jungwonyong.github.io/nanikaai/?lang=en)**
 

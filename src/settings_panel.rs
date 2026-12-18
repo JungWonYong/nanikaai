@@ -223,6 +223,7 @@ pub struct SettingsPanelModel {
     pub hit_targets: Vec<SettingsHitTarget>,
     pub header_drag_rect: (f64, f64, f64, f64),
     pub vp_rect: (f64, f64, f64, f64),
+    scratch_vp_bmp: RgbaBitmap,
 }
 
 impl Default for SettingsPanelModel {
@@ -242,7 +243,20 @@ impl SettingsPanelModel {
             hit_targets: Vec::with_capacity(48),
             header_drag_rect: (8.0, 6.0, 492.0, 48.0),
             vp_rect: (14.0, 92.0, 526.0, 422.0),
+            scratch_vp_bmp: RgbaBitmap {
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+            },
         }
+    }
+
+    pub fn release_scratch(&mut self) {
+        self.scratch_vp_bmp = RgbaBitmap {
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
     }
 
     pub fn select_tab(&mut self, tab: usize) {
@@ -353,11 +367,27 @@ impl SettingsPanelModel {
         text_renderer: &mut TextRenderer,
         scale: f32,
     ) -> RgbaBitmap {
+        let mut canvas = RgbaBitmap {
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+        self.render_into(&mut canvas, data, text_renderer, scale);
+        canvas
+    }
+
+    pub fn render_into(
+        &mut self,
+        canvas: &mut RgbaBitmap,
+        data: &SettingsPanelData,
+        text_renderer: &mut TextRenderer,
+        scale: f32,
+    ) {
         let w_log = SETTINGS_LOGICAL_W as f32;
         let h_log = SETTINGS_LOGICAL_H as f32;
         let pw = (w_log * scale).round().max(1.0) as u32;
         let ph = (h_log * scale).round().max(1.0) as u32;
-        let mut canvas = RgbaBitmap::new_transparent(pw, ph);
+        canvas.reset_transparent(pw, ph);
 
         self.hit_targets.clear();
 
@@ -381,7 +411,7 @@ impl SettingsPanelModel {
 
         // Header bar
         text_renderer.draw_inline_text(
-            &mut canvas,
+            canvas,
             s.settings_title,
             (20.0 * scale).round() as i32,
             (18.5 * scale).round() as i32,
@@ -495,7 +525,7 @@ impl SettingsPanelModel {
             let txt_w = text_renderer.measure_inline_width(label, 11.8 * scale) / scale;
             let tx = x0 as f32 + (((x1 - x0) as f32 - txt_w) * 0.5).max(6.0);
             text_renderer.draw_inline_text(
-                &mut canvas,
+                canvas,
                 label,
                 (tx * scale).round() as i32,
                 ((y0 as f32 + 7.5) * scale).round() as i32,
@@ -518,7 +548,15 @@ impl SettingsPanelModel {
         let vp_h_log = (vp_y1 - vp_y0) as f32;
         let vp_pw = (vp_w_log * scale).round().max(1.0) as u32;
         let vp_ph = (vp_h_log * scale).round().max(1.0) as u32;
-        let mut vp_bmp = RgbaBitmap::new_transparent(vp_pw, vp_ph);
+        let mut vp_bmp = std::mem::replace(
+            &mut self.scratch_vp_bmp,
+            RgbaBitmap {
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+            },
+        );
+        vp_bmp.reset_transparent(vp_pw, vp_ph);
 
         let content_h = self.measure_content_height(data);
         self.max_scroll_px = (content_h - vp_h_log).max(0.0);
@@ -1704,6 +1742,7 @@ impl SettingsPanelModel {
             (vp_x0 as f32 * scale).round() as i32,
             (vp_y0 as f32 * scale).round() as i32,
         );
+        self.scratch_vp_bmp = vp_bmp;
 
         // Footer bar (y=426..470)
         canvas.fill_rect_alpha(
@@ -1717,7 +1756,7 @@ impl SettingsPanelModel {
             110,
         );
         text_renderer.draw_inline_text(
-            &mut canvas,
+            canvas,
             s.footer_autosave,
             (18.0 * scale).round() as i32,
             (440.0 * scale).round() as i32,
@@ -1757,7 +1796,7 @@ impl SettingsPanelModel {
         let rw = text_renderer.measure_inline_width(rst_lbl, 11.2 * scale) / scale;
         let rx = rst_rect.0 as f32 + (((rst_rect.2 - rst_rect.0) as f32 - rw) * 0.5).max(6.0);
         text_renderer.draw_inline_text(
-            &mut canvas,
+            canvas,
             rst_lbl,
             (rx * scale).round() as i32,
             ((rst_rect.1 as f32 + 7.5) * scale).round() as i32,
@@ -1772,8 +1811,6 @@ impl SettingsPanelModel {
             rect: rst_rect,
             kind: SettingsHitKind::Action(SettingsAction::ResetDefaults),
         });
-
-        canvas
     }
 
     fn measure_content_height(&self, data: &SettingsPanelData) -> f32 {

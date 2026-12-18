@@ -1487,7 +1487,11 @@ impl TextRenderer {
         line_h: f32,
         rgb: (u8, u8, u8),
     ) {
-        if text.is_empty() {
+        if text.is_empty()
+            || clip_x0 >= clip_x1
+            || y >= bmp.height as i32
+            || (y as f32 + line_h * 1.5) < 0.0
+        {
             return;
         }
         self.scratch_buf
@@ -1503,20 +1507,22 @@ impl TextRenderer {
         self.scratch_buf
             .shape_until_scroll(&mut self.font_system, false);
         let color = TextColor::rgba(rgb.0, rgb.1, rgb.2, 255);
+        let bmp_h = bmp.height as i32;
         self.scratch_buf.draw(
             &mut self.font_system,
             &mut self.swash_cache,
             color,
             |gx, gy, _gw, _gh, col| {
-                let px = x + gx;
-                let py = y + gy;
-                if px < clip_x0 || px >= clip_x1 || py < 0 || py >= bmp.height as i32 {
+                let (r, g, b, a) = col.as_rgba_tuple();
+                if a == 0 {
                     return;
                 }
-                let (r, g, b, a) = col.as_rgba_tuple();
-                if a > 0 {
-                    bmp.blend_pixel(px, py, r, g, b, a);
+                let px = x + gx;
+                let py = y + gy;
+                if px < clip_x0 || px >= clip_x1 || py < 0 || py >= bmp_h {
+                    return;
                 }
+                bmp.blend_pixel(px, py, r, g, b, a);
             },
         );
     }
@@ -3211,6 +3217,7 @@ enum MenuCommand {
     ShowMorningBriefing,
     ShowAmbientMixer,
     ShowBondHub,
+    ShowWellness,
     ShowSlashPalette,
     ShowQuickMemos,
     ShowCalendarAgenda,
@@ -3280,7 +3287,7 @@ struct MenuWindowState {
 }
 
 impl MenuWindowState {
-    fn render_bitmap(&self, text_renderer: &mut TextRenderer, scale: f32) -> ((u32, u32), RgbaBitmap) {
+    fn render_bitmap(&mut self, text_renderer: &mut TextRenderer, scale: f32) -> ((u32, u32), RgbaBitmap) {
         let total = self.rows.len();
         let vis_count = total.min(self.max_visible_rows).max(1);
         let logical_w = 320u32;
@@ -3288,7 +3295,15 @@ impl MenuWindowState {
         let pw = ((logical_w as f32) * scale).round().max(1.0) as u32;
         let ph = ((logical_h as f32) * scale).round().max(1.0) as u32;
 
-        let mut canvas = RgbaBitmap::new_transparent(pw, ph);
+        let mut canvas = std::mem::replace(
+            &mut self.last_render_bmp,
+            RgbaBitmap {
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+            },
+        );
+        canvas.reset_transparent(pw, ph);
         let pad = 2.0 * scale;
         canvas.draw_aa_rounded_box(
             (pad, pad, pw as f32 - pad, ph as f32 - pad),
@@ -3470,11 +3485,14 @@ struct SettingsWindowState {
 impl SettingsWindowState {
     fn redraw(&mut self, data: &SettingsPanelData, text_renderer: &mut TextRenderer, gpu: &GpuContext) {
         let scale = self.ws.window.scale_factor().clamp(1.0, 3.0) as f32;
-        let canvas = self.model.render(data, text_renderer, scale);
-        let phys = PhysicalSize::new(canvas.width.max(1), canvas.height.max(1));
+        self.model
+            .render_into(&mut self.last_render_bmp, data, text_renderer, scale);
+        let phys = PhysicalSize::new(
+            self.last_render_bmp.width.max(1),
+            self.last_render_bmp.height.max(1),
+        );
         self.ws.resize(gpu, phys);
-        self.ws.upload_rgba(gpu, &canvas);
-        self.last_render_bmp = canvas;
+        self.ws.upload_rgba(gpu, &self.last_render_bmp);
         self.ws.window.request_redraw();
     }
 }
@@ -4860,6 +4878,51 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_wellness(&self) -> Value {
+        let cfg = self.config_store.get();
+        let sum = crate::wellness_guard::get_wellness_summary(
+            &self.config_store.config_dir,
+            cfg.wellness_enabled,
+            cfg.wellness_interval_min,
+        );
+        crate::wellness_guard::wellness_summary_json(&sum)
+    }
+
+    fn on_wellness_action(
+        &self,
+        req: crate::sstp_server::WellnessActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let (val, new_en, new_iv) = crate::sstp_server::execute_wellness_action_with_dir(
+            &self.config_store.config_dir,
+            &cfg.active_shell_id,
+            cfg.wellness_enabled,
+            cfg.wellness_interval_min,
+            lang,
+            req,
+            true,
+        )?;
+        if new_en.is_some() || new_iv.is_some() {
+            self.config_store.update(ConfigPatch {
+                wellness_enabled: new_en,
+                wellness_interval_min: new_iv,
+                ..Default::default()
+            });
+        }
+        if speak {
+            if let Some(script) = val.get("sakura_script").and_then(Value::as_str) {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(script)));
+                }
+            }
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -4993,6 +5056,9 @@ struct AppRuntime {
     server: Option<ServerHandle>,
     modifiers: ModifiersState,
     auto_talk_last: Instant,
+    wellness_last_nudge: Instant,
+    wellness_snooze_until: Option<Instant>,
+    wellness_preview_kind: crate::wellness_guard::WellnessKind,
     last_chime_key: Option<(i32, u32)>,
     last_morning_briefing_date: Option<String>,
     reminder_poll_last: Instant,
@@ -5858,6 +5924,7 @@ impl AppRuntime {
                 sw.model.dragging_slider = None;
                 sw.ws.window.set_visible(false);
                 sw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
+                sw.model.release_scratch();
                 sw.ws.release_transient_gpu_texture();
             }
         }
@@ -6674,6 +6741,26 @@ impl AppRuntime {
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
     }
 
+    fn show_wellness_card_in_balloon(&mut self, kind_override: Option<crate::wellness_guard::WellnessKind>) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let cfg = self.config_store.get();
+        let lang = self.effective_ui_lang();
+        let summary = crate::wellness_guard::get_wellness_summary(
+            &self.config_store.config_dir,
+            cfg.wellness_enabled,
+            cfg.wellness_interval_min,
+        );
+        let kind = kind_override.unwrap_or(summary.next_kind);
+        self.wellness_preview_kind = kind;
+        let script = crate::wellness_guard::build_wellness_nudge_script(&summary, kind, lang);
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
     /// Executes an offline `/` slash command instantaneously (< 5ms, 0 LLM calls).
     fn try_execute_slash_command(&mut self, raw_input: &str) -> bool {
         let Some(parsed) = crate::slash_commands::parse_slash_command(raw_input) else {
@@ -6901,6 +6988,68 @@ impl AppRuntime {
                     }
                 }
                 self.redraw_settings_panel();
+            }
+            "wellness" => {
+                let sub = parsed
+                    .args
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("now")
+                    .to_ascii_lowercase();
+                let cfg = self.config_store.get();
+                match sub.as_str() {
+                    "on" | "off" | "toggle" => {
+                        let next_en = match sub.as_str() {
+                            "on" => true,
+                            "off" => false,
+                            _ => !cfg.wellness_enabled,
+                        };
+                        self.config_store.update(ConfigPatch {
+                            wellness_enabled: Some(next_en),
+                            ..Default::default()
+                        });
+                        self.wellness_last_nudge = Instant::now();
+                        self.wellness_snooze_until = None;
+                        self.show_wellness_card_in_balloon(None);
+                    }
+                    "done" | "complete" => {
+                        let kind = self.wellness_preview_kind;
+                        let sum = crate::wellness_guard::record_wellness_completion(
+                            &self.config_store.config_dir,
+                            kind,
+                            cfg.wellness_enabled,
+                            cfg.wellness_interval_min,
+                            !self.smoke_mode,
+                        );
+                        let (_, xp_gain, _) = crate::bond_games::record_bond_event(
+                            &self.config_store.config_dir,
+                            &cfg.active_shell_id,
+                            crate::bond_games::BondEventKind::Pet,
+                            lang,
+                            !self.smoke_mode,
+                        );
+                        self.wellness_last_nudge = Instant::now();
+                        self.wellness_snooze_until = None;
+                        let script = crate::wellness_guard::build_wellness_done_script(
+                            &sum, kind, xp_gain, lang,
+                        );
+                        let _ = self
+                            .proxy
+                            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                    }
+                    "snooze" => {
+                        let _ = crate::wellness_guard::record_wellness_snooze(
+                            &self.config_store.config_dir,
+                            cfg.wellness_enabled,
+                            cfg.wellness_interval_min,
+                            !self.smoke_mode,
+                        );
+                        self.wellness_snooze_until =
+                            Some(Instant::now() + Duration::from_secs(5 * 60));
+                        self.show_wellness_card_in_balloon(Some(self.wellness_preview_kind));
+                    }
+                    _ => self.show_wellness_card_in_balloon(None),
+                }
             }
             _ => self.show_slash_palette_in_balloon(),
         }
@@ -7953,6 +8102,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowBondHub,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_wellness.to_string(),
+                cmd: MenuCommand::ShowWellness,
+            });
+            rows.push(MenuRow {
                 label: ui_s.menu_slash_palette.to_string(),
                 cmd: MenuCommand::ShowSlashPalette,
             });
@@ -8422,6 +8575,11 @@ impl AppRuntime {
         );
         add_item(
             &view_sub,
+            ui_s.menu_wellness.trim(),
+            MenuCommand::ShowWellness,
+        );
+        add_item(
+            &view_sub,
             ui_s.menu_slash_palette.trim(),
             MenuCommand::ShowSlashPalette,
         );
@@ -8872,6 +9030,9 @@ impl AppRuntime {
             }
             MenuCommand::ShowBondHub => {
                 self.show_bond_hub_in_balloon();
+            }
+            MenuCommand::ShowWellness => {
+                self.show_wellness_card_in_balloon(None);
             }
             MenuCommand::ShowSlashPalette => {
                 self.show_slash_palette_in_balloon();
@@ -10564,6 +10725,81 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.show_bond_hub_in_balloon();
+                        } else if cid == "__wellness_show__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_wellness_card_in_balloon(None);
+                        } else if cid == "__wellness_next__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let next = self.wellness_preview_kind.next_in_cycle();
+                            self.show_wellness_card_in_balloon(Some(next));
+                        } else if cid == "__wellness_toggle__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let cur = self.config_store.get().wellness_enabled;
+                            self.config_store.update(ConfigPatch {
+                                wellness_enabled: Some(!cur),
+                                ..Default::default()
+                            });
+                            self.wellness_last_nudge = Instant::now();
+                            self.wellness_snooze_until = None;
+                            self.show_wellness_card_in_balloon(Some(self.wellness_preview_kind));
+                        } else if cid == "__wellness_snooze_5__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let cfg = self.config_store.get();
+                            let _ = crate::wellness_guard::record_wellness_snooze(
+                                &self.config_store.config_dir,
+                                cfg.wellness_enabled,
+                                cfg.wellness_interval_min,
+                                !self.smoke_mode,
+                            );
+                            self.wellness_snooze_until =
+                                Some(Instant::now() + Duration::from_secs(5 * 60));
+                            let msg = match self.effective_ui_lang() {
+                                crate::i18n::UiLang::Ja => "\\_q\\0\\s[0]⏰ 了解！5分後にもう一度やさしく声をかけるね。\\_q\\e",
+                                crate::i18n::UiLang::Ko => "\\_q\\0\\s[0]⏰ 알겠어요! 5분 뒤에 다시 부드럽게 알려드릴게요.\\_q\\e",
+                                crate::i18n::UiLang::En => "\\_q\\0\\s[0]⏰ Snoozed! I'll gently remind you again in 5 minutes.\\_q\\e",
+                            };
+                            let _ = self
+                                .proxy
+                                .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(msg)));
+                        } else if let Some(kind_raw) = cid
+                            .strip_prefix("__wellness_done_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let kind = crate::wellness_guard::WellnessKind::parse(kind_raw)
+                                .unwrap_or(self.wellness_preview_kind);
+                            let cfg = self.config_store.get();
+                            let lang = self.effective_ui_lang();
+                            let sum = crate::wellness_guard::record_wellness_completion(
+                                &self.config_store.config_dir,
+                                kind,
+                                cfg.wellness_enabled,
+                                cfg.wellness_interval_min,
+                                !self.smoke_mode,
+                            );
+                            let (_, xp_gain, _) = crate::bond_games::record_bond_event(
+                                &self.config_store.config_dir,
+                                &cfg.active_shell_id,
+                                crate::bond_games::BondEventKind::Pet,
+                                lang,
+                                !self.smoke_mode,
+                            );
+                            self.wellness_last_nudge = Instant::now();
+                            self.wellness_snooze_until = None;
+                            if let Some(ref mut s) = self.sakura {
+                                s.trigger_bounce(0.024);
+                            }
+                            let script = crate::wellness_guard::build_wellness_done_script(
+                                &sum, kind, xp_gain, lang,
+                            );
+                            let _ = self
+                                .proxy
+                                .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
                         } else if let Some(cmd_name) = cid
                             .strip_prefix("__slash_cmd_")
                             .and_then(|s| s.strip_suffix("__"))
@@ -11882,6 +12118,32 @@ impl AppRuntime {
                     let _ = sb
                         .last_render_bmp
                         .save_png(&proof_dir.join("proof-slash-palette-ko.png"));
+                }
+                let demo_wellness = crate::wellness_guard::WellnessSummary {
+                    enabled: true,
+                    interval_min: 20,
+                    today_date: "2026-12-19".to_string(),
+                    today_eye_rests: 3,
+                    today_hydrations: 2,
+                    today_stretches: 1,
+                    today_total: 6,
+                    today_snoozes: 0,
+                    total_completed_all_time: 18,
+                    streak_days: 4,
+                    next_kind: crate::wellness_guard::WellnessKind::EyeRest,
+                };
+                let wellness_script = crate::wellness_guard::build_wellness_nudge_script(
+                    &demo_wellness,
+                    crate::wellness_guard::WellnessKind::EyeRest,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&wellness_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-wellness-nudge-ko.png"));
                 }
                 self.config_store.update(ConfigPatch {
                     ui_language: Some(prev_lang),
@@ -13949,6 +14211,43 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
             }
         }
 
+        // Opt-in 20-20-20 Eye-Rest / Hydration / Stretch Micro-Wellness nudge (suppressed during busy states)
+        if !self.smoke_mode && self.playback.steps.is_empty() {
+            let snooze_due = self
+                .wellness_snooze_until
+                .is_some_and(|until| Instant::now() >= until);
+            let snooze_pending = self
+                .wellness_snooze_until
+                .is_some_and(|until| Instant::now() < until);
+            let pomo_focus = self.pomodoro.is_focusing();
+            let comm_open = self.communicate.as_ref().is_some_and(|c| c.visible);
+            let narr_active = crate::narrator::is_narration_active();
+            let fire_regular = !snooze_pending
+                && crate::wellness_guard::should_fire_wellness_nudge(
+                    cfg_now.wellness_enabled,
+                    cfg_now.quiet_mode,
+                    self.paused_by_all_fullscreen,
+                    pomo_focus,
+                    narr_active,
+                    comm_open,
+                    eff_hidden,
+                    self.wellness_last_nudge.elapsed().as_secs(),
+                    cfg_now.wellness_interval_min,
+                );
+            let fire_snoozed = snooze_due
+                && !cfg_now.quiet_mode
+                && !self.paused_by_all_fullscreen
+                && !pomo_focus
+                && !narr_active
+                && !comm_open
+                && !eff_hidden;
+            if fire_regular || fire_snoozed {
+                self.wellness_last_nudge = Instant::now();
+                self.wellness_snooze_until = None;
+                self.show_wellness_card_in_balloon(None);
+            }
+        }
+
         // Auto-talk periodic idle talk (paused during Quiet Mode, Hidden, Pomodoro Focus, or open Menu)
         let interval = cfg_now.auto_talk_interval_sec;
         if interval > 0
@@ -14149,6 +14448,9 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
         os_insets: detect_os_insets(),
         modifiers: ModifiersState::empty(),
         auto_talk_last: Instant::now(),
+        wellness_last_nudge: Instant::now(),
+        wellness_snooze_until: None,
+        wellness_preview_kind: crate::wellness_guard::WellnessKind::EyeRest,
         last_chime_key: {
             let now_l = Local::now();
             if now_l.minute() == 0 {

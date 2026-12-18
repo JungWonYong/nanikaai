@@ -193,6 +193,18 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         desc_en: "Open native Settings Panel (optional tab 0-3)",
         icon: "⚙",
     },
+    SlashCommandDef {
+        name: "wellness",
+        aliases: &["eye", "rest", "water", "stretch", "휴식", "눈", "웰니스", "休憩"],
+        takes_args: true,
+        usage_ja: "/wellness [on|off|now|done|snooze]",
+        usage_ko: "/wellness [on|off|now|done|snooze]",
+        usage_en: "/wellness [on|off|now|done|snooze]",
+        desc_ja: "20-20-20 目の休憩・水分・ストレッチ通知制御",
+        desc_ko: "20-20-20 눈 휴식·수분·스트레칭 리마인더",
+        desc_en: "20-20-20 eye-rest, hydration & stretch care",
+        icon: "🌿",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

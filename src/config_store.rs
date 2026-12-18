@@ -244,6 +244,9 @@ fn default_ambient_sound_preset() -> String {
 fn default_ambient_sound_volume() -> f32 {
     crate::ambient_sound::DEFAULT_AMBIENT_VOLUME
 }
+fn default_wellness_interval_min() -> u32 {
+    crate::wellness_guard::DEFAULT_WELLNESS_INTERVAL_MIN
+}
 
 pub fn clamp_pomodoro_preset_idx(v: usize) -> usize {
     v.min(crate::accessory_utils::POMODORO_PRESETS.len().saturating_sub(1))
@@ -584,6 +587,10 @@ pub struct AgentConfig {
     pub ambient_sound_volume: f32,
     #[serde(default)]
     pub ambient_sync_pomodoro: bool,
+    #[serde(default)]
+    pub wellness_enabled: bool,
+    #[serde(default = "default_wellness_interval_min")]
+    pub wellness_interval_min: u32,
     #[serde(default = "default_true")]
     pub macos_accept_first_mouse: bool,
     #[serde(default)]
@@ -674,6 +681,8 @@ impl Default for AgentConfig {
             ambient_sound_preset: default_ambient_sound_preset(),
             ambient_sound_volume: default_ambient_sound_volume(),
             ambient_sync_pomodoro: false,
+            wellness_enabled: false,
+            wellness_interval_min: default_wellness_interval_min(),
             macos_accept_first_mouse: true,
             macos_window_shadow: false,
             macos_show_in_dock: false,
@@ -749,6 +758,8 @@ pub struct ConfigPatch {
     pub ambient_sound_preset: Option<String>,
     pub ambient_sound_volume: Option<f32>,
     pub ambient_sync_pomodoro: Option<bool>,
+    pub wellness_enabled: Option<bool>,
+    pub wellness_interval_min: Option<u32>,
     pub knowledge_folders: Option<Vec<String>>,
     pub macos_accept_first_mouse: Option<bool>,
     pub macos_window_shadow: Option<bool>,
@@ -1107,6 +1118,12 @@ impl ConfigStore {
         if let Some(v) = patch.ambient_sync_pomodoro {
             guard.ambient_sync_pomodoro = v;
         }
+        if let Some(v) = patch.wellness_enabled {
+            guard.wellness_enabled = v;
+        }
+        if let Some(v) = patch.wellness_interval_min {
+            guard.wellness_interval_min = crate::wellness_guard::clamp_wellness_interval_min(v);
+        }
         if let Some(v) = patch.power_save_mode {
             guard.power_save_mode = crate::accessory_utils::normalize_power_save_mode(&v);
         }
@@ -1153,6 +1170,8 @@ impl ConfigStore {
         guard.ambient_sound_preset = defs.ambient_sound_preset;
         guard.ambient_sound_volume = defs.ambient_sound_volume;
         guard.ambient_sync_pomodoro = defs.ambient_sync_pomodoro;
+        guard.wellness_enabled = defs.wellness_enabled;
+        guard.wellness_interval_min = defs.wellness_interval_min;
         guard.voice_speed = defs.voice_speed;
         guard.voice_intonation = defs.voice_intonation;
         guard.skin_opacity = defs.skin_opacity;
