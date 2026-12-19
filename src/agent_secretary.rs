@@ -404,6 +404,16 @@ fn global_agent_slot() -> &'static Mutex<AgentRuntime> {
     SLOT.get_or_init(|| Mutex::new(AgentRuntime::default()))
 }
 
+/// Serializes parallel unit/integration tests that mutate the global Chalkboard singleton.
+#[doc(hidden)]
+pub fn acquire_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+    GUARD
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 type AgentChangeCallback = Arc<dyn Fn(bool) + Send + Sync>;
 
 fn global_agent_callback() -> &'static Mutex<Option<AgentChangeCallback>> {
@@ -1867,24 +1877,34 @@ pub fn render_chalkboard_into(
     let by1 = sc(board_y + board_h).min(h as i32) as u32;
     let bh_span = (by1.saturating_sub(by0)).max(1) as f32;
     let bw_span = (bx1.saturating_sub(bx0)).max(1) as f32;
+    let inv_bw = 1.0 / bw_span;
+    let row_stride = (w as usize) * 4;
     for py in by0..by1 {
         let ty = (py - by0) as f32 / bh_span;
         let base_r = (29.0 - ty * 8.0) as i32;
         let base_g = (62.0 - ty * 15.0) as i32;
         let base_b = (47.0 - ty * 12.0) as i32;
-        for px in bx0..bx1 {
-            let tx = (px - bx0) as f32 / bw_span;
-            // Subtle center chalk-erased glow + deterministic chalk dust micro-grain
-            let cx_d = (tx - 0.5).abs();
-            let cy_d = (ty - 0.44).abs();
-            let glow = ((1.0 - (cx_d * 1.3 + cy_d * 1.1)).max(0.0) * 8.0) as i32;
-            let hash = ((px.wrapping_mul(374761393) ^ py.wrapping_mul(668265263)) >> 24) & 0x07;
-            let dust = if hash == 0 { 4 } else { 0 };
-            let idx = ((py * w + px) * 4) as usize;
-            canvas.data[idx] = (base_r + glow + dust).clamp(14, 52) as u8;
-            canvas.data[idx + 1] = (base_g + glow + dust).clamp(32, 86) as u8;
-            canvas.data[idx + 2] = (base_b + glow + dust).clamp(24, 68) as u8;
-            canvas.data[idx + 3] = 255;
+        let cy_term = 1.0 - (ty - 0.44).abs() * 1.1;
+        let py_hash = py.wrapping_mul(668265263);
+        let row_start = (py as usize) * row_stride + (bx0 as usize) * 4;
+        let row_end = (py as usize) * row_stride + (bx1 as usize) * 4;
+        if row_end > canvas.data.len() {
+            break;
+        }
+        for (off, pix) in canvas.data[row_start..row_end].chunks_exact_mut(4).enumerate() {
+            let px = bx0 + off as u32;
+            let cx_d = ((off as f32) * inv_bw - 0.5).abs();
+            let glow = ((cy_term - cx_d * 1.3).max(0.0) * 8.0) as i32;
+            let dust = if (((px.wrapping_mul(374761393) ^ py_hash) >> 24) & 0x07) == 0 {
+                4
+            } else {
+                0
+            };
+            let add = glow + dust;
+            pix[0] = (base_r + add).clamp(14, 52) as u8;
+            pix[1] = (base_g + add).clamp(32, 86) as u8;
+            pix[2] = (base_b + add).clamp(24, 68) as u8;
+            pix[3] = 255;
         }
     }
 
@@ -2496,9 +2516,46 @@ fn fill_rect(
     let y0 = y.max(0) as u32;
     let x1 = (x + rw).min(w as i32).max(0) as u32;
     let y1 = (y + rh).min(h as i32).max(0) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let row_stride = (w as usize) * 4;
+    if color[3] == 255 {
+        for py in y0..y1 {
+            let s = (py as usize) * row_stride + (x0 as usize) * 4;
+            let e = (py as usize) * row_stride + (x1 as usize) * 4;
+            if e > rgba.len() {
+                break;
+            }
+            for pix in rgba[s..e].chunks_exact_mut(4) {
+                pix.copy_from_slice(&color);
+            }
+        }
+        return;
+    }
+    let sa = color[3] as u32;
+    let inv = 255 - sa;
+    let sr = color[0] as u32 * sa;
+    let sg = color[1] as u32 * sa;
+    let sb = color[2] as u32 * sa;
     for py in y0..y1 {
-        for px in x0..x1 {
-            blend_pixel(rgba, w, px, py, color);
+        let s = (py as usize) * row_stride + (x0 as usize) * 4;
+        let e = (py as usize) * row_stride + (x1 as usize) * 4;
+        if e > rgba.len() {
+            break;
+        }
+        for pix in rgba[s..e].chunks_exact_mut(4) {
+            let da = pix[3] as u32;
+            let da_inv = (da * inv + 127) / 255;
+            let out_a = sa + da_inv;
+            if out_a == 0 {
+                continue;
+            }
+            let half = out_a / 2;
+            pix[0] = ((sr + pix[0] as u32 * da_inv + half) / out_a).min(255) as u8;
+            pix[1] = ((sg + pix[1] as u32 * da_inv + half) / out_a).min(255) as u8;
+            pix[2] = ((sb + pix[2] as u32 * da_inv + half) / out_a).min(255) as u8;
+            pix[3] = out_a.min(255) as u8;
         }
     }
 }
@@ -2519,61 +2576,28 @@ fn fill_rounded_rect(
         return;
     }
     let r = radius.max(0).min(rw / 2).min(rh / 2);
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + rw).min(w as i32);
-    let y1 = (y + rh).min(h as i32);
-    let r2 = (r * r) as f32;
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let lx = px - x;
-            let ly = py - y;
-            let dx = if lx < r {
-                (r - lx) as f32
-            } else if lx >= rw - r {
-                (lx - (rw - r - 1)) as f32
-            } else {
-                0.0
-            };
-            let dy = if ly < r {
-                (r - ly) as f32
-            } else if ly >= rh - r {
-                (ly - (rh - r - 1)) as f32
-            } else {
-                0.0
-            };
-            if dx > 0.0 && dy > 0.0 && dx * dx + dy * dy > r2 {
-                continue;
-            }
-            blend_pixel(rgba, w, px as u32, py as u32, color);
+    if r == 0 {
+        fill_rect(rgba, w, h, x, y, rw, rh, color);
+        return;
+    }
+    // Fast scanline split: fill the unrounded interior band directly with slice-level fill_rect
+    let mid_h = rh - 2 * r;
+    if mid_h > 0 {
+        fill_rect(rgba, w, h, x, y + r, rw, mid_h, color);
+    }
+    // Top & bottom rounded corner strips: compute horizontal inset once per scanline!
+    let r2 = (r as i64) * (r as i64);
+    for dy_i in 0..r {
+        let dy = (r - dy_i) as i64;
+        let rem = (r2 - dy * dy).max(0) as f64;
+        let dx = (rem.sqrt().floor() as i32).min(r);
+        let inset = (r - dx).max(0);
+        let span_w = rw - 2 * inset;
+        if span_w > 0 {
+            fill_rect(rgba, w, h, x + inset, y + dy_i, span_w, 1, color);
+            fill_rect(rgba, w, h, x + inset, y + rh - 1 - dy_i, span_w, 1, color);
         }
     }
-}
-
-fn blend_pixel(rgba: &mut [u8], w: u32, px: u32, py: u32, src: [u8; 4]) {
-    let idx = ((py * w + px) * 4) as usize;
-    if idx + 3 >= rgba.len() {
-        return;
-    }
-    let sa = src[3] as u32;
-    if sa == 255 {
-        rgba[idx] = src[0];
-        rgba[idx + 1] = src[1];
-        rgba[idx + 2] = src[2];
-        rgba[idx + 3] = 255;
-        return;
-    }
-    let da = rgba[idx + 3] as u32;
-    let inv = 255 - sa;
-    let out_a = sa + (da * inv + 127) / 255;
-    if out_a == 0 {
-        return;
-    }
-    for c in 0..3 {
-        let num = src[c] as u32 * sa + (rgba[idx + c] as u32 * da * inv + 127) / 255;
-        rgba[idx + c] = ((num + out_a / 2) / out_a).min(255) as u8;
-    }
-    rgba[idx + 3] = out_a.min(255) as u8;
 }
 
 #[cfg(test)]
@@ -2609,17 +2633,9 @@ mod tests {
         assert!(masked.contains("[REDACTED_SECRET]"));
     }
 
-    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
-        static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
-        GUARD
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
     #[test]
     fn preset_approval_gate_and_always_allow_persistence_work() {
-        let _lock = test_guard();
+        let _lock = acquire_test_lock();
         let dir = fresh_dir("gate");
         set_agent_storage_dir(dir.clone());
         let _ = clear_always_allowed_policy(None);
@@ -2661,7 +2677,7 @@ mod tests {
 
     #[test]
     fn chalkboard_renders_rich_pixels_and_hits_inline_buttons() {
-        let _lock = test_guard();
+        let _lock = acquire_test_lock();
         let dir = fresh_dir("render");
         set_agent_storage_dir(dir.clone());
         let _ = clear_always_allowed_policy(None);

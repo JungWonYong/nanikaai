@@ -264,6 +264,255 @@ pub trait ServerBackend: Send + Sync + 'static {
         execute_agent_action_with_dir(&dir, &[], crate::i18n::UiLang::En, req)
             .map(|(val, _)| val)
     }
+    fn get_routines(&self) -> Value {
+        let dir = crate::config_store::default_user_data_dir();
+        let store = crate::agent_routines::load_routine_store(&dir);
+        crate::agent_routines::routine_store_json(&store, crate::i18n::UiLang::En)
+    }
+    fn on_routine_action(&self, req: RoutineActionReq) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        execute_routine_action_with_dir(&dir, &[], crate::i18n::UiLang::En, req, true)
+            .map(|(val, _, _)| val)
+    }
+}
+
+pub fn execute_routine_action_with_dir(
+    config_dir: &std::path::Path,
+    knowledge_folders: &[String],
+    default_lang: crate::i18n::UiLang,
+    req: RoutineActionReq,
+    persist: bool,
+) -> Result<(Value, Option<String>, bool), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+    let action = req.action.trim().to_ascii_lowercase();
+    let eff_action = if action.is_empty() {
+        "status"
+    } else {
+        action.as_str()
+    };
+
+    let mut store = crate::agent_routines::load_routine_store(config_dir);
+    let mut script_opt: Option<String> = None;
+    let mut extra_mission: Option<Value> = None;
+
+    match eff_action {
+        "status" | "hub" => {
+            if eff_action == "hub" || req.speak {
+                script_opt = Some(crate::agent_routines::build_routines_hub_script(&store, lang));
+            }
+        }
+        "toggle_master" => {
+            store.enabled = !store.enabled;
+            if persist {
+                crate::agent_routines::save_routine_store(config_dir, &store)?;
+            }
+            if req.speak {
+                script_opt = Some(crate::agent_routines::build_routines_hub_script(&store, lang));
+            }
+        }
+        "configure" => {
+            if let Some(en) = req.enabled {
+                if req.id.is_none() {
+                    store.enabled = en;
+                }
+            }
+            if let Some(ref raw_id) = req.id {
+                let target = store
+                    .routines
+                    .iter_mut()
+                    .find(|r| r.id.eq_ignore_ascii_case(raw_id.trim()))
+                    .ok_or_else(|| format!("Routine '{raw_id}' not found."))?;
+                if let Some(en) = req.enabled {
+                    target.enabled = en;
+                }
+                if let Some(ref time_str) = req.time {
+                    let (h, m) = crate::agent_routines::parse_hhmm(time_str)?;
+                    target.hour = h;
+                    target.minute = m;
+                }
+                if let Some(h) = req.hour {
+                    crate::agent_routines::validate_hour_minute(h, target.minute)?;
+                    target.hour = h;
+                }
+                if let Some(m) = req.minute {
+                    crate::agent_routines::validate_hour_minute(target.hour, m)?;
+                    target.minute = m;
+                }
+                if let Some(ref cad_raw) = req.cadence {
+                    let cad = crate::agent_routines::RoutineCadence::parse(cad_raw).ok_or_else(
+                        || {
+                            format!(
+                                "Invalid cadence '{cad_raw}' (expected daily|weekdays|weekly_mon..weekly_sun)"
+                            )
+                        },
+                    )?;
+                    target.cadence = cad;
+                }
+                if let Some(ref preset_raw) = req.preset {
+                    let p = crate::agent_secretary::SecretaryPreset::parse(preset_raw)
+                        .ok_or_else(|| format!("Invalid preset '{preset_raw}'"))?;
+                    target.preset = p;
+                }
+                if let Some(ref title_raw) = req.title {
+                    let clean = crate::agent_secretary::redact_agent_secrets(title_raw.trim());
+                    if !clean.is_empty() {
+                        target.title = clean.chars().take(64).collect();
+                    }
+                }
+            } else if req.hour.is_some() || req.minute.is_some() || req.time.is_some() {
+                return Err("Specify 'id' when changing routine schedule time.".to_string());
+            }
+            if persist {
+                crate::agent_routines::save_routine_store(config_dir, &store)?;
+            }
+            if req.speak {
+                script_opt = Some(crate::agent_routines::build_routines_hub_script(&store, lang));
+            }
+        }
+        "toggle" => {
+            let raw_id = req
+                .id
+                .as_deref()
+                .ok_or_else(|| "Missing 'id' for toggle action.".to_string())?;
+            let target = store
+                .routines
+                .iter_mut()
+                .find(|r| r.id.eq_ignore_ascii_case(raw_id.trim()))
+                .ok_or_else(|| format!("Routine '{raw_id}' not found."))?;
+            target.enabled = !target.enabled;
+            if persist {
+                crate::agent_routines::save_routine_store(config_dir, &store)?;
+            }
+            if req.speak {
+                script_opt = Some(crate::agent_routines::build_routines_hub_script(&store, lang));
+            }
+        }
+        "run_now" => {
+            let raw_id = req
+                .id
+                .as_deref()
+                .unwrap_or("morning_routine");
+            let (updated, snap, script) = crate::agent_routines::execute_routine_by_id(
+                config_dir,
+                raw_id,
+                "manual",
+                req.clipboard_text.as_deref(),
+                knowledge_folders,
+                lang,
+                persist,
+            )?;
+            store = updated;
+            extra_mission = Some(crate::agent_secretary::agent_snapshot_json(&snap));
+            script_opt = Some(script);
+        }
+        "add_custom" => {
+            if store.routines.len() >= crate::agent_routines::MAX_ROUTINES {
+                return Err(format!(
+                    "Maximum routines ({}) reached.",
+                    crate::agent_routines::MAX_ROUTINES
+                ));
+            }
+            let raw_id = req
+                .id
+                .as_deref()
+                .ok_or_else(|| "Missing 'id' for add_custom.".to_string())?;
+            let id = crate::agent_routines::sanitize_routine_id(raw_id)?;
+            if store.routines.iter().any(|r| r.id == id) {
+                return Err(format!("Routine '{id}' already exists."));
+            }
+            let preset_raw = req.preset.as_deref().unwrap_or("knowledge_audit");
+            let preset = crate::agent_secretary::SecretaryPreset::parse(preset_raw)
+                .ok_or_else(|| format!("Invalid preset '{preset_raw}'"))?;
+            let cad_raw = req.cadence.as_deref().unwrap_or("weekdays");
+            let cadence = crate::agent_routines::RoutineCadence::parse(cad_raw)
+                .ok_or_else(|| format!("Invalid cadence '{cad_raw}'"))?;
+            let (hour, minute) = if let Some(ref t) = req.time {
+                crate::agent_routines::parse_hhmm(t)?
+            } else {
+                let h = req.hour.unwrap_or(9);
+                let m = req.minute.unwrap_or(0);
+                crate::agent_routines::validate_hour_minute(h, m)?;
+                (h, m)
+            };
+            let title = req
+                .title
+                .as_deref()
+                .map(|s| crate::agent_secretary::redact_agent_secrets(s.trim()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| preset.title(lang).to_string())
+                .chars()
+                .take(64)
+                .collect();
+            store.routines.push(crate::agent_routines::ScheduledRoutine {
+                id,
+                title,
+                preset,
+                cadence,
+                hour,
+                minute,
+                enabled: req.enabled.unwrap_or(true),
+                builtin: false,
+                last_run_date: None,
+                last_run_status: None,
+            });
+            if persist {
+                crate::agent_routines::save_routine_store(config_dir, &store)?;
+            }
+        }
+        "remove_custom" => {
+            let raw_id = req
+                .id
+                .as_deref()
+                .ok_or_else(|| "Missing 'id' for remove_custom.".to_string())?;
+            let pos = store
+                .routines
+                .iter()
+                .position(|r| r.id.eq_ignore_ascii_case(raw_id.trim()))
+                .ok_or_else(|| format!("Routine '{raw_id}' not found."))?;
+            if store.routines[pos].builtin {
+                return Err(format!(
+                    "Built-in routine '{}' cannot be removed (disable it instead).",
+                    store.routines[pos].id
+                ));
+            }
+            store.routines.remove(pos);
+            if persist {
+                crate::agent_routines::save_routine_store(config_dir, &store)?;
+            }
+        }
+        "reset_defaults" => {
+            store = crate::agent_routines::RoutineStoreData::default();
+            if persist {
+                crate::agent_routines::save_routine_store(config_dir, &store)?;
+            }
+        }
+        other => {
+            return Err(format!(
+                "Invalid routine action '{other}' (expected status|hub|configure|toggle_master|toggle|run_now|add_custom|remove_custom|reset_defaults)"
+            ));
+        }
+    }
+
+    let mut val = crate::agent_routines::routine_store_json(&store, lang);
+    if let Some(m) = val.as_object_mut() {
+        m.insert("action".to_string(), json!(eff_action));
+        if let Some(mission) = extra_mission {
+            m.insert("agent".to_string(), mission);
+        }
+        if let Some(ref sc) = script_opt {
+            m.insert("sakura_script".to_string(), json!(sc));
+        }
+    }
+    let master_enabled = store.enabled;
+    Ok((val, script_opt, master_enabled))
 }
 
 pub fn execute_agent_action_with_dir(
@@ -856,6 +1105,68 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_agent_action(agent_req)?
         }
+        "routine" => {
+            let mut parts = parsed.args.split_whitespace();
+            let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+            let r_req = match sub.as_str() {
+                "on" | "enable" | "켜기" => RoutineActionReq {
+                    action: "configure".to_string(),
+                    enabled: Some(true),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "off" | "disable" | "끄기" => RoutineActionReq {
+                    action: "configure".to_string(),
+                    enabled: Some(false),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "run" | "exec" | "실행" | "実行" => RoutineActionReq {
+                    action: "run_now".to_string(),
+                    id: parts.next().map(String::from),
+                    lang: req.lang.clone(),
+                    speak: true,
+                    ..Default::default()
+                },
+                "toggle" | "토글" => {
+                    let id_opt = parts.next().map(String::from);
+                    RoutineActionReq {
+                        action: if id_opt.is_some() {
+                            "toggle".to_string()
+                        } else {
+                            "toggle_master".to_string()
+                        },
+                        id: id_opt,
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    }
+                }
+                "set" | "time" | "설정" => RoutineActionReq {
+                    action: "configure".to_string(),
+                    id: parts.next().map(String::from),
+                    time: parts.next().map(String::from),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "status" | "list" => RoutineActionReq {
+                    action: "status".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                _ => RoutineActionReq {
+                    action: "hub".to_string(),
+                    lang: req.lang.clone(),
+                    speak: true,
+                    ..Default::default()
+                },
+            };
+            backend.on_routine_action(r_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -1078,6 +1389,34 @@ pub struct AgentActionReq {
     pub clipboard_text: Option<String>,
     #[serde(default)]
     pub allow_always: bool,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct RoutineActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub cadence: Option<String>,
+    #[serde(default)]
+    pub time: Option<String>,
+    #[serde(default)]
+    pub hour: Option<u8>,
+    #[serde(default)]
+    pub minute: Option<u8>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub clipboard_text: Option<String>,
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]
@@ -2372,6 +2711,40 @@ async fn handle_post_agent(
     }
 }
 
+async fn handle_get_routines(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_routines())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_routines(
+    State(st): State<AppState>,
+    Json(req): Json<RoutineActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_routine_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -2695,6 +3068,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/agent",
                         get(handle_get_agent).post(handle_post_agent),
+                    )
+                    .route(
+                        "/api/routines",
+                        get(handle_get_routines).post(handle_post_routines),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

@@ -1142,6 +1142,13 @@ impl WindowSurface {
         self.tex_size = (0, 0);
     }
 
+    /// Shrink hidden utility-window swapchain back to a minimal 16x16 surface so Metal/DX/Vulkan
+    /// immediately reclaims unused Retina backbuffers while the window is hidden.
+    fn shrink_surface_minimal(&mut self, gpu: &GpuContext) {
+        self.release_transient_gpu_texture();
+        self.resize(gpu, PhysicalSize::new(16, 16));
+    }
+
     fn ensure_offscreen_target(&mut self, gpu: &GpuContext, w: u32, h: u32) {
         let tw = w.max(1);
         let th = h.max(1);
@@ -3262,6 +3269,7 @@ enum MenuCommand {
     StopNarration,
     ToggleDiary,
     ToggleChalkboard,
+    ShowRoutinesHub,
     ToggleEngineerMode,
     ResetPositions,
     ClearHistory,
@@ -5067,6 +5075,48 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_routines(&self) -> Value {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let store = crate::agent_routines::load_routine_store(&self.config_store.config_dir);
+        crate::agent_routines::routine_store_json(&store, lang)
+    }
+
+    fn on_routine_action(
+        &self,
+        req: crate::sstp_server::RoutineActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let act = req.action.trim().to_ascii_lowercase();
+        let speak = req.speak;
+        let (val, script_opt, _) = crate::sstp_server::execute_routine_action_with_dir(
+            &self.config_store.config_dir,
+            &cfg.knowledge_folders,
+            lang,
+            req,
+            true,
+        )?;
+        if act == "run_now" {
+            let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                open: true,
+                close: false,
+                toggle_board: false,
+                toggle_engineer: None,
+            });
+        }
+        if speak || act == "run_now" || act == "hub" {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -5203,6 +5253,7 @@ struct AppRuntime {
     modifiers: ModifiersState,
     auto_talk_last: Instant,
     wellness_last_nudge: Instant,
+    routine_poll_last: Instant,
     wellness_snooze_until: Option<Instant>,
     wellness_preview_kind: crate::wellness_guard::WellnessKind,
     last_chime_key: Option<(i32, u32)>,
@@ -6083,7 +6134,11 @@ impl AppRuntime {
                 sw.ws.window.set_visible(false);
                 sw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
                 sw.model.release_scratch();
-                sw.ws.release_transient_gpu_texture();
+                if let Some(ref gpu) = self.gpu {
+                    sw.ws.shrink_surface_minimal(gpu);
+                } else {
+                    sw.ws.release_transient_gpu_texture();
+                }
             }
         }
     }
@@ -6136,7 +6191,11 @@ impl AppRuntime {
                 dw.resizing_corner = false;
                 dw.ws.window.set_visible(false);
                 dw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
-                dw.ws.release_transient_gpu_texture();
+                if let Some(ref gpu) = self.gpu {
+                    dw.ws.shrink_surface_minimal(gpu);
+                } else {
+                    dw.ws.release_transient_gpu_texture();
+                }
             }
         }
     }
@@ -6194,7 +6253,11 @@ impl AppRuntime {
                 cw.resizing_corner = false;
                 cw.ws.window.set_visible(false);
                 cw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
-                cw.ws.release_transient_gpu_texture();
+                if let Some(ref gpu) = self.gpu {
+                    cw.ws.shrink_surface_minimal(gpu);
+                } else {
+                    cw.ws.release_transient_gpu_texture();
+                }
             }
         }
         self.sync_character_pose();
@@ -6218,6 +6281,47 @@ impl AppRuntime {
         let _ = self
             .proxy
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn show_routines_hub_in_balloon(&mut self) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let store = crate::agent_routines::load_routine_store(&self.config_store.config_dir);
+        let script =
+            crate::agent_routines::build_routines_hub_script(&store, self.effective_ui_lang());
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn run_routine_gui(&mut self, routine_id: &str) {
+        let cfg = self.config_store.get();
+        let lang = self.effective_ui_lang();
+        let clip = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok());
+        match crate::agent_routines::execute_routine_by_id(
+            &self.config_store.config_dir,
+            routine_id,
+            "manual",
+            clip.as_deref(),
+            &cfg.knowledge_folders,
+            lang,
+            !self.smoke_mode,
+        ) {
+            Ok((_, _, script)) => {
+                self.open_chalkboard_window();
+                self.sync_character_pose();
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+            }
+            Err(_) => {
+                self.show_routines_hub_in_balloon();
+            }
+        }
     }
 
     fn resolve_agent_approval_gui(&mut self, decision: &str) {
@@ -7379,6 +7483,86 @@ impl AppRuntime {
                         .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
                 }
             }
+            "routine" => {
+                let mut parts = parsed.args.split_whitespace();
+                let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+                let cfg = self.config_store.get();
+                match sub.as_str() {
+                    "on" | "enable" | "켜기" => {
+                        let _ = crate::sstp_server::execute_routine_action_with_dir(
+                            &self.config_store.config_dir,
+                            &cfg.knowledge_folders,
+                            lang,
+                            crate::sstp_server::RoutineActionReq {
+                                action: "configure".to_string(),
+                                enabled: Some(true),
+                                speak: true,
+                                ..Default::default()
+                            },
+                            !self.smoke_mode,
+                        );
+                        self.show_routines_hub_in_balloon();
+                    }
+                    "off" | "disable" | "끄기" => {
+                        let _ = crate::sstp_server::execute_routine_action_with_dir(
+                            &self.config_store.config_dir,
+                            &cfg.knowledge_folders,
+                            lang,
+                            crate::sstp_server::RoutineActionReq {
+                                action: "configure".to_string(),
+                                enabled: Some(false),
+                                speak: true,
+                                ..Default::default()
+                            },
+                            !self.smoke_mode,
+                        );
+                        self.show_routines_hub_in_balloon();
+                    }
+                    "run" | "exec" | "실행" | "実行" => {
+                        let rid = parts.next().unwrap_or("morning_routine");
+                        self.run_routine_gui(rid);
+                    }
+                    "toggle" | "토글" => {
+                        let rid_opt = parts.next().map(String::from);
+                        let _ = crate::sstp_server::execute_routine_action_with_dir(
+                            &self.config_store.config_dir,
+                            &cfg.knowledge_folders,
+                            lang,
+                            crate::sstp_server::RoutineActionReq {
+                                action: if rid_opt.is_some() {
+                                    "toggle".to_string()
+                                } else {
+                                    "toggle_master".to_string()
+                                },
+                                id: rid_opt,
+                                speak: true,
+                                ..Default::default()
+                            },
+                            !self.smoke_mode,
+                        );
+                        self.show_routines_hub_in_balloon();
+                    }
+                    "set" | "time" | "설정" => {
+                        let rid_opt = parts.next().map(String::from);
+                        let tm_opt = parts.next().map(String::from);
+                        let _ = crate::sstp_server::execute_routine_action_with_dir(
+                            &self.config_store.config_dir,
+                            &cfg.knowledge_folders,
+                            lang,
+                            crate::sstp_server::RoutineActionReq {
+                                action: "configure".to_string(),
+                                id: rid_opt,
+                                time: tm_opt,
+                                speak: true,
+                                ..Default::default()
+                            },
+                            !self.smoke_mode,
+                        );
+                        self.show_routines_hub_in_balloon();
+                    }
+                    _ => self.show_routines_hub_in_balloon(),
+                }
+            }
             _ => self.show_slash_palette_in_balloon(),
         }
         true
@@ -8446,6 +8630,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ToggleChalkboard,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_routines.to_string(),
+                cmd: MenuCommand::ShowRoutinesHub,
+            });
+            rows.push(MenuRow {
                 label: format!(
                     "  {}{}",
                     if self.is_engineer_mode_active() { "✓ " } else { "" },
@@ -8931,6 +9119,11 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_chalkboard.trim(),
             MenuCommand::ToggleChalkboard,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_routines.trim(),
+            MenuCommand::ShowRoutinesHub,
         );
         add_item(
             &view_sub,
@@ -9931,6 +10124,9 @@ impl AppRuntime {
                     self.open_chalkboard_window();
                 }
                 self.rebuild_tray_menu();
+            }
+            MenuCommand::ShowRoutinesHub => {
+                self.show_routines_hub_in_balloon();
             }
             MenuCommand::ToggleEngineerMode => {
                 self.engineer_mode_manual = !self.engineer_mode_manual;
@@ -11290,6 +11486,51 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.open_chalkboard_window();
+                        } else if cid == "__routine_hub__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_routines_hub_in_balloon();
+                        } else if cid == "__routine_master_toggle__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let cfg = self.config_store.get();
+                            let _ = crate::sstp_server::execute_routine_action_with_dir(
+                                &self.config_store.config_dir,
+                                &cfg.knowledge_folders,
+                                self.effective_ui_lang(),
+                                crate::sstp_server::RoutineActionReq {
+                                    action: "toggle_master".to_string(),
+                                    ..Default::default()
+                                },
+                                !self.smoke_mode,
+                            );
+                            self.show_routines_hub_in_balloon();
+                        } else if let Some(rid) = cid
+                            .strip_prefix("__routine_toggle_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let cfg = self.config_store.get();
+                            let _ = crate::sstp_server::execute_routine_action_with_dir(
+                                &self.config_store.config_dir,
+                                &cfg.knowledge_folders,
+                                self.effective_ui_lang(),
+                                crate::sstp_server::RoutineActionReq {
+                                    action: "toggle".to_string(),
+                                    id: Some(rid.to_string()),
+                                    ..Default::default()
+                                },
+                                !self.smoke_mode,
+                            );
+                            self.show_routines_hub_in_balloon();
+                        } else if let Some(rid) = cid
+                            .strip_prefix("__routine_run_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.run_routine_gui(rid);
                         } else if let Some(cmd_name) = cid
                             .strip_prefix("__slash_cmd_")
                             .and_then(|s| s.strip_suffix("__"))
@@ -12791,6 +13032,21 @@ impl AppRuntime {
                         .save_png(&proof_dir.join("proof-agent-balloon-ko.png"));
                 }
 
+                let mut demo_routines = crate::agent_routines::RoutineStoreData::default();
+                demo_routines.enabled = true;
+                let routines_hub_script = crate::agent_routines::build_routines_hub_script(
+                    &demo_routines,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&routines_hub_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-routines-hub-ko.png"));
+                }
+
                 if let Some(ref gpu) = self.gpu {
                     let mut m = self.manifest.lock().expect("manifest mutex poisoned");
                     if let Some(ref mut s) = self.sakura {
@@ -13836,13 +14092,13 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
         });
         let sak_bal_ws = make_ws("NanikaAi Balloon Sakura", 260, 108, cfg.always_on_top, false, false);
         let kero_bal_ws = make_ws("NanikaAi Balloon Kero", 240, 96, cfg.always_on_top, false, false);
-        let comm_ws = make_ws("NanikaAi Communicate", 452, 92, true, true, false);
-        let menu_ws = make_ws("NanikaAi Menu", 304, 420, true, true, false);
+        let comm_ws = make_ws("NanikaAi Communicate", 16, 16, true, true, false);
+        let menu_ws = make_ws("NanikaAi Menu", 16, 16, true, true, false);
         let settings_ws = Self::create_borderless_window_opts(
             event_loop,
             "NanikaAi Settings",
-            SETTINGS_LOGICAL_W,
-            SETTINGS_LOGICAL_H,
+            16,
+            16,
             true,
             true,
             false,
@@ -13862,8 +14118,8 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
         let diary_ws = Self::create_borderless_window_opts(
             event_loop,
             "NanikaAi Task Diary",
-            init_diary_w,
-            init_diary_h,
+            16,
+            16,
             true,
             true,
             false,
@@ -13881,8 +14137,8 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
         let chalkboard_ws = Self::create_borderless_window_opts(
             event_loop,
             "NanikaAi Secretary Chalkboard",
-            crate::agent_secretary::CHALKBOARD_LOGICAL_W,
-            crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+            16,
+            16,
             true,
             true,
             false,
@@ -15241,6 +15497,38 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
             }
         }
 
+        // Scheduled background AI Secretary routines (SPEC-AGT-02): O(1) atomic fast-path when OFF
+        if !self.smoke_mode
+            && self.closing_at.is_none()
+            && crate::agent_routines::is_master_enabled_fast()
+            && self.routine_poll_last.elapsed() >= Duration::from_secs(15)
+        {
+            self.routine_poll_last = Instant::now();
+            let agent_busy = crate::agent_secretary::current_agent_snapshot()
+                .mission
+                .status
+                .is_active();
+            let suppressed = suppress_interruptions
+                || agent_busy
+                || self.paused_by_all_fullscreen
+                || eff_hidden;
+            let lang = self.effective_ui_lang();
+            if let Some((_, _, script)) = crate::agent_routines::poll_and_run_due_routine(
+                &self.config_store.config_dir,
+                suppressed,
+                None,
+                &cfg_now.knowledge_folders,
+                lang,
+                true,
+            ) {
+                self.open_chalkboard_window();
+                self.sync_character_pose();
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+            }
+        }
+
         // Auto-talk periodic idle talk (paused during Quiet Mode, Hidden, Pomodoro Focus, or open Menu)
         let interval = cfg_now.auto_talk_interval_sec;
         if interval > 0
@@ -15408,6 +15696,9 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
     }));
     let agent_proxy = proxy.clone();
     crate::agent_secretary::set_agent_storage_dir(config_store.config_dir.clone());
+    if !smoke_test {
+        let _ = crate::agent_routines::load_routine_store(&config_store.config_dir);
+    }
     crate::agent_secretary::set_agent_change_callback(Arc::new(move |open| {
         let _ = agent_proxy.send_event(UserEvent::AgentBoardUpdated {
             open,
@@ -15454,6 +15745,7 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
         modifiers: ModifiersState::empty(),
         auto_talk_last: Instant::now(),
         wellness_last_nudge: Instant::now(),
+        routine_poll_last: Instant::now(),
         wellness_snooze_until: None,
         wellness_preview_kind: crate::wellness_guard::WellnessKind::EyeRest,
         last_chime_key: {

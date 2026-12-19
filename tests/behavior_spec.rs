@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 22);
-    assert_eq!(disc["resource_count"], 14);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 23);
+    assert_eq!(disc["resource_count"], 15);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 14);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 15);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 15);
+    assert_eq!(SLASH_COMMANDS.len(), 16);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 15);
+    assert_eq!(cat["count"], 16);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -7664,6 +7664,7 @@ fn spec_comp_10_micro_wellness_20_20_20_companion_api_and_mcp() {
 
 #[test]
 fn spec_agt_01_ai_secretary_chalkboard_engineer_skin_and_mcp() {
+    let _agent_guard = nanikaai::agent_secretary::acquire_test_lock();
     let _diary_guard = DIARY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use nanikaai::agent_secretary::{
         build_mission_report_script, cancel_active_mission, clear_always_allowed_policy,
@@ -7898,6 +7899,231 @@ fn spec_agt_01_ai_secretary_chalkboard_engineer_skin_and_mcp() {
 
     let _ = cancel_active_mission(UiLang::Ko);
     let _ = clear_always_allowed_policy(None);
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_agt_02_scheduled_background_secretary_routines_api_and_mcp() {
+    let _agent_guard = nanikaai::agent_secretary::acquire_test_lock();
+    use chrono::Weekday;
+    use nanikaai::agent_routines::{
+        build_routines_hub_script, evaluate_due_routine, load_routine_store, routine_store_json,
+        save_routine_store, RoutineTickDecision,
+    };
+    use nanikaai::agent_secretary::{cancel_active_mission, set_agent_storage_dir};
+    use nanikaai::i18n::UiLang;
+    use nanikaai::sstp_server::{
+        execute_routine_action_with_dir, start_dual_server, RoutineActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "nanikaai_spec_agt_02_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    set_agent_storage_dir(tmp.clone());
+
+    // 1. Default opt-in OFF + 4 built-in routines + atomic dirty-checked persistence
+    let mut store = load_routine_store(&tmp);
+    assert!(!store.enabled, "SPEC-AGT-02 routines must be opt-in OFF by default");
+    assert_eq!(store.routines.len(), 4);
+    assert_eq!(
+        evaluate_due_routine(&store, "2026-12-21", Weekday::Mon, 8, 30, false),
+        RoutineTickDecision::None
+    );
+
+    store.enabled = true;
+    assert!(save_routine_store(&tmp, &store).unwrap());
+    assert!(
+        !save_routine_store(&tmp, &store).unwrap(),
+        "identical routine store write must be skipped"
+    );
+
+    // 2. Deferral under suppression + catch-up window + weekday cadence + once-per-day dedup
+    assert_eq!(
+        evaluate_due_routine(&store, "2026-12-21", Weekday::Mon, 8, 35, true),
+        RoutineTickDecision::Deferred {
+            routine_id: "morning_routine".to_string()
+        }
+    );
+    assert_eq!(
+        evaluate_due_routine(&store, "2026-12-21", Weekday::Mon, 9, 15, false),
+        RoutineTickDecision::Due {
+            routine_id: "morning_routine".to_string()
+        }
+    );
+    let hub_ko = build_routines_hub_script(&store, UiLang::Ko);
+    assert!(hub_ko.contains("\\s[20]"));
+    assert!(hub_ko.contains("__routine_master_toggle__"));
+    assert!(hub_ko.contains("__routine_run_morning_routine__"));
+
+    // 3. HTTP GET/POST /api/routines + /routine slash command + MCP nanikaai_routines & nanikaai://routines
+    struct RoutineTestBackend {
+        dir: PathBuf,
+    }
+    impl ServerBackend for RoutineTestBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_routines(&self) -> Value {
+            let st = load_routine_store(&self.dir);
+            routine_store_json(&st, UiLang::Ko)
+        }
+        fn on_routine_action(&self, req: RoutineActionReq) -> Result<Value, String> {
+            execute_routine_action_with_dir(&self.dir, &[], UiLang::Ko, req, true)
+                .map(|(v, _, _)| v)
+        }
+    }
+
+    let mut handle = start_dual_server(Arc::new(RoutineTestBackend { dir: tmp.clone() }), 0, 0)
+        .expect("start dual server for SPEC-AGT-02");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    let get_r: Value = client
+        .get(format!("{base}/api/routines"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(get_r["ok"], true);
+    assert_eq!(get_r["routine_count"], 4);
+
+    // Invalid hour rejected with 400
+    let bad_time = client
+        .post(format!("{base}/api/routines"))
+        .json(&json!({ "action": "configure", "id": "morning_routine", "hour": 25 }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_time.status().as_u16(), 400);
+
+    // Configure HH:MM + add_custom + run_now + remove_custom
+    let cfg_r: Value = client
+        .post(format!("{base}/api/routines"))
+        .json(&json!({ "action": "configure", "id": "morning_routine", "time": "08:45" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(cfg_r["ok"], true);
+    assert_eq!(cfg_r["routines"][0]["time"], "08:45");
+
+    let add_r: Value = client
+        .post(format!("{base}/api/routines"))
+        .json(&json!({
+            "action": "add_custom",
+            "id": "noon_check",
+            "title": "점심 노트 점검",
+            "preset": "knowledge_audit",
+            "cadence": "weekdays",
+            "time": "12:15"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(add_r["ok"], true);
+    assert_eq!(add_r["routine_count"], 5);
+
+    let run_r: Value = client
+        .post(format!("{base}/api/routines"))
+        .json(&json!({ "action": "run_now", "id": "noon_check", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(run_r["ok"], true);
+    assert_eq!(run_r["recent_runs"][0]["routine_id"], "noon_check");
+    assert_eq!(run_r["agent"]["mission"]["status"], "completed");
+
+    // Removing built-in routine rejected with 400
+    let rm_builtin = client
+        .post(format!("{base}/api/routines"))
+        .json(&json!({ "action": "remove_custom", "id": "morning_routine" }))
+        .send()
+        .unwrap();
+    assert_eq!(rm_builtin.status().as_u16(), 400);
+
+    // /routine 16th slash command
+    let slash_r: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/routine status" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(slash_r["ok"], true);
+    assert_eq!(slash_r["command"], "routine");
+
+    // MCP 15th resource nanikaai://routines & 23rd tool nanikaai_routines
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1301,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://routines" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(mcp_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("noon_check"));
+
+    let mcp_tool: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1302,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_routines",
+                "arguments": { "action": "remove_custom", "id": "noon_check" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_tool["result"]["isError"], false);
+
+    let _ = cancel_active_mission(UiLang::Ko);
     handle.stop();
     let _ = fs::remove_dir_all(&tmp);
 }

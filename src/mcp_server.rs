@@ -864,6 +864,95 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_routines",
+            "description": "Manage NanikaAi's opt-in background scheduled AI Secretary routines (status, hub, configure, toggle_master, toggle, run_now, add_custom, remove_custom, reset_defaults). Runs morning prep, notes audit, daily wrap-up, and weekly review on schedule with automatic deferral during quiet/fullscreen/Pomodoro.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "status",
+                            "hub",
+                            "configure",
+                            "toggle_master",
+                            "toggle",
+                            "run_now",
+                            "add_custom",
+                            "remove_custom",
+                            "reset_defaults"
+                        ],
+                        "description": "Routine scheduler action (default: 'status')."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Routine identifier (e.g., morning_routine, midday_notes_audit, evening_wrapup, weekly_review, or custom id)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Display title when adding or renaming a routine."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["morning_prep", "clipboard_triage", "knowledge_audit", "daily_wrapup"],
+                        "description": "Secretary playbook executed when this routine fires."
+                    },
+                    "cadence": {
+                        "type": "string",
+                        "enum": [
+                            "daily",
+                            "weekdays",
+                            "weekly_mon",
+                            "weekly_tue",
+                            "weekly_wed",
+                            "weekly_thu",
+                            "weekly_fri",
+                            "weekly_sat",
+                            "weekly_sun"
+                        ],
+                        "description": "Schedule cadence."
+                    },
+                    "time": {
+                        "type": "string",
+                        "description": "Scheduled local time in HH:MM format (00:00..23:59)."
+                    },
+                    "hour": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 23
+                    },
+                    "minute": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 59
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Enable/disable master scheduler (when id omitted) or specific routine."
+                    },
+                    "clipboard_text": {
+                        "type": "string",
+                        "description": "Optional text payload when running a clipboard_triage routine."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, shows the routine hub or execution summary in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -944,7 +1033,7 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
         json!({
             "uri": "nanikaai://commands",
             "name": "Offline Slash Command Catalog",
-            "description": "Full catalog of 15 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings, /wellness, /do) with aliases and usage.",
+            "description": "Full catalog of 16 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings, /wellness, /do, /routine) with aliases and usage.",
             "mimeType": "application/json"
         }),
         json!({
@@ -957,6 +1046,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://agent/missions",
             "name": "AI Secretary Chalkboard & Audit Log",
             "description": "Current AI Secretary Chalkboard mission steps, pending approval gate, Engineer Mode auto-state, always-allowed policy, and secret-masked audit log.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://routines",
+            "name": "Scheduled AI Secretary Routines",
+            "description": "Opt-in background routine scheduler state, configured morning/midday/evening/weekly schedules, and recent execution logs.",
             "mimeType": "application/json"
         }),
     ]
@@ -1916,6 +2011,46 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_routines" => {
+            let req = crate::sstp_server::RoutineActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                id: args.get("id").and_then(Value::as_str).map(String::from),
+                title: args.get("title").and_then(Value::as_str).map(String::from),
+                preset: args.get("preset").and_then(Value::as_str).map(String::from),
+                cadence: args
+                    .get("cadence")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                time: args.get("time").and_then(Value::as_str).map(String::from),
+                hour: args
+                    .get("hour")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8),
+                minute: args
+                    .get("minute")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8),
+                enabled: args.get("enabled").and_then(Value::as_bool),
+                clipboard_text: args
+                    .get("clipboard_text")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_routine_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -1967,6 +2102,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://commands" => backend.get_commands(),
         "nanikaai://wellness" => backend.get_wellness(),
         "nanikaai://agent/missions" => backend.get_agent(),
+        "nanikaai://routines" => backend.get_routines(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);
