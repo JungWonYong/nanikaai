@@ -5120,7 +5120,17 @@ fn spec_ai_08_local_rag_bm25_cjk_citations_and_security_boundaries() {
     assert!(validate_knowledge_folder("").is_err());
 
     // 3. Build temporary multilingual notes vault with a decoy .env and secret chunk
-    let tmp = fresh_temp_dir("spec_ai_08");
+    // Avoid std::env::temp_dir() because on Windows it lives under AppData\Local\Temp,
+    // which validate_knowledge_folder intentionally blocks as an OS app-data directory.
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("tmp_rag_tests")
+        .join(format!("spec_ai_08_{}_{}", std::process::id(), ns));
+    let _ = fs::create_dir_all(&tmp);
     let notes_dir = tmp.join("vault");
     fs::create_dir_all(notes_dir.join("projects")).unwrap();
     fs::write(

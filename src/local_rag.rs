@@ -109,6 +109,7 @@ pub fn validate_knowledge_folder(raw: &str) -> Result<PathBuf, String> {
         }
     }
     let norm_low = canon.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let norm_stripped = norm_low.strip_prefix("//?/").unwrap_or(&norm_low);
     for forbidden_prefix in [
         "/etc",
         "/system",
@@ -121,7 +122,9 @@ pub fn validate_knowledge_folder(raw: &str) -> Result<PathBuf, String> {
         "/private/var/log",
         "c:/windows",
     ] {
-        if norm_low == forbidden_prefix || norm_low.starts_with(&format!("{forbidden_prefix}/")) {
+        if norm_stripped == forbidden_prefix
+            || norm_stripped.starts_with(&format!("{forbidden_prefix}/"))
+        {
             return Err("Blocked: system directory cannot be registered as a knowledge folder.".to_string());
         }
     }
@@ -671,7 +674,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("nanikaai_rag_{tag}_{}_{}", std::process::id(), ns));
+        // Avoid std::env::temp_dir() because on Windows it lives under AppData\Local\Temp,
+        // which validate_knowledge_folder intentionally blocks as an OS app-data directory.
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp_rag_tests");
+        let dir = base.join(format!("nanikaai_rag_{tag}_{}_{}", std::process::id(), ns));
         let _ = fs::create_dir_all(&dir);
         dir
     }
