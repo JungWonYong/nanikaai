@@ -1,0 +1,2710 @@
+use crate::focus_stats;
+use crate::gui::TextRenderer;
+use crate::i18n::UiLang;
+use crate::local_rag;
+use crate::morning_briefing;
+use crate::quick_capture::{self, CaptureTarget};
+use crate::shell_parser::RgbaBitmap;
+use crate::task_diary;
+use crate::wellness_guard;
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const CHALKBOARD_LOGICAL_W: u32 = 680;
+pub const CHALKBOARD_LOGICAL_H: u32 = 500;
+pub const CHALKBOARD_MIN_W: u32 = 520;
+pub const CHALKBOARD_MAX_W: u32 = 1200;
+pub const CHALKBOARD_MIN_H: u32 = 400;
+pub const CHALKBOARD_MAX_H: u32 = 860;
+pub const MAX_AUDIT_ENTRIES: usize = 100;
+
+pub const ENGINEER_SAKURA_SURFACE: i32 = 20;
+pub const ENGINEER_UNYU_SURFACE: i32 = 14;
+
+pub fn clamp_chalkboard_size(w: u32, h: u32) -> (u32, u32) {
+    (
+        w.clamp(CHALKBOARD_MIN_W, CHALKBOARD_MAX_W),
+        h.clamp(CHALKBOARD_MIN_H, CHALKBOARD_MAX_H),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionStatus {
+    Idle,
+    Running,
+    WaitingApproval,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl MissionStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, MissionStatus::Running | MissionStatus::WaitingApproval)
+    }
+
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match (self, lang) {
+            (MissionStatus::Idle, UiLang::Ko) => "대기 중",
+            (MissionStatus::Idle, UiLang::Ja) => "待機中",
+            (MissionStatus::Idle, UiLang::En) => "Idle",
+            (MissionStatus::Running, UiLang::Ko) => "작업 중",
+            (MissionStatus::Running, UiLang::Ja) => "実行中",
+            (MissionStatus::Running, UiLang::En) => "Running",
+            (MissionStatus::WaitingApproval, UiLang::Ko) => "승인 대기",
+            (MissionStatus::WaitingApproval, UiLang::Ja) => "承認待ち",
+            (MissionStatus::WaitingApproval, UiLang::En) => "Awaiting OK",
+            (MissionStatus::Completed, UiLang::Ko) => "완료",
+            (MissionStatus::Completed, UiLang::Ja) => "完了",
+            (MissionStatus::Completed, UiLang::En) => "Done",
+            (MissionStatus::Cancelled, UiLang::Ko) => "취소됨",
+            (MissionStatus::Cancelled, UiLang::Ja) => "中止",
+            (MissionStatus::Cancelled, UiLang::En) => "Cancelled",
+            (MissionStatus::Failed, UiLang::Ko) => "실패",
+            (MissionStatus::Failed, UiLang::Ja) => "失敗",
+            (MissionStatus::Failed, UiLang::En) => "Failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepPermission {
+    ReadOnly,
+    WriteLocal,
+    ExternalCall,
+}
+
+impl StepPermission {
+    pub fn requires_approval(self) -> bool {
+        !matches!(self, StepPermission::ReadOnly)
+    }
+
+    pub fn badge(self, lang: UiLang) -> &'static str {
+        match (self, lang) {
+            (StepPermission::ReadOnly, UiLang::Ko) => "읽기 전용",
+            (StepPermission::ReadOnly, UiLang::Ja) => "読取専用",
+            (StepPermission::ReadOnly, UiLang::En) => "Read-only",
+            (StepPermission::WriteLocal, UiLang::Ko) => "로컬 쓰기",
+            (StepPermission::WriteLocal, UiLang::Ja) => "ローカル書込",
+            (StepPermission::WriteLocal, UiLang::En) => "Local Write",
+            (StepPermission::ExternalCall, UiLang::Ko) => "외부 연동",
+            (StepPermission::ExternalCall, UiLang::Ja) => "外部連携",
+            (StepPermission::ExternalCall, UiLang::En) => "External",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Pending,
+    Running,
+    WaitingApproval,
+    Done,
+    Skipped,
+    Failed,
+}
+
+impl StepStatus {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" | "todo" | "queued" => Some(StepStatus::Pending),
+            "running" | "in_progress" | "active" => Some(StepStatus::Running),
+            "waiting_approval" | "waiting" | "approval" => Some(StepStatus::WaitingApproval),
+            "done" | "completed" | "ok" | "pass" => Some(StepStatus::Done),
+            "skipped" | "skip" | "rejected" | "cancelled" => Some(StepStatus::Skipped),
+            "failed" | "error" | "fail" => Some(StepStatus::Failed),
+            _ => None,
+        }
+    }
+
+    pub fn chalk_glyph(self) -> &'static str {
+        match self {
+            StepStatus::Pending => "[ ]",
+            StepStatus::Running => "[▶]",
+            StepStatus::WaitingApproval => "[!]",
+            StepStatus::Done => "[✓]",
+            StepStatus::Skipped => "[-]",
+            StepStatus::Failed => "[✗]",
+        }
+    }
+
+    pub fn chalk_color(self) -> [u8; 4] {
+        match self {
+            StepStatus::Pending => [206, 220, 212, 235],
+            StepStatus::Running => [255, 232, 138, 255],
+            StepStatus::WaitingApproval => [255, 174, 138, 255],
+            StepStatus::Done => [156, 240, 186, 255],
+            StepStatus::Skipped => [170, 186, 178, 220],
+            StepStatus::Failed => [255, 146, 146, 255],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretaryPreset {
+    #[default]
+    MorningPrep,
+    ClipboardTriage,
+    KnowledgeAudit,
+    DailyWrapup,
+}
+
+impl SecretaryPreset {
+    pub const ALL: [SecretaryPreset; 4] = [
+        SecretaryPreset::MorningPrep,
+        SecretaryPreset::ClipboardTriage,
+        SecretaryPreset::KnowledgeAudit,
+        SecretaryPreset::DailyWrapup,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            SecretaryPreset::MorningPrep => "morning_prep",
+            SecretaryPreset::ClipboardTriage => "clipboard_triage",
+            SecretaryPreset::KnowledgeAudit => "knowledge_audit",
+            SecretaryPreset::DailyWrapup => "daily_wrapup",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "morning" | "morning_prep" | "prep" | "아침" | "아침정리" | "朝" | "朝の整理" => {
+                Some(SecretaryPreset::MorningPrep)
+            }
+            "clipboard"
+            | "clip"
+            | "clipboard_triage"
+            | "triage"
+            | "클립"
+            | "클립정리"
+            | "クリップ"
+            | "クリップ整理" => Some(SecretaryPreset::ClipboardTriage),
+            "notes"
+            | "knowledge"
+            | "knowledge_audit"
+            | "rag"
+            | "audit"
+            | "노트"
+            | "노트점검"
+            | "ノート"
+            | "ノート点検" => Some(SecretaryPreset::KnowledgeAudit),
+            "wrapup"
+            | "wrap"
+            | "daily_wrapup"
+            | "evening"
+            | "마감"
+            | "하루마감"
+            | "締め"
+            | "振り返り" => Some(SecretaryPreset::DailyWrapup),
+            _ => None,
+        }
+    }
+
+    pub fn chip_label(self, lang: UiLang) -> &'static str {
+        match (self, lang) {
+            (SecretaryPreset::MorningPrep, UiLang::Ko) => "☀ 아침 정리",
+            (SecretaryPreset::MorningPrep, UiLang::Ja) => "☀ 朝の整理",
+            (SecretaryPreset::MorningPrep, UiLang::En) => "☀ Morning",
+            (SecretaryPreset::ClipboardTriage, UiLang::Ko) => "📥 클립 정리",
+            (SecretaryPreset::ClipboardTriage, UiLang::Ja) => "📥 クリップ",
+            (SecretaryPreset::ClipboardTriage, UiLang::En) => "📥 Clipboard",
+            (SecretaryPreset::KnowledgeAudit, UiLang::Ko) => "📂 노트 점검",
+            (SecretaryPreset::KnowledgeAudit, UiLang::Ja) => "📂 ノート点検",
+            (SecretaryPreset::KnowledgeAudit, UiLang::En) => "📂 Notes",
+            (SecretaryPreset::DailyWrapup, UiLang::Ko) => "🌙 하루 마감",
+            (SecretaryPreset::DailyWrapup, UiLang::Ja) => "🌙 1日締め",
+            (SecretaryPreset::DailyWrapup, UiLang::En) => "🌙 Wrap-up",
+        }
+    }
+
+    pub fn title(self, lang: UiLang) -> &'static str {
+        match (self, lang) {
+            (SecretaryPreset::MorningPrep, UiLang::Ko) => "아침 일정·메모·건강 종합 정리",
+            (SecretaryPreset::MorningPrep, UiLang::Ja) => "朝の予定・メモ・健康まとめ",
+            (SecretaryPreset::MorningPrep, UiLang::En) => "Morning Prep & Priorities",
+            (SecretaryPreset::ClipboardTriage, UiLang::Ko) => "클립보드 자동 분류·액션 추출",
+            (SecretaryPreset::ClipboardTriage, UiLang::Ja) => "クリップボード自動仕分け",
+            (SecretaryPreset::ClipboardTriage, UiLang::En) => "Clipboard Action Triage",
+            (SecretaryPreset::KnowledgeAudit, UiLang::Ko) => "로컬 지식 폴더·노트 인덱스 점검",
+            (SecretaryPreset::KnowledgeAudit, UiLang::Ja) => "ローカル知識ノート点検",
+            (SecretaryPreset::KnowledgeAudit, UiLang::En) => "Local Knowledge Notes Audit",
+            (SecretaryPreset::DailyWrapup, UiLang::Ko) => "오늘 집중·웰니스·할 일 하루 마감",
+            (SecretaryPreset::DailyWrapup, UiLang::Ja) => "本日の集中・健康・タスク締め",
+            (SecretaryPreset::DailyWrapup, UiLang::En) => "Daily Focus & Task Wrap-up",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissionStep {
+    pub id: usize,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    pub permission: StepPermission,
+    pub status: StepStatus,
+    #[serde(default)]
+    pub result: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub step_id: usize,
+    pub action_key: String,
+    pub title: String,
+    pub summary: String,
+    pub permission: StepPermission,
+    #[serde(default)]
+    pub payload_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub timestamp: String,
+    pub mission_title: String,
+    pub action_key: String,
+    pub decision: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentMission {
+    pub id: String,
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    pub title: String,
+    pub status: MissionStatus,
+    pub started_at: String,
+    pub updated_at: String,
+    pub steps: Vec<MissionStep>,
+    #[serde(default)]
+    pub pending_approval: Option<PendingApproval>,
+    #[serde(default)]
+    pub summary_lines: Vec<String>,
+}
+
+impl Default for AgentMission {
+    fn default() -> Self {
+        Self {
+            id: "idle".to_string(),
+            preset_id: None,
+            title: String::new(),
+            status: MissionStatus::Idle,
+            started_at: String::new(),
+            updated_at: String::new(),
+            steps: Vec::new(),
+            pending_approval: None,
+            summary_lines: Vec::new(),
+        }
+    }
+}
+
+impl AgentMission {
+    pub fn completed_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+            .count()
+    }
+
+    pub fn progress_pct(&self) -> u32 {
+        if self.steps.is_empty() {
+            return 0;
+        }
+        ((self.completed_count() as f64 / self.steps.len() as f64) * 100.0).round() as u32
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct AgentPolicyFile {
+    #[serde(default)]
+    always_allowed: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentBoardSnapshot {
+    pub mission: AgentMission,
+    pub engineer_mode_auto: bool,
+    pub recent_audit: Vec<AuditEntry>,
+    pub always_allowed: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+enum DeferredWriteOp {
+    CommitDiary {
+        title: String,
+        tasks: Vec<String>,
+    },
+    CommitQuickCapture {
+        raw_text: String,
+        title: String,
+    },
+    ExportWrapupMarkdown {
+        markdown: String,
+    },
+    GenericAck {
+        ok_note: String,
+    },
+}
+
+#[derive(Default)]
+struct AgentRuntime {
+    mission: AgentMission,
+    deferred_op: Option<DeferredWriteOp>,
+    audit: Vec<AuditEntry>,
+    always_allowed: BTreeSet<String>,
+    storage_dir: Option<PathBuf>,
+    last_exported_markdown: Option<String>,
+    seq: u64,
+}
+
+impl AgentRuntime {
+    fn snapshot(&self) -> AgentBoardSnapshot {
+        AgentBoardSnapshot {
+            mission: self.mission.clone(),
+            engineer_mode_auto: self.mission.status.is_active(),
+            recent_audit: self.audit.iter().take(6).cloned().collect(),
+            always_allowed: self.always_allowed.iter().cloned().collect(),
+        }
+    }
+
+    fn record_audit(&mut self, action_key: &str, decision: &str, detail: &str) {
+        let entry = AuditEntry {
+            timestamp: now_stamp(),
+            mission_title: redact_agent_secrets(&self.mission.title),
+            action_key: clean_line(action_key, 48),
+            decision: clean_line(decision, 24),
+            detail: redact_agent_secrets(&clean_line(detail, 140)),
+        };
+        self.audit.insert(0, entry);
+        self.audit.truncate(MAX_AUDIT_ENTRIES);
+        if let Some(ref dir) = self.storage_dir {
+            let _ = save_audit_log_to(dir, &self.audit);
+        }
+    }
+
+    fn save_policy(&self) {
+        if let Some(ref dir) = self.storage_dir {
+            let _ = save_policy_to(dir, &self.always_allowed);
+        }
+    }
+}
+
+fn global_agent_slot() -> &'static Mutex<AgentRuntime> {
+    static SLOT: OnceLock<Mutex<AgentRuntime>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(AgentRuntime::default()))
+}
+
+type AgentChangeCallback = Arc<dyn Fn(bool) + Send + Sync>;
+
+fn global_agent_callback() -> &'static Mutex<Option<AgentChangeCallback>> {
+    static CB: OnceLock<Mutex<Option<AgentChangeCallback>>> = OnceLock::new();
+    CB.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_agent_change_callback(cb: AgentChangeCallback) {
+    if let Ok(mut g) = global_agent_callback().lock() {
+        *g = Some(cb);
+    }
+}
+
+fn notify_agent_changed(open_board: bool) {
+    let cb = global_agent_callback()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(f) = cb {
+        f(open_board);
+    }
+}
+
+fn now_stamp() -> String {
+    Local::now().format("%Y-%m-%d %H:%M").to_string()
+}
+
+fn clean_line(raw: &str, max_chars: usize) -> String {
+    let single: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = single.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&trimmed, max_chars)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Mask API keys, bearer tokens, private keys, and credentials so secrets never appear on the Chalkboard or audit logs.
+pub fn redact_agent_secrets(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, line) in raw.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("-----begin")
+            || lower.contains("private key")
+            || lower.contains("authorization: bearer")
+            || lower.contains("api_key=")
+            || lower.contains("password=")
+        {
+            out.push_str("[REDACTED_SECRET]");
+            continue;
+        }
+        for (w_idx, tok) in line.split_whitespace().enumerate() {
+            if w_idx > 0 {
+                out.push(' ');
+            }
+            if looks_like_secret_token(tok) {
+                out.push_str("[REDACTED]");
+            } else {
+                out.push_str(tok);
+            }
+        }
+    }
+    out
+}
+
+fn has_secret_prefix(candidate: &str) -> bool {
+    let clean =
+        candidate.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '`'));
+    if clean.len() < 12 {
+        return false;
+    }
+    clean.starts_with("sk-")
+        || clean.starts_with("AIza")
+        || clean.starts_with("ghp_")
+        || clean.starts_with("gho_")
+        || clean.starts_with("github_pat_")
+        || clean.starts_with("xoxb-")
+        || clean.starts_with("xoxp-")
+        || clean.starts_with("AKIA")
+}
+
+fn looks_like_secret_token(tok: &str) -> bool {
+    if has_secret_prefix(tok) {
+        return true;
+    }
+    if let Some((_, rhs)) = tok.split_once('=') {
+        if has_secret_prefix(rhs) {
+            return true;
+        }
+    }
+    if let Some((_, rhs)) = tok.split_once(':') {
+        if has_secret_prefix(rhs) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn load_audit_log_from(dir: &Path) -> Vec<AuditEntry> {
+    let path = dir.join("agent_audit.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut list: Vec<AuditEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    list.truncate(MAX_AUDIT_ENTRIES);
+    list
+}
+
+pub fn save_audit_log_to(dir: &Path, audit: &[AuditEntry]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create agent dir failed: {e}"))?;
+    let trimmed: Vec<&AuditEntry> = audit.iter().take(MAX_AUDIT_ENTRIES).collect();
+    let payload = serde_json::to_string_pretty(&trimmed)
+        .map_err(|e| format!("serialize agent audit failed: {e}"))?;
+    write_atomic_if_changed(&dir.join("agent_audit.json"), payload.as_bytes())
+}
+
+pub fn load_policy_from(dir: &Path) -> BTreeSet<String> {
+    let path = dir.join("agent_policy.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    serde_json::from_str::<AgentPolicyFile>(&raw)
+        .map(|p| p.always_allowed)
+        .unwrap_or_default()
+}
+
+pub fn save_policy_to(dir: &Path, always_allowed: &BTreeSet<String>) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create agent dir failed: {e}"))?;
+    let payload = serde_json::to_string_pretty(&AgentPolicyFile {
+        always_allowed: always_allowed.clone(),
+    })
+    .map_err(|e| format!("serialize agent policy failed: {e}"))?;
+    write_atomic_if_changed(&dir.join("agent_policy.json"), payload.as_bytes())
+}
+
+fn write_atomic_if_changed(dst: &Path, data: &[u8]) -> Result<(), String> {
+    if fs::read(dst).ok().as_deref() == Some(data) {
+        return Ok(());
+    }
+    let tmp = dst.with_extension("json.tmp");
+    fs::write(&tmp, data).map_err(|e| format!("write tmp failed: {e}"))?;
+    if fs::rename(&tmp, dst).is_err() {
+        let _ = fs::remove_file(dst);
+        fs::rename(&tmp, dst).map_err(|e| format!("commit atomic file failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Configure `~/.nanikaai` storage directory and load persisted audit log + always-allowed policy.
+pub fn set_agent_storage_dir(dir: PathBuf) {
+    let audit = load_audit_log_from(&dir);
+    let policy = load_policy_from(&dir);
+    let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+    g.storage_dir = Some(dir);
+    g.audit = audit;
+    g.always_allowed = policy;
+}
+
+pub fn current_agent_snapshot() -> AgentBoardSnapshot {
+    let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+    g.snapshot()
+}
+
+pub fn take_last_exported_markdown() -> Option<String> {
+    let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+    g.last_exported_markdown.take()
+}
+
+pub fn clear_always_allowed_policy(action_key: Option<&str>) -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = action_key.map(str::trim).filter(|s| !s.is_empty()) {
+            g.always_allowed.remove(k);
+        } else {
+            g.always_allowed.clear();
+        }
+        g.save_policy();
+        g.record_audit("policy_reset", "cleared", action_key.unwrap_or("all"));
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Start a custom multi-step mission on the Chalkboard (used by `/do`, HTTP `/api/agent`, and MCP).
+pub fn start_custom_mission(
+    title: &str,
+    step_titles: &[String],
+    permission_for_last: StepPermission,
+    action_key: Option<&str>,
+    lang: UiLang,
+) -> AgentBoardSnapshot {
+    let clean_title = redact_agent_secrets(&clean_line(title, 72));
+    let final_title = if clean_title.is_empty() {
+        match lang {
+            UiLang::Ko => "사용자 지정 비서 작업".to_string(),
+            UiLang::Ja => "カスタム秘書タスク".to_string(),
+            UiLang::En => "Custom Secretary Mission".to_string(),
+        }
+    } else {
+        clean_title
+    };
+
+    let raw_steps: Vec<String> = if step_titles.is_empty() {
+        match lang {
+            UiLang::Ko => vec![
+                "요청 문맥 및 로컬 현황 파악".to_string(),
+                "실행 계획 정리 및 칠판 기록".to_string(),
+                "결과 보고서 작성".to_string(),
+            ],
+            UiLang::Ja => vec![
+                "依頼内容とローカル状況を確認".to_string(),
+                "実行計画を黒板へ整理".to_string(),
+                "結果レポートを作成".to_string(),
+            ],
+            UiLang::En => vec![
+                "Inspect request & local context".to_string(),
+                "Organize action plan on Chalkboard".to_string(),
+                "Draft concise mission report".to_string(),
+            ],
+        }
+    } else {
+        step_titles
+            .iter()
+            .take(8)
+            .map(|s| redact_agent_secrets(&clean_line(s, 64)))
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    let total = raw_steps.len().max(1);
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.seq += 1;
+        let now = now_stamp();
+        let mut steps = Vec::with_capacity(total);
+        for (idx, st) in raw_steps.into_iter().enumerate() {
+            let is_last = idx + 1 == total;
+            let perm = if is_last {
+                permission_for_last
+            } else {
+                StepPermission::ReadOnly
+            };
+            let status = if idx == 0 {
+                StepStatus::Running
+            } else {
+                StepStatus::Pending
+            };
+            steps.push(MissionStep {
+                id: idx + 1,
+                title: st,
+                detail: String::new(),
+                permission: perm,
+                status,
+                result: String::new(),
+            });
+        }
+
+        let mut pending = None;
+        let mut mission_status = MissionStatus::Running;
+        let mut deferred = None;
+
+        if permission_for_last.requires_approval() {
+            let key = action_key.unwrap_or("custom_write").to_string();
+            if !g.always_allowed.contains(&key) {
+                if let Some(last) = steps.last_mut() {
+                    if total == 1 {
+                        last.status = StepStatus::WaitingApproval;
+                        mission_status = MissionStatus::WaitingApproval;
+                        pending = Some(PendingApproval {
+                            step_id: last.id,
+                            action_key: key.clone(),
+                            title: last.title.clone(),
+                            summary: match lang {
+                                UiLang::Ko => format!("'{}' 실행 전 승인이 필요합니다.", last.title),
+                                UiLang::Ja => format!("「{}」の実行前に承認が必要です。", last.title),
+                                UiLang::En => format!("Approval required before '{}'.", last.title),
+                            },
+                            permission: permission_for_last,
+                            payload_preview: final_title.clone(),
+                        });
+                        deferred = Some(DeferredWriteOp::GenericAck {
+                            ok_note: match lang {
+                                UiLang::Ko => "사용자 승인으로 실행 완료".to_string(),
+                                UiLang::Ja => "ユーザー承認で実行完了".to_string(),
+                                UiLang::En => "Approved and executed".to_string(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
+        g.mission = AgentMission {
+            id: format!("mission-{}", g.seq),
+            preset_id: None,
+            title: final_title.clone(),
+            status: mission_status,
+            started_at: now.clone(),
+            updated_at: now,
+            steps,
+            pending_approval: pending,
+            summary_lines: vec![match lang {
+                UiLang::Ko => "엔지니어 모드로 칠판에서 실시간 진척을 관리 중입니다.".to_string(),
+                UiLang::Ja => "エンジニアモードで黒板に進捗を記録中です。".to_string(),
+                UiLang::En => "Tracking live progress on the Engineer Chalkboard.".to_string(),
+            }],
+        };
+        g.deferred_op = deferred;
+        g.record_audit("mission_start", "started", &final_title);
+        g.snapshot()
+    };
+    notify_agent_changed(true);
+    snap
+}
+
+/// Update a specific step status/result on the active Chalkboard mission.
+pub fn update_mission_step(
+    step_id: usize,
+    status: StepStatus,
+    result: Option<&str>,
+) -> Result<AgentBoardSnapshot, String> {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let step = g
+            .mission
+            .steps
+            .iter_mut()
+            .find(|s| s.id == step_id)
+            .ok_or_else(|| format!("step_id {step_id} not found"))?;
+        step.status = status;
+        if let Some(res) = result {
+            step.result = redact_agent_secrets(&clean_line(res, 110));
+        }
+        g.mission.updated_at = now_stamp();
+
+        if status == StepStatus::Failed {
+            g.mission.status = MissionStatus::Failed;
+            g.mission.pending_approval = None;
+        } else if status == StepStatus::WaitingApproval {
+            g.mission.status = MissionStatus::WaitingApproval;
+        } else if g
+            .mission
+            .steps
+            .iter()
+            .all(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+        {
+            g.mission.status = MissionStatus::Completed;
+            g.mission.pending_approval = None;
+        } else if g.mission.pending_approval.is_none() {
+            g.mission.status = MissionStatus::Running;
+        }
+        let step_desc = format!("step #{step_id} -> {status:?}");
+        g.record_audit("step_update", "updated", &step_desc);
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    Ok(snap)
+}
+
+/// Request explicit user approval on a specific step (Sentinel safety gate).
+pub fn request_step_approval(
+    step_id: usize,
+    action_key: &str,
+    summary: &str,
+    permission: StepPermission,
+    payload_preview: Option<&str>,
+) -> Result<AgentBoardSnapshot, String> {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let clean_key = clean_line(action_key, 48);
+        let auto_allowed = !permission.requires_approval() || g.always_allowed.contains(&clean_key);
+        let step = g
+            .mission
+            .steps
+            .iter_mut()
+            .find(|s| s.id == step_id)
+            .ok_or_else(|| format!("step_id {step_id} not found"))?;
+        step.permission = permission;
+        if auto_allowed {
+            step.status = StepStatus::Done;
+            step.result = redact_agent_secrets(&clean_line(summary, 90));
+            g.mission.updated_at = now_stamp();
+            if g.mission
+                .steps
+                .iter()
+                .all(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+            {
+                g.mission.status = MissionStatus::Completed;
+            }
+            g.record_audit(&clean_key, "auto_allowed", summary);
+        } else {
+            let title = step.title.clone();
+            step.status = StepStatus::WaitingApproval;
+            g.mission.status = MissionStatus::WaitingApproval;
+            g.mission.updated_at = now_stamp();
+            g.mission.pending_approval = Some(PendingApproval {
+                step_id,
+                action_key: clean_key.clone(),
+                title,
+                summary: redact_agent_secrets(&clean_line(summary, 110)),
+                permission,
+                payload_preview: redact_agent_secrets(&clean_line(
+                    payload_preview.unwrap_or(""),
+                    120,
+                )),
+            });
+            g.deferred_op = Some(DeferredWriteOp::GenericAck {
+                ok_note: redact_agent_secrets(&clean_line(summary, 90)),
+            });
+            g.record_audit(&clean_key, "waiting_approval", summary);
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(true);
+    Ok(snap)
+}
+
+/// Run one of the 4 built-in 1-click offline Secretary Playbooks (`< 50ms`, zero network).
+pub fn run_secretary_preset(
+    preset: SecretaryPreset,
+    config_dir: &Path,
+    clipboard_text: Option<&str>,
+    knowledge_folders: &[String],
+    lang: UiLang,
+) -> AgentBoardSnapshot {
+    let now = now_stamp();
+    let title = preset.title(lang).to_string();
+
+    let snap = match preset {
+        SecretaryPreset::MorningPrep => {
+            let briefing = morning_briefing::collect_morning_briefing(config_dir, lang);
+            let wellness = wellness_guard::get_wellness_summary(config_dir, true, 20);
+            let event_cnt = briefing.today_events.len();
+            let memo_cnt = briefing.open_memos.len();
+            let focus_min = briefing.focus.today_focus_mins;
+
+            let mut diary_tasks = Vec::new();
+            for ev in briefing.today_events.iter().take(3) {
+                diary_tasks.push(format!("[{}] {}", ev.time_label, ev.summary));
+            }
+            for memo in briefing.open_memos.iter().take(2) {
+                diary_tasks.push(memo.text.clone());
+            }
+            if diary_tasks.is_empty() {
+                diary_tasks.push(match lang {
+                    UiLang::Ko => "오늘 핵심 목표 1가지 정하기".to_string(),
+                    UiLang::Ja => "今日の最優先タスクを1つ決める".to_string(),
+                    UiLang::En => "Pick today's #1 priority task".to_string(),
+                });
+            }
+
+            let summary_lines = vec![
+                match lang {
+                    UiLang::Ko => format!(
+                        "일정 {}건 · 메모 {}건 · 집중 {}분 · 웰니스 {}회",
+                        event_cnt, memo_cnt, focus_min, wellness.today_total
+                    ),
+                    UiLang::Ja => format!(
+                        "予定{}件・メモ{}件・集中{}分・健康{}回",
+                        event_cnt, memo_cnt, focus_min, wellness.today_total
+                    ),
+                    UiLang::En => format!(
+                        "{} events · {} memos · {}m focus · {} wellness",
+                        event_cnt, memo_cnt, focus_min, wellness.today_total
+                    ),
+                },
+                match lang {
+                    UiLang::Ko => format!("추출된 오늘 핵심 항목 {}건을 준비했습니다.", diary_tasks.len()),
+                    UiLang::Ja => format!("抽出した本日の優先項目{}件を準備しました。", diary_tasks.len()),
+                    UiLang::En => format!("Prepared {} prioritized items for today.", diary_tasks.len()),
+                },
+            ];
+
+            let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+            g.seq += 1;
+            let action_key = "diary_sync";
+            let auto_allow = g.always_allowed.contains(action_key);
+            let mut steps = vec![
+                MissionStep {
+                    id: 1,
+                    title: match lang {
+                        UiLang::Ko => "로컬 일정·메모·집중 통계 수집".to_string(),
+                        UiLang::Ja => "予定・メモ・集中統計を収集".to_string(),
+                        UiLang::En => "Collect schedule, memos & focus stats".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::ReadOnly,
+                    status: StepStatus::Done,
+                    result: format!("{event_cnt} events / {memo_cnt} memos / {focus_min}m"),
+                },
+                MissionStep {
+                    id: 2,
+                    title: match lang {
+                        UiLang::Ko => "20-20-20 웰니스 컨디션 점검".to_string(),
+                        UiLang::Ja => "20-20-20 ウェルネス状態確認".to_string(),
+                        UiLang::En => "Check 20-20-20 wellness streak".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::ReadOnly,
+                    status: StepStatus::Done,
+                    result: format!(
+                        "today {} / streak {}d",
+                        wellness.today_total, wellness.streak_days
+                    ),
+                },
+                MissionStep {
+                    id: 3,
+                    title: match lang {
+                        UiLang::Ko => "오늘 우선순위 브리핑 초안 구성".to_string(),
+                        UiLang::Ja => "本日の優先ブリーフィング作成".to_string(),
+                        UiLang::En => "Draft today's priority briefing".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::ReadOnly,
+                    status: StepStatus::Done,
+                    result: format!("{} items ready", diary_tasks.len()),
+                },
+                MissionStep {
+                    id: 4,
+                    title: match lang {
+                        UiLang::Ko => "오늘 우선순위를 작업 일기에 반영".to_string(),
+                        UiLang::Ja => "優先項目を作業日記へ反映".to_string(),
+                        UiLang::En => "Save priorities into Task Diary".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::WriteLocal,
+                    status: if auto_allow {
+                        StepStatus::Done
+                    } else {
+                        StepStatus::WaitingApproval
+                    },
+                    result: if auto_allow {
+                        "Auto-saved (always_allowed)".to_string()
+                    } else {
+                        String::new()
+                    },
+                },
+            ];
+
+            let (mission_status, pending, deferred) = if auto_allow {
+                let _ = task_diary::plan_diary_tasks(&title, &diary_tasks);
+                steps[3].result = format!("Saved {} tasks", diary_tasks.len());
+                (MissionStatus::Completed, None, None)
+            } else {
+                (
+                    MissionStatus::WaitingApproval,
+                    Some(PendingApproval {
+                        step_id: 4,
+                        action_key: action_key.to_string(),
+                        title: steps[3].title.clone(),
+                        summary: match lang {
+                            UiLang::Ko => format!(
+                                "오늘 정리된 {}개 항목을 작업 일기(Task Diary)에 저장할까요?",
+                                diary_tasks.len()
+                            ),
+                            UiLang::Ja => format!(
+                                "整理した{}件の項目を作業日記へ保存しますか？",
+                                diary_tasks.len()
+                            ),
+                            UiLang::En => format!(
+                                "Save {} prioritized items to Task Diary?",
+                                diary_tasks.len()
+                            ),
+                        },
+                        permission: StepPermission::WriteLocal,
+                        payload_preview: diary_tasks.join(" / "),
+                    }),
+                    Some(DeferredWriteOp::CommitDiary {
+                        title: title.clone(),
+                        tasks: diary_tasks,
+                    }),
+                )
+            };
+
+            g.mission = AgentMission {
+                id: format!("preset-morning-{}", g.seq),
+                preset_id: Some(preset.id().to_string()),
+                title: title.clone(),
+                status: mission_status,
+                started_at: now.clone(),
+                updated_at: now,
+                steps,
+                pending_approval: pending,
+                summary_lines,
+            };
+            g.deferred_op = deferred;
+            g.record_audit("preset_morning_prep", "executed", &title);
+            g.snapshot()
+        }
+
+        SecretaryPreset::ClipboardTriage => {
+            let raw_clip = clipboard_text.unwrap_or("").trim();
+            let redacted = redact_agent_secrets(raw_clip);
+            let parsed = if redacted.is_empty() {
+                Err("empty".to_string())
+            } else {
+                quick_capture::parse_brain_dump(&redacted, Some(&title), CaptureTarget::Auto)
+            };
+
+            let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+            g.seq += 1;
+            let action_key = "quick_capture";
+            let auto_allow = g.always_allowed.contains(action_key);
+
+            match parsed {
+                Ok(plan) => {
+                    let task_n = plan.diary_tasks.len();
+                    let memo_n = plan.memo_items.len();
+                    let secret_n = plan.redacted_secret_lines;
+                    let summary_lines = vec![match lang {
+                        UiLang::Ko => format!(
+                            "할 일 {}건 · 메모 {}건 추출 (민감정보 {}건 자동 차단)",
+                            task_n, memo_n, secret_n
+                        ),
+                        UiLang::Ja => format!(
+                            "タスク{}件・メモ{}件を抽出（機密{}件を自動マスク）",
+                            task_n, memo_n, secret_n
+                        ),
+                        UiLang::En => format!(
+                            "Extracted {} tasks · {} memos ({} secrets redacted)",
+                            task_n, memo_n, secret_n
+                        ),
+                    }];
+
+                    let mut steps = vec![
+                        MissionStep {
+                            id: 1,
+                            title: match lang {
+                                UiLang::Ko => "클립보드 텍스트 검사 및 민감정보 마스킹".to_string(),
+                                UiLang::Ja => "クリップボード検査・機密情報マスク".to_string(),
+                                UiLang::En => "Inspect clipboard & redact secrets".to_string(),
+                            },
+                            detail: String::new(),
+                            permission: StepPermission::ReadOnly,
+                            status: StepStatus::Done,
+                            result: format!("{} chars / {} redacted", redacted.chars().count(), secret_n),
+                        },
+                        MissionStep {
+                            id: 2,
+                            title: match lang {
+                                UiLang::Ko => "할 일·메모 항목 구조화 파싱".to_string(),
+                                UiLang::Ja => "タスク・メモ項目を構造化解析".to_string(),
+                                UiLang::En => "Parse tasks & memo candidates".to_string(),
+                            },
+                            detail: String::new(),
+                            permission: StepPermission::ReadOnly,
+                            status: StepStatus::Done,
+                            result: format!("{task_n} tasks / {memo_n} memos"),
+                        },
+                        MissionStep {
+                            id: 3,
+                            title: match lang {
+                                UiLang::Ko => "작업 일기·포스트잇 메모에 저장".to_string(),
+                                UiLang::Ja => "作業日記・付箋メモへ保存".to_string(),
+                                UiLang::En => "Commit items to Diary & Memos".to_string(),
+                            },
+                            detail: String::new(),
+                            permission: StepPermission::WriteLocal,
+                            status: if auto_allow {
+                                StepStatus::Done
+                            } else {
+                                StepStatus::WaitingApproval
+                            },
+                            result: String::new(),
+                        },
+                    ];
+
+                    let (mission_status, pending, deferred) = if auto_allow {
+                        let _ = quick_capture::execute_quick_capture(&plan, config_dir, false);
+                        steps[2].result = format!("Committed {task_n} tasks / {memo_n} memos");
+                        (MissionStatus::Completed, None, None)
+                    } else {
+                        (
+                            MissionStatus::WaitingApproval,
+                            Some(PendingApproval {
+                                step_id: 3,
+                                action_key: action_key.to_string(),
+                                title: steps[2].title.clone(),
+                                summary: match lang {
+                                    UiLang::Ko => format!(
+                                        "추출된 할 일 {}건과 메모 {}건을 저장할까요?",
+                                        task_n, memo_n
+                                    ),
+                                    UiLang::Ja => format!(
+                                        "抽出したタスク{}件・メモ{}件を保存しますか？",
+                                        task_n, memo_n
+                                    ),
+                                    UiLang::En => format!(
+                                        "Save {} tasks and {} memos locally?",
+                                        task_n, memo_n
+                                    ),
+                                },
+                                permission: StepPermission::WriteLocal,
+                                payload_preview: clean_line(&redacted, 100),
+                            }),
+                            Some(DeferredWriteOp::CommitQuickCapture {
+                                raw_text: redacted,
+                                title: title.clone(),
+                            }),
+                        )
+                    };
+
+                    g.mission = AgentMission {
+                        id: format!("preset-clip-{}", g.seq),
+                        preset_id: Some(preset.id().to_string()),
+                        title: title.clone(),
+                        status: mission_status,
+                        started_at: now.clone(),
+                        updated_at: now,
+                        steps,
+                        pending_approval: pending,
+                        summary_lines,
+                    };
+                    g.deferred_op = deferred;
+                }
+                Err(_) => {
+                    g.mission = AgentMission {
+                        id: format!("preset-clip-{}", g.seq),
+                        preset_id: Some(preset.id().to_string()),
+                        title: title.clone(),
+                        status: MissionStatus::Completed,
+                        started_at: now.clone(),
+                        updated_at: now,
+                        steps: vec![MissionStep {
+                            id: 1,
+                            title: match lang {
+                                UiLang::Ko => "클립보드 텍스트 확인".to_string(),
+                                UiLang::Ja => "クリップボード内容を確認".to_string(),
+                                UiLang::En => "Inspect clipboard text".to_string(),
+                            },
+                            detail: String::new(),
+                            permission: StepPermission::ReadOnly,
+                            status: StepStatus::Done,
+                            result: match lang {
+                                UiLang::Ko => "비어 있음 (복사 후 다시 실행)".to_string(),
+                                UiLang::Ja => "空です（コピー後に再実行）".to_string(),
+                                UiLang::En => "Empty (copy notes & retry)".to_string(),
+                            },
+                        }],
+                        pending_approval: None,
+                        summary_lines: vec![match lang {
+                            UiLang::Ko => "할 일·메모 텍스트를 복사한 뒤 [📥 클립 정리]를 눌러주세요.".to_string(),
+                            UiLang::Ja => "テキストをコピーしてから [📥 クリップ] を押してください。".to_string(),
+                            UiLang::En => "Copy notes or tasks, then click [📥 Clipboard].".to_string(),
+                        }],
+                    };
+                    g.deferred_op = None;
+                }
+            }
+            g.record_audit("preset_clipboard_triage", "executed", &title);
+            g.snapshot()
+        }
+
+        SecretaryPreset::KnowledgeAudit => {
+            let folder_cnt = knowledge_folders.len();
+            let (doc_cnt, chunk_cnt) = if knowledge_folders.is_empty() {
+                (0usize, 0usize)
+            } else {
+                let idx = local_rag::get_or_refresh_knowledge_index(knowledge_folders, false);
+                (idx.stats.file_count, idx.stats.chunk_count)
+            };
+
+            let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+            g.seq += 1;
+            let steps = vec![
+                MissionStep {
+                    id: 1,
+                    title: match lang {
+                        UiLang::Ko => "등록된 로컬 지식 폴더 경로 점검".to_string(),
+                        UiLang::Ja => "登録ローカル知識フォルダ確認".to_string(),
+                        UiLang::En => "Verify configured knowledge folders".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::ReadOnly,
+                    status: StepStatus::Done,
+                    result: format!("{folder_cnt} folders"),
+                },
+                MissionStep {
+                    id: 2,
+                    title: match lang {
+                        UiLang::Ko => "문서·청크 인덱스 무결성 및 최신화 점검".to_string(),
+                        UiLang::Ja => "文書・チャンク索引の鮮度確認".to_string(),
+                        UiLang::En => "Audit indexed docs & chunk freshness".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::ReadOnly,
+                    status: StepStatus::Done,
+                    result: format!("{doc_cnt} docs / {chunk_cnt} chunks"),
+                },
+                MissionStep {
+                    id: 3,
+                    title: match lang {
+                        UiLang::Ko => "읽기 전용 자동 보고 완료".to_string(),
+                        UiLang::Ja => "読取専用の自動レポート完了".to_string(),
+                        UiLang::En => "Read-only audit report complete".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::ReadOnly,
+                    status: StepStatus::Done,
+                    result: "OK (0 writes)".to_string(),
+                },
+            ];
+            let summary_lines = vec![match lang {
+                UiLang::Ko => if folder_cnt == 0 {
+                    "지식 폴더 미등록: 설정 → 연동 탭에서 로컬 노트 폴더를 추가해 보세요.".to_string()
+                } else {
+                    format!("지식 폴더 {folder_cnt}개 · 문서 {doc_cnt}건 · 검색 청크 {chunk_cnt}건 정상!")
+                },
+                UiLang::Ja => if folder_cnt == 0 {
+                    "知識フォルダ未登録：設定→連携タブからローカルフォルダを追加できます。".to_string()
+                } else {
+                    format!("知識フォルダ{folder_cnt}件・文書{doc_cnt}件・検索チャンク{chunk_cnt}件 正常！")
+                },
+                UiLang::En => if folder_cnt == 0 {
+                    "No knowledge folders yet: add local notes under Settings -> Integrations.".to_string()
+                } else {
+                    format!("{folder_cnt} folders · {doc_cnt} docs · {chunk_cnt} chunks indexed.")
+                },
+            }];
+
+            g.mission = AgentMission {
+                id: format!("preset-notes-{}", g.seq),
+                preset_id: Some(preset.id().to_string()),
+                title: title.clone(),
+                status: MissionStatus::Completed,
+                started_at: now.clone(),
+                updated_at: now,
+                steps,
+                pending_approval: None,
+                summary_lines,
+            };
+            g.deferred_op = None;
+            g.record_audit("preset_knowledge_audit", "auto_completed", &title);
+            g.snapshot()
+        }
+
+        SecretaryPreset::DailyWrapup => {
+            let focus = focus_stats::current_focus_summary();
+            let wellness = wellness_guard::get_wellness_summary(config_dir, true, 20);
+            let diary = task_diary::current_diary();
+            let done_tasks = diary.completed_count();
+            let total_tasks = diary.tasks.len();
+
+            let wrapup_md = format!(
+                "# Daily Wrap-up ({})\n\n- Focus: {}m ({} sessions, {}d streak)\n- 20-20-20 Wellness: {} completed ({} eye / {} water / {} stretch)\n- Task Diary: {}/{} completed\n",
+                wellness.today_date,
+                focus.today_focus_mins,
+                focus.today_sessions,
+                focus.current_streak_days,
+                wellness.today_total,
+                wellness.today_eye_rests,
+                wellness.today_hydrations,
+                wellness.today_stretches,
+                done_tasks,
+                total_tasks
+            );
+
+            let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+            g.seq += 1;
+            let action_key = "wrapup_export";
+            let auto_allow = g.always_allowed.contains(action_key);
+
+            let mut steps = vec![
+                MissionStep {
+                    id: 1,
+                    title: match lang {
+                        UiLang::Ko => "오늘 포모도로 집중 시간·연속 기록 집계".to_string(),
+                        UiLang::Ja => "本日のポモドーロ集中・連続記録集計".to_string(),
+                        UiLang::En => "Aggregate today's Pomodoro focus & streak".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::ReadOnly,
+                    status: StepStatus::Done,
+                    result: format!("{}m ({}d streak)", focus.today_focus_mins, focus.current_streak_days),
+                },
+                MissionStep {
+                    id: 2,
+                    title: match lang {
+                        UiLang::Ko => "20-20-20 웰니스 실천 현황 집계".to_string(),
+                        UiLang::Ja => "20-20-20 ウェルネス達成数集計".to_string(),
+                        UiLang::En => "Aggregate 20-20-20 wellness check-ins".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::ReadOnly,
+                    status: StepStatus::Done,
+                    result: format!("{} done", wellness.today_total),
+                },
+                MissionStep {
+                    id: 3,
+                    title: match lang {
+                        UiLang::Ko => "작업 일기 완료율 확인".to_string(),
+                        UiLang::Ja => "作業日記の完了率を確認".to_string(),
+                        UiLang::En => "Check Task Diary completion rate".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::ReadOnly,
+                    status: StepStatus::Done,
+                    result: format!("{done_tasks}/{total_tasks} tasks"),
+                },
+                MissionStep {
+                    id: 4,
+                    title: match lang {
+                        UiLang::Ko => "하루 마감 Markdown 리포트 내보내기".to_string(),
+                        UiLang::Ja => "1日の締めMarkdownレポート出力".to_string(),
+                        UiLang::En => "Export daily wrap-up Markdown report".to_string(),
+                    },
+                    detail: String::new(),
+                    permission: StepPermission::WriteLocal,
+                    status: if auto_allow {
+                        StepStatus::Done
+                    } else {
+                        StepStatus::WaitingApproval
+                    },
+                    result: String::new(),
+                },
+            ];
+
+            let (mission_status, pending, deferred) = if auto_allow {
+                g.last_exported_markdown = Some(wrapup_md);
+                steps[3].result = "Ready for clipboard".to_string();
+                (MissionStatus::Completed, None, None)
+            } else {
+                (
+                    MissionStatus::WaitingApproval,
+                    Some(PendingApproval {
+                        step_id: 4,
+                        action_key: action_key.to_string(),
+                        title: steps[3].title.clone(),
+                        summary: match lang {
+                            UiLang::Ko => "하루 마감 Markdown 리포트를 생성해 클립보드로 내보낼까요?".to_string(),
+                            UiLang::Ja => "1日の締めMarkdownレポートを出力してコピーしますか？".to_string(),
+                            UiLang::En => "Export daily wrap-up Markdown to clipboard?".to_string(),
+                        },
+                        permission: StepPermission::WriteLocal,
+                        payload_preview: format!(
+                            "Focus {}m · Wellness {} · Tasks {}/{}",
+                            focus.today_focus_mins, wellness.today_total, done_tasks, total_tasks
+                        ),
+                    }),
+                    Some(DeferredWriteOp::ExportWrapupMarkdown {
+                        markdown: wrapup_md,
+                    }),
+                )
+            };
+
+            g.mission = AgentMission {
+                id: format!("preset-wrapup-{}", g.seq),
+                preset_id: Some(preset.id().to_string()),
+                title: title.clone(),
+                status: mission_status,
+                started_at: now.clone(),
+                updated_at: now,
+                steps,
+                pending_approval: pending,
+                summary_lines: vec![match lang {
+                    UiLang::Ko => format!(
+                        "집중 {}분 · 웰니스 {}회 · 작업 {}/{} 완료 — 오늘도 수고하셨습니다!",
+                        focus.today_focus_mins, wellness.today_total, done_tasks, total_tasks
+                    ),
+                    UiLang::Ja => format!(
+                        "集中{}分・健康{}回・タスク{}/{}完了 — 今日もお疲れさまでした！",
+                        focus.today_focus_mins, wellness.today_total, done_tasks, total_tasks
+                    ),
+                    UiLang::En => format!(
+                        "{}m focus · {} wellness · {}/{} tasks — great job today!",
+                        focus.today_focus_mins, wellness.today_total, done_tasks, total_tasks
+                    ),
+                }],
+            };
+            g.deferred_op = deferred;
+            g.record_audit("preset_daily_wrapup", "executed", &title);
+            g.snapshot()
+        }
+    };
+
+    notify_agent_changed(true);
+    snap
+}
+
+/// Resolve the active pending approval (`allow=true` executes the deferred write op; `always_allow=true` persists policy).
+pub fn resolve_pending_approval(
+    allow: bool,
+    always_allow: bool,
+    config_dir: Option<&Path>,
+    lang: UiLang,
+) -> Result<AgentBoardSnapshot, String> {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let pending = g
+            .mission
+            .pending_approval
+            .take()
+            .ok_or_else(|| "No pending approval on Chalkboard.".to_string())?;
+        let deferred = g.deferred_op.take();
+
+        if allow {
+            if always_allow {
+                g.always_allowed.insert(pending.action_key.clone());
+                g.save_policy();
+            }
+            let exec_result = match deferred {
+                Some(DeferredWriteOp::CommitDiary { title, tasks }) => {
+                    let _ = task_diary::plan_diary_tasks(&title, &tasks);
+                    let n = tasks.len();
+                    match lang {
+                        UiLang::Ko => format!("작업 일기 {n}건 저장 완료"),
+                        UiLang::Ja => format!("作業日記へ{n}件保存完了"),
+                        UiLang::En => format!("Saved {n} items to Task Diary"),
+                    }
+                }
+                Some(DeferredWriteOp::CommitQuickCapture { raw_text, title }) => {
+                    if let Some(dir) = config_dir {
+                        match quick_capture::parse_brain_dump(
+                            &raw_text,
+                            Some(&title),
+                            CaptureTarget::Auto,
+                        ) {
+                            Ok(plan) => {
+                                let res = quick_capture::execute_quick_capture(&plan, dir, false);
+                                format!(
+                                    "Saved {} tasks / {} memos",
+                                    res.diary_planned_count, res.memos_added_count
+                                )
+                            }
+                            Err(e) => format!("Skipped: {e}"),
+                        }
+                    } else {
+                        "Approved (dry-run)".to_string()
+                    }
+                }
+                Some(DeferredWriteOp::ExportWrapupMarkdown { markdown }) => {
+                    g.last_exported_markdown = Some(markdown);
+                    match lang {
+                        UiLang::Ko => "Markdown 리포트 내보내기 완료".to_string(),
+                        UiLang::Ja => "Markdownレポート出力完了".to_string(),
+                        UiLang::En => "Exported Markdown report".to_string(),
+                    }
+                }
+                Some(DeferredWriteOp::GenericAck { ok_note }) => ok_note,
+                None => match lang {
+                    UiLang::Ko => "승인 완료".to_string(),
+                    UiLang::Ja => "承認完了".to_string(),
+                    UiLang::En => "Approved".to_string(),
+                },
+            };
+
+            if let Some(step) = g
+                .mission
+                .steps
+                .iter_mut()
+                .find(|s| s.id == pending.step_id)
+            {
+                step.status = StepStatus::Done;
+                step.result = redact_agent_secrets(&clean_line(&exec_result, 96));
+            }
+            g.mission.updated_at = now_stamp();
+            if g.mission
+                .steps
+                .iter()
+                .all(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+            {
+                g.mission.status = MissionStatus::Completed;
+            } else {
+                g.mission.status = MissionStatus::Running;
+            }
+            let decision = if always_allow {
+                "always_allowed"
+            } else {
+                "approved"
+            };
+            g.record_audit(&pending.action_key, decision, &exec_result);
+        } else {
+            if let Some(step) = g
+                .mission
+                .steps
+                .iter_mut()
+                .find(|s| s.id == pending.step_id)
+            {
+                step.status = StepStatus::Skipped;
+                step.result = match lang {
+                    UiLang::Ko => "사용자 거절로 건너뜀".to_string(),
+                    UiLang::Ja => "ユーザー却下でスキップ".to_string(),
+                    UiLang::En => "Skipped (rejected by user)".to_string(),
+                };
+            }
+            g.mission.updated_at = now_stamp();
+            if g.mission
+                .steps
+                .iter()
+                .all(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+            {
+                g.mission.status = MissionStatus::Completed;
+            } else {
+                g.mission.status = MissionStatus::Cancelled;
+            }
+            g.record_audit(&pending.action_key, "rejected", &pending.title);
+        }
+
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    Ok(snap)
+}
+
+pub fn cancel_active_mission(lang: UiLang) -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.mission.pending_approval = None;
+        g.deferred_op = None;
+        g.mission.status = MissionStatus::Cancelled;
+        g.mission.updated_at = now_stamp();
+        for s in &mut g.mission.steps {
+            if matches!(s.status, StepStatus::Running | StepStatus::WaitingApproval) {
+                s.status = StepStatus::Skipped;
+                s.result = match lang {
+                    UiLang::Ko => "중단됨".to_string(),
+                    UiLang::Ja => "中断".to_string(),
+                    UiLang::En => "Cancelled".to_string(),
+                };
+            }
+        }
+        let title = g.mission.title.clone();
+        g.record_audit("mission_cancel", "cancelled", &title);
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Export the current Chalkboard mission and recent audit log to clean Markdown (secrets redacted).
+pub fn export_mission_markdown(snap: &AgentBoardSnapshot, lang: UiLang) -> String {
+    let m = &snap.mission;
+    let hdr = match lang {
+        UiLang::Ko => "AI 비서 칠판 작업 리포트",
+        UiLang::Ja => "AI秘書 黒板タスクレポート",
+        UiLang::En => "AI Secretary Chalkboard Report",
+    };
+    let mut out = String::new();
+    out.push_str(&format!("# {hdr}: {}\n\n", if m.title.is_empty() { "-" } else { &m.title }));
+    out.push_str(&format!(
+        "- Status: {} ({}% · {}/{})\n- Updated: {}\n\n",
+        m.status.label(lang),
+        m.progress_pct(),
+        m.completed_count(),
+        m.steps.len(),
+        m.updated_at
+    ));
+    for step in &m.steps {
+        let box_md = match step.status {
+            StepStatus::Done => "[x]",
+            StepStatus::Running => "[~]",
+            StepStatus::WaitingApproval => "[!]",
+            StepStatus::Skipped => "[-]",
+            StepStatus::Failed => "[x]",
+            StepStatus::Pending => "[ ]",
+        };
+        if step.result.is_empty() {
+            out.push_str(&format!("- {box_md} {}. {}\n", step.id, step.title));
+        } else {
+            out.push_str(&format!(
+                "- {box_md} {}. {} — {}\n",
+                step.id, step.title, step.result
+            ));
+        }
+    }
+    if !m.summary_lines.is_empty() {
+        out.push_str("\n## Summary\n");
+        for line in &m.summary_lines {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    redact_agent_secrets(&out)
+}
+
+pub fn agent_snapshot_json(snap: &AgentBoardSnapshot) -> Value {
+    json!({
+        "mission": snap.mission,
+        "engineer_mode_auto": snap.engineer_mode_auto,
+        "progress_pct": snap.mission.progress_pct(),
+        "completed_steps": snap.mission.completed_count(),
+        "total_steps": snap.mission.steps.len(),
+        "recent_audit": snap.recent_audit,
+        "always_allowed": snap.always_allowed,
+        "presets": SecretaryPreset::ALL.iter().map(|p| json!({
+            "id": p.id(),
+            "label_ko": p.chip_label(UiLang::Ko),
+            "label_ja": p.chip_label(UiLang::Ja),
+            "label_en": p.chip_label(UiLang::En),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Build a concise Sakura/Unyu Engineer Mode speech balloon report (never spamming repeated steps;
+/// puts progress on the Chalkboard and only shows concise summary + 1-click approval buttons if needed).
+pub fn build_mission_report_script(snap: &AgentBoardSnapshot, lang: UiLang) -> String {
+    let m = &snap.mission;
+    let esc = |s: &str| morning_briefing::escape_sakura_plain(s);
+    if let Some(ref pend) = m.pending_approval {
+        return match lang {
+            UiLang::Ko => format!(
+                "\\_q\\0\\s[20]⛑ 칠판에 진척을 적었어요! ({}/{} 완료)\\n[승인 요청] {}\\q[✓ 허용,__agent_approve_once__]\\q[✓ 항상 허용,__agent_approve_always__]\\q[✗ 거절,__agent_reject__]\\q[🖍 칠판 열기,__agent_open_board__]\\_q\\1\\s[14]확인해 주면 바로 마무리할게요!\\e",
+                m.completed_count(),
+                m.steps.len(),
+                esc(&pend.summary),
+            ),
+            UiLang::Ja => format!(
+                "\\_q\\0\\s[20]⛑ 黒板に進捗をまとめました！（{}/{} 完了）\\n【承認待ち】{}\\q[✓ 許可,__agent_approve_once__]\\q[✓ 常に許可,__agent_approve_always__]\\q[✗ 却下,__agent_reject__]\\q[🖍 黒板を開く,__agent_open_board__]\\_q\\1\\s[14]確認してもらえたらすぐ仕上げるよ！\\e",
+                m.completed_count(),
+                m.steps.len(),
+                esc(&pend.summary),
+            ),
+            UiLang::En => format!(
+                "\\_q\\0\\s[20]⛑ Updated the Chalkboard! ({}/{} done)\\n[Approval] {}\\q[✓ Allow,__agent_approve_once__]\\q[✓ Always Allow,__agent_approve_always__]\\q[✗ Reject,__agent_reject__]\\q[🖍 Open Chalkboard,__agent_open_board__]\\_q\\1\\s[14]Ready to finish as soon as you approve!\\e",
+                m.completed_count(),
+                m.steps.len(),
+                esc(&pend.summary),
+            ),
+        };
+    }
+
+    let first_summary = m
+        .summary_lines
+        .first()
+        .map(|s| esc(s))
+        .unwrap_or_else(|| esc(&m.title));
+    match m.status {
+        MissionStatus::Completed => match lang {
+            UiLang::Ko => format!(
+                "\\_q\\0\\s[20]⛑ 비서 작업 완료! ({}/{})\\n{}\\q[🖍 칠판 보기,__agent_open_board__]\\_q\\1\\s[14]깔끔하게 정리 끝냈어요!\\e",
+                m.completed_count(),
+                m.steps.len(),
+                first_summary
+            ),
+            UiLang::Ja => format!(
+                "\\_q\\0\\s[20]⛑ 秘書タスク完了！（{}/{}）\\n{}\\q[🖍 黒板を見る,__agent_open_board__]\\_q\\1\\s[14]きれいに整理できたよ！\\e",
+                m.completed_count(),
+                m.steps.len(),
+                first_summary
+            ),
+            UiLang::En => format!(
+                "\\_q\\0\\s[20]⛑ Mission complete! ({}/{})\\n{}\\q[🖍 View Chalkboard,__agent_open_board__]\\_q\\1\\s[14]All neatly organized!\\e",
+                m.completed_count(),
+                m.steps.len(),
+                first_summary
+            ),
+        },
+        MissionStatus::Cancelled => match lang {
+            UiLang::Ko => "\\0\\s[0]요청하신 작업을 중단했어요. 칠판에서 언제든 다시 시작할 수 있어요.\\e".to_string(),
+            UiLang::Ja => "\\0\\s[0]タスクを中止しました。黒板からいつでも再開できます。\\e".to_string(),
+            UiLang::En => "\\0\\s[0]Mission cancelled. You can start a new one anytime on the Chalkboard.\\e".to_string(),
+        },
+        _ => match lang {
+            UiLang::Ko => format!(
+                "\\_q\\0\\s[20]⛑ 「{}」 작업을 시작했어요! 자세한 진척은 칠판에 분필로 실시간 표시 중이에요.\\q[🖍 칠판 열기,__agent_open_board__]\\_q\\1\\s[14]열심히 정리해 볼게요!\\e",
+                esc(&m.title)
+            ),
+            UiLang::Ja => format!(
+                "\\_q\\0\\s[20]⛑ 「{}」を開始しました！詳しい進捗は黒板にチョークでリアルタイム表示中です。\\q[🖍 黒板を開く,__agent_open_board__]\\_q\\1\\s[14]しっかり整理するよ！\\e",
+                esc(&m.title)
+            ),
+            UiLang::En => format!(
+                "\\_q\\0\\s[20]⛑ Started '{}' — live progress is on the Chalkboard!\\q[🖍 Open Chalkboard,__agent_open_board__]\\_q\\1\\s[14]On it!\\e",
+                esc(&m.title)
+            ),
+        },
+    }
+}
+
+/// Interactive logical-coordinate hit map returned by `render_chalkboard_into`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LogicalRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl LogicalRect {
+    pub fn contains(self, lx: f64, ly: f64) -> bool {
+        self.w > 0.0
+            && self.h > 0.0
+            && lx >= self.x as f64
+            && lx <= (self.x + self.w) as f64
+            && ly >= self.y as f64
+            && ly <= (self.y + self.h) as f64
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChalkboardHitMap {
+    pub close: LogicalRect,
+    pub md_copy: LogicalRect,
+    pub approve_once: Option<LogicalRect>,
+    pub approve_always: Option<LogicalRect>,
+    pub reject: Option<LogicalRect>,
+    pub presets: [(SecretaryPreset, LogicalRect); 4],
+    pub resize_grip: LogicalRect,
+    pub header_drag_h: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChalkboardClickAction {
+    Close,
+    CopyMarkdown,
+    ApproveOnce,
+    ApproveAlways,
+    Reject,
+    RunPreset(SecretaryPreset),
+    ResizeGrip,
+    HeaderDrag,
+    None,
+}
+
+impl ChalkboardHitMap {
+    pub fn hit_test(&self, lx: f64, ly: f64) -> ChalkboardClickAction {
+        if self.close.contains(lx, ly) {
+            return ChalkboardClickAction::Close;
+        }
+        if self.md_copy.contains(lx, ly) {
+            return ChalkboardClickAction::CopyMarkdown;
+        }
+        if let Some(r) = self.approve_once {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::ApproveOnce;
+            }
+        }
+        if let Some(r) = self.approve_always {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::ApproveAlways;
+            }
+        }
+        if let Some(r) = self.reject {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::Reject;
+            }
+        }
+        for (preset, rect) in &self.presets {
+            if rect.contains(lx, ly) {
+                return ChalkboardClickAction::RunPreset(*preset);
+            }
+        }
+        if self.resize_grip.contains(lx, ly) {
+            return ChalkboardClickAction::ResizeGrip;
+        }
+        if ly <= self.header_drag_h as f64 {
+            return ChalkboardClickAction::HeaderDrag;
+        }
+        ChalkboardClickAction::None
+    }
+}
+
+/// Render a handcrafted wooden-framed dark-green classroom Chalkboard directly into `canvas`
+/// (reusing existing pixel buffer via `reset_transparent` for zero extra heap churn).
+#[allow(clippy::too_many_arguments)]
+pub fn render_chalkboard_into(
+    canvas: &mut RgbaBitmap,
+    snap: &AgentBoardSnapshot,
+    text_renderer: &mut TextRenderer,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    lang: UiLang,
+    md_copied: bool,
+) -> ChalkboardHitMap {
+    let (lw_u, lh_u) = clamp_chalkboard_size(logical_w, logical_h);
+    let lw = lw_u as f32;
+    let lh = lh_u as f32;
+    let s = scale.clamp(1.0, 3.0);
+    let sc = |v: f32| -> i32 { (v * s).round() as i32 };
+    let w = (lw * s).round() as u32;
+    let h = (lh * s).round() as u32;
+    canvas.reset_transparent(w, h);
+
+    let frame_t = 16.0f32;
+    let tray_h = 22.0f32;
+    let board_x = frame_t;
+    let board_y = frame_t;
+    let board_w = lw - frame_t * 2.0;
+    let board_h = lh - frame_t * 2.0 - tray_h + 4.0;
+
+    // 1. Soft outer drop shadow
+    for i in (1..=5).rev() {
+        let pad = i as f32 * 2.0;
+        let alpha = (20 - i * 3).max(3) as u8;
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(4.0 - pad * 0.35),
+            sc(6.0 - pad * 0.2),
+            sc((lw - 8.0) + pad * 0.7),
+            sc((lh - 10.0) + pad * 0.7),
+            sc(14.0),
+            [18, 14, 10, alpha],
+        );
+    }
+
+    // 2. Warm oak wooden outer frame + inner highlight bevel
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(4.0),
+        sc(4.0),
+        sc(lw - 8.0),
+        sc(lh - 12.0),
+        sc(11.0),
+        [106, 68, 40, 255],
+    );
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(7.0),
+        sc(7.0),
+        sc(lw - 14.0),
+        sc(lh - 18.0),
+        sc(9.0),
+        [146, 98, 58, 255],
+    );
+    // Subtle wood grain highlight stripes along top and side frame
+    fill_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(12.0),
+        sc(9.0),
+        sc(lw - 24.0),
+        sc(2.5).max(1),
+        [182, 130, 82, 145],
+    );
+
+    // 3. Dark slate-green chalkboard interior with subtle vertical classroom vignette
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(board_x - 2.0),
+        sc(board_y - 2.0),
+        sc(board_w + 4.0),
+        sc(board_h + 4.0),
+        sc(6.0),
+        [16, 36, 27, 255],
+    );
+    let bx0 = sc(board_x).max(0) as u32;
+    let by0 = sc(board_y).max(0) as u32;
+    let bx1 = sc(board_x + board_w).min(w as i32) as u32;
+    let by1 = sc(board_y + board_h).min(h as i32) as u32;
+    let bh_span = (by1.saturating_sub(by0)).max(1) as f32;
+    let bw_span = (bx1.saturating_sub(bx0)).max(1) as f32;
+    for py in by0..by1 {
+        let ty = (py - by0) as f32 / bh_span;
+        let base_r = (29.0 - ty * 8.0) as i32;
+        let base_g = (62.0 - ty * 15.0) as i32;
+        let base_b = (47.0 - ty * 12.0) as i32;
+        for px in bx0..bx1 {
+            let tx = (px - bx0) as f32 / bw_span;
+            // Subtle center chalk-erased glow + deterministic chalk dust micro-grain
+            let cx_d = (tx - 0.5).abs();
+            let cy_d = (ty - 0.44).abs();
+            let glow = ((1.0 - (cx_d * 1.3 + cy_d * 1.1)).max(0.0) * 8.0) as i32;
+            let hash = ((px.wrapping_mul(374761393) ^ py.wrapping_mul(668265263)) >> 24) & 0x07;
+            let dust = if hash == 0 { 4 } else { 0 };
+            let idx = ((py * w + px) * 4) as usize;
+            canvas.data[idx] = (base_r + glow + dust).clamp(14, 52) as u8;
+            canvas.data[idx + 1] = (base_g + glow + dust).clamp(32, 86) as u8;
+            canvas.data[idx + 2] = (base_b + glow + dust).clamp(24, 68) as u8;
+            canvas.data[idx + 3] = 255;
+        }
+    }
+
+    // 4. Header controls: Close [×] + Copy [📋 MD]
+    let close_rect = LogicalRect {
+        x: board_x + board_w - 32.0,
+        y: board_y + 10.0,
+        w: 24.0,
+        h: 24.0,
+    };
+    let md_rect = LogicalRect {
+        x: close_rect.x - 66.0,
+        y: board_y + 10.0,
+        w: 58.0,
+        h: 24.0,
+    };
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(close_rect.x),
+        sc(close_rect.y),
+        sc(close_rect.w),
+        sc(close_rect.h),
+        sc(5.0),
+        [52, 92, 74, 210],
+    );
+    draw_chalk_text(
+        canvas,
+        text_renderer,
+        "×",
+        sc(close_rect.x + 6.5),
+        sc(close_rect.y + 1.5),
+        20.0 * s,
+        16.0 * s,
+        [246, 250, 245, 255],
+    );
+
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(md_rect.x),
+        sc(md_rect.y),
+        sc(md_rect.w),
+        sc(md_rect.h),
+        sc(5.0),
+        if md_copied {
+            [44, 128, 86, 235]
+        } else {
+            [46, 86, 68, 220]
+        },
+    );
+    draw_chalk_text(
+        canvas,
+        text_renderer,
+        if md_copied { "✓ OK" } else { "📋 MD" },
+        sc(md_rect.x + 7.0),
+        sc(md_rect.y + 4.5),
+        (md_rect.w - 8.0) * s,
+        11.5 * s,
+        [244, 250, 240, 255],
+    );
+
+    // 5. Chalkboard Header Title & Mission Status Pill
+    let inner_x = board_x + 18.0;
+    let inner_w = board_w - 36.0;
+    let header_title = match lang {
+        UiLang::Ko => "🖍 AI 비서 작업 칠판",
+        UiLang::Ja => "🖍 AI秘書 作業黒板",
+        UiLang::En => "🖍 AI Secretary Chalkboard",
+    };
+    let mission = &snap.mission;
+    let status_txt = format!("[{}]", mission.status.label(lang));
+    let status_col = match mission.status {
+        MissionStatus::WaitingApproval => [255, 178, 134, 255],
+        MissionStatus::Completed => [152, 242, 186, 255],
+        MissionStatus::Running => [255, 236, 146, 255],
+        MissionStatus::Failed => [255, 142, 142, 255],
+        _ => [212, 228, 220, 240],
+    };
+
+    draw_chalk_text(
+        canvas,
+        text_renderer,
+        header_title,
+        sc(inner_x),
+        sc(board_y + 11.0),
+        (md_rect.x - inner_x - 108.0).max(160.0) * s,
+        16.0 * s,
+        [255, 238, 156, 255],
+    );
+    draw_chalk_text(
+        canvas,
+        text_renderer,
+        &status_txt,
+        sc(md_rect.x - 98.0),
+        sc(board_y + 13.0),
+        92.0 * s,
+        12.5 * s,
+        status_col,
+    );
+
+    // Chalk hand-drawn dashed divider line under header
+    draw_chalk_dashed_line(
+        &mut canvas.data,
+        w,
+        h,
+        sc(inner_x),
+        sc(board_y + 42.0),
+        sc(inner_w),
+        sc(2.0).max(1),
+        [224, 238, 228, 135],
+    );
+
+    // 6. Active Mission Title + Chalk Progress Bar
+    let mission_line = if mission.title.is_empty() {
+        match lang {
+            UiLang::Ko => "아래 원클릭 비서 프리셋이나 /do 명령으로 작업을 시작해 보세요!",
+            UiLang::Ja => "下のワンクリック秘書プリセットか /do で作業を開始できます！",
+            UiLang::En => "Click a Secretary preset below or type /do to start a mission!",
+        }
+    } else {
+        mission.title.as_str()
+    };
+    draw_chalk_text(
+        canvas,
+        text_renderer,
+        &truncate_chars(mission_line, 54),
+        sc(inner_x),
+        sc(board_y + 50.0),
+        inner_w * s,
+        14.0 * s,
+        [248, 252, 246, 255],
+    );
+
+    // Graphical chalk progress bar
+    let bar_y = board_y + 74.0;
+    let bar_w = (inner_w - 118.0).max(160.0);
+    let bar_h = 11.0;
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(inner_x),
+        sc(bar_y),
+        sc(bar_w),
+        sc(bar_h),
+        sc(5.0),
+        [44, 78, 62, 210],
+    );
+    let pct = mission.progress_pct().min(100);
+    if pct > 0 {
+        let fill_w = (bar_w * (pct as f32 / 100.0)).max(10.0);
+        let bar_col = if mission.status == MissionStatus::WaitingApproval {
+            [255, 198, 118, 245]
+        } else {
+            [148, 236, 178, 245]
+        };
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(inner_x + 1.0),
+            sc(bar_y + 1.0),
+            sc((fill_w - 2.0).max(6.0)),
+            sc(bar_h - 2.0),
+            sc(4.0),
+            bar_col,
+        );
+    }
+    let pct_label = format!(
+        "{}% ({}/{})",
+        pct,
+        mission.completed_count(),
+        mission.steps.len()
+    );
+    draw_chalk_text(
+        canvas,
+        text_renderer,
+        &pct_label,
+        sc(inner_x + bar_w + 10.0),
+        sc(bar_y - 3.0),
+        108.0 * s,
+        12.5 * s,
+        [236, 248, 238, 245],
+    );
+
+    // 7. Mission Steps Checklist (Chalk Typography)
+    let presets_y = board_y + board_h - 42.0;
+    let approval_h = if mission.pending_approval.is_some() {
+        92.0
+    } else {
+        56.0
+    };
+    let bottom_zone_y = presets_y - approval_h - 10.0;
+    let steps_start_y = board_y + 98.0;
+    let step_row_h = 34.0;
+    let max_steps = (((bottom_zone_y - steps_start_y) / step_row_h).floor() as usize).clamp(1, 7);
+
+    if mission.steps.is_empty() {
+        let empty_tips: [&str; 3] = match lang {
+            UiLang::Ko => [
+                "• 읽기 전용 작업(일정·메모·노트 점검)은 안전하게 자동 실행됩니다.",
+                "• 로컬 저장·수정 단계는 실행 직전 칠판과 말풍선에서 원클릭 승인을 요청합니다.",
+                "• 사쿠라·우뉴가 노란 안전모 + 분필 엔지니어 모드로 진척을 보고해 드립니다.",
+            ],
+            UiLang::Ja => [
+                "• 読取専用タスク（予定・メモ・ノート点検）は自動で安全に実行されます。",
+                "• 保存・変更ステップは実行前に黒板と吹き出しでワンクリック承認を求めます。",
+                "• さくら＆うにゅうが安全帽＋チョークのエンジニア姿で進捗を報告します。",
+            ],
+            UiLang::En => [
+                "• Read-only tasks (schedule, memos, notes audit) run automatically & safely.",
+                "• Local write steps pause for 1-click approval right here on the Chalkboard.",
+                "• Sakura & Unyu switch to Yellow Hard Hat + Chalk Engineer Mode automatically.",
+            ],
+        };
+        for (idx, tip) in empty_tips.iter().enumerate() {
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                tip,
+                sc(inner_x + 4.0),
+                sc(steps_start_y + 8.0 + idx as f32 * 30.0),
+                (inner_w - 8.0) * s,
+                12.5 * s,
+                [214, 232, 220, 235],
+            );
+        }
+    } else {
+        for (idx, step) in mission.steps.iter().take(max_steps).enumerate() {
+            let ry = steps_start_y + idx as f32 * step_row_h;
+            if matches!(step.status, StepStatus::Running | StepStatus::WaitingApproval) {
+                let hi_col = if step.status == StepStatus::WaitingApproval {
+                    [126, 74, 48, 120]
+                } else {
+                    [82, 106, 62, 115]
+                };
+                fill_rounded_rect(
+                    &mut canvas.data,
+                    w,
+                    h,
+                    sc(inner_x - 6.0),
+                    sc(ry - 2.0),
+                    sc(inner_w + 12.0),
+                    sc(step_row_h - 4.0),
+                    sc(6.0),
+                    hi_col,
+                );
+            }
+            let row_txt = format!(
+                "{} {}. {}",
+                step.status.chalk_glyph(),
+                step.id,
+                truncate_chars(&step.title, 34)
+            );
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                &row_txt,
+                sc(inner_x),
+                sc(ry + 1.0),
+                (inner_w * 0.64) * s,
+                13.0 * s,
+                step.status.chalk_color(),
+            );
+            let right_note = if !step.result.is_empty() {
+                truncate_chars(&step.result, 24)
+            } else {
+                format!("[{}]", step.permission.badge(lang))
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                &right_note,
+                sc(inner_x + inner_w * 0.65),
+                sc(ry + 3.0),
+                (inner_w * 0.35) * s,
+                11.0 * s,
+                [198, 218, 206, 225],
+            );
+        }
+    }
+
+    // 8. Approval Callout Box (with clickable inline Chalk Buttons) OR Summary & Recent Audit Box
+    let mut hit = ChalkboardHitMap {
+        close: close_rect,
+        md_copy: md_rect,
+        approve_once: None,
+        approve_always: None,
+        reject: None,
+        presets: [
+            (SecretaryPreset::MorningPrep, LogicalRect::default()),
+            (SecretaryPreset::ClipboardTriage, LogicalRect::default()),
+            (SecretaryPreset::KnowledgeAudit, LogicalRect::default()),
+            (SecretaryPreset::DailyWrapup, LogicalRect::default()),
+        ],
+        resize_grip: LogicalRect {
+            x: lw - 34.0,
+            y: lh - 34.0,
+            w: 28.0,
+            h: 28.0,
+        },
+        header_drag_h: board_y + 42.0,
+    };
+
+    if let Some(ref pend) = mission.pending_approval {
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(inner_x - 4.0),
+            sc(bottom_zone_y),
+            sc(inner_w + 8.0),
+            sc(approval_h),
+            sc(8.0),
+            [56, 46, 34, 215],
+        );
+        draw_chalk_dashed_line(
+            &mut canvas.data,
+            w,
+            h,
+            sc(inner_x + 4.0),
+            sc(bottom_zone_y + 2.0),
+            sc(inner_w - 8.0),
+            sc(1.5).max(1),
+            [255, 198, 134, 210],
+        );
+        let warn_hdr = match lang {
+            UiLang::Ko => format!("⚠ 승인 대기 [{}]: {}", pend.permission.badge(lang), truncate_chars(&pend.summary, 42)),
+            UiLang::Ja => format!("⚠ 承認待ち [{}]: {}", pend.permission.badge(lang), truncate_chars(&pend.summary, 42)),
+            UiLang::En => format!("⚠ Approval [{}]: {}", pend.permission.badge(lang), truncate_chars(&pend.summary, 42)),
+        };
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            &warn_hdr,
+            sc(inner_x + 6.0),
+            sc(bottom_zone_y + 8.0),
+            (inner_w - 12.0) * s,
+            12.5 * s,
+            [255, 212, 146, 255],
+        );
+        if !pend.payload_preview.is_empty() {
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                &truncate_chars(&pend.payload_preview, 62),
+                sc(inner_x + 6.0),
+                sc(bottom_zone_y + 29.0),
+                (inner_w - 12.0) * s,
+                11.0 * s,
+                [222, 232, 224, 225],
+            );
+        }
+
+        let btn_y = bottom_zone_y + 54.0;
+        let btn_h = 28.0;
+        let btn_w1 = 112.0;
+        let btn_w2 = 138.0;
+        let btn_w3 = 104.0;
+        let r1 = LogicalRect { x: inner_x + 6.0, y: btn_y, w: btn_w1, h: btn_h };
+        let r2 = LogicalRect { x: r1.x + btn_w1 + 10.0, y: btn_y, w: btn_w2, h: btn_h };
+        let r3 = LogicalRect { x: r2.x + btn_w2 + 10.0, y: btn_y, w: btn_w3, h: btn_h };
+        hit.approve_once = Some(r1);
+        hit.approve_always = Some(r2);
+        hit.reject = Some(r3);
+
+        let (lbl_ok, lbl_always, lbl_no) = match lang {
+            UiLang::Ko => ("✓ 허용", "✓ 항상 허용", "✗ 거절"),
+            UiLang::Ja => ("✓ 許可", "✓ 常に許可", "✗ 却下"),
+            UiLang::En => ("✓ Allow", "✓ Always OK", "✗ Reject"),
+        };
+        draw_chalk_button(canvas, text_renderer, r1, lbl_ok, [42, 128, 84, 240], [244, 255, 246, 255], s);
+        draw_chalk_button(canvas, text_renderer, r2, lbl_always, [48, 108, 148, 240], [240, 250, 255, 255], s);
+        draw_chalk_button(canvas, text_renderer, r3, lbl_no, [148, 62, 62, 240], [255, 242, 242, 255], s);
+    } else {
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(inner_x - 4.0),
+            sc(bottom_zone_y),
+            sc(inner_w + 8.0),
+            sc(approval_h),
+            sc(7.0),
+            [24, 52, 39, 200],
+        );
+        let sum_line = mission
+            .summary_lines
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or(match lang {
+                UiLang::Ko => "모든 변경 작업은 감사 로그(~/.nanikaai/agent_audit.json)에 안전 기록됩니다.",
+                UiLang::Ja => "すべての変更操作は監査ログ(~/.nanikaai/agent_audit.json)へ記録されます。",
+                UiLang::En => "All actions are recorded in the secret-masked audit log.",
+            });
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            &truncate_chars(sum_line, 66),
+            sc(inner_x + 6.0),
+            sc(bottom_zone_y + 8.0),
+            (inner_w - 12.0) * s,
+            11.5 * s,
+            [220, 244, 228, 240],
+        );
+        if let Some(last_audit) = snap.recent_audit.first() {
+            let audit_txt = format!(
+                "Audit · {} · {} ({})",
+                last_audit.timestamp, last_audit.action_key, last_audit.decision
+            );
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                &truncate_chars(&audit_txt, 66),
+                sc(inner_x + 6.0),
+                sc(bottom_zone_y + 30.0),
+                (inner_w - 12.0) * s,
+                10.5 * s,
+                [168, 198, 182, 215],
+            );
+        }
+    }
+
+    // 9. Four 1-Click Secretary Preset Chips above the Chalk Tray
+    draw_chalk_dashed_line(
+        &mut canvas.data,
+        w,
+        h,
+        sc(inner_x),
+        sc(presets_y - 6.0),
+        sc(inner_w),
+        sc(1.5).max(1),
+        [206, 224, 214, 110],
+    );
+    let gap = 8.0f32;
+    let chip_w = (inner_w - gap * 3.0) / 4.0;
+    let chip_h = 28.0;
+    for (idx, preset) in SecretaryPreset::ALL.iter().enumerate() {
+        let cx = inner_x + idx as f32 * (chip_w + gap);
+        let rect = LogicalRect {
+            x: cx,
+            y: presets_y + 2.0,
+            w: chip_w,
+            h: chip_h,
+        };
+        hit.presets[idx] = (*preset, rect);
+        let is_selected = mission.preset_id.as_deref() == Some(preset.id());
+        let bg = if is_selected {
+            [62, 118, 90, 245]
+        } else {
+            [36, 72, 56, 230]
+        };
+        draw_chalk_button(
+            canvas,
+            text_renderer,
+            rect,
+            preset.chip_label(lang),
+            bg,
+            [248, 252, 244, 255],
+            s,
+        );
+    }
+
+    // 10. Bottom Wooden Chalk Tray + Colorful Chalk Sticks + Wooden Eraser + Resize Grip
+    let tray_y = board_y + board_h + 2.0;
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(12.0),
+        sc(tray_y),
+        sc(lw - 24.0),
+        sc(tray_h),
+        sc(5.0),
+        [124, 80, 46, 255],
+    );
+    fill_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(16.0),
+        sc(tray_y + 2.0),
+        sc(lw - 32.0),
+        sc(3.0).max(1),
+        [176, 126, 78, 195],
+    );
+    // White, yellow, and pastel-pink chalk sticks resting on tray
+    fill_rounded_rect(&mut canvas.data, w, h, sc(42.0), sc(tray_y - 4.0), sc(48.0), sc(8.0), sc(3.0), [248, 250, 252, 255]);
+    fill_rounded_rect(&mut canvas.data, w, h, sc(102.0), sc(tray_y - 4.0), sc(42.0), sc(8.0), sc(3.0), [254, 230, 124, 255]);
+    fill_rounded_rect(&mut canvas.data, w, h, sc(154.0), sc(tray_y - 4.0), sc(36.0), sc(8.0), sc(3.0), [250, 196, 206, 255]);
+    // Felt-backed chalkboard eraser
+    let ex = lw - 122.0;
+    fill_rounded_rect(&mut canvas.data, w, h, sc(ex), sc(tray_y - 8.0), sc(68.0), sc(14.0), sc(3.0), [72, 76, 86, 255]);
+    fill_rounded_rect(&mut canvas.data, w, h, sc(ex + 2.0), sc(tray_y - 12.0), sc(64.0), sc(7.0), sc(3.0), [182, 134, 84, 255]);
+
+    // Corner resize grip dots
+    for i in 0..3 {
+        let gx = lw - 18.0 - i as f32 * 5.0;
+        let gy = lh - 18.0;
+        fill_rect(&mut canvas.data, w, h, sc(gx), sc(gy), sc(2.5).max(1), sc(2.5).max(1), [224, 198, 166, 190]);
+    }
+
+    hit
+}
+
+fn draw_chalk_button(
+    canvas: &mut RgbaBitmap,
+    text_renderer: &mut TextRenderer,
+    rect: LogicalRect,
+    label: &str,
+    bg: [u8; 4],
+    fg: [u8; 4],
+    s: f32,
+) {
+    let sc = |v: f32| -> i32 { (v * s).round() as i32 };
+    let w = canvas.width;
+    let h = canvas.height;
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(rect.x),
+        sc(rect.y),
+        sc(rect.w),
+        sc(rect.h),
+        sc(6.0),
+        bg,
+    );
+    draw_chalk_text(
+        canvas,
+        text_renderer,
+        label,
+        sc(rect.x + 8.0),
+        sc(rect.y + 6.0),
+        (rect.w - 12.0).max(24.0) * s,
+        11.5 * s,
+        fg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_chalk_text(
+    canvas: &mut RgbaBitmap,
+    text_renderer: &mut TextRenderer,
+    text: &str,
+    x: i32,
+    y: i32,
+    max_w: f32,
+    font_px: f32,
+    color: [u8; 4],
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let clip_x1 = (x + max_w.round() as i32).min(canvas.width as i32);
+    text_renderer.draw_inline_text(
+        canvas,
+        text,
+        x,
+        y,
+        x.max(0),
+        clip_x1.max(x + 16),
+        font_px,
+        font_px * 1.28,
+        (color[0], color[1], color[2]),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_chalk_dashed_line(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    x0: i32,
+    y: i32,
+    len: i32,
+    thick: i32,
+    color: [u8; 4],
+) {
+    let dash = (thick * 5).max(8);
+    let step = dash + (thick * 3).max(4);
+    let mut x = x0;
+    let end = x0 + len;
+    while x < end {
+        let seg = dash.min(end - x);
+        fill_rect(rgba, w, h, x, y, seg, thick, color);
+        x += step;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rect(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+    rw: i32,
+    rh: i32,
+    color: [u8; 4],
+) {
+    if rw <= 0 || rh <= 0 || color[3] == 0 {
+        return;
+    }
+    let x0 = x.max(0) as u32;
+    let y0 = y.max(0) as u32;
+    let x1 = (x + rw).min(w as i32).max(0) as u32;
+    let y1 = (y + rh).min(h as i32).max(0) as u32;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            blend_pixel(rgba, w, px, py, color);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rounded_rect(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+    rw: i32,
+    rh: i32,
+    radius: i32,
+    color: [u8; 4],
+) {
+    if rw <= 0 || rh <= 0 || color[3] == 0 {
+        return;
+    }
+    let r = radius.max(0).min(rw / 2).min(rh / 2);
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + rw).min(w as i32);
+    let y1 = (y + rh).min(h as i32);
+    let r2 = (r * r) as f32;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let lx = px - x;
+            let ly = py - y;
+            let dx = if lx < r {
+                (r - lx) as f32
+            } else if lx >= rw - r {
+                (lx - (rw - r - 1)) as f32
+            } else {
+                0.0
+            };
+            let dy = if ly < r {
+                (r - ly) as f32
+            } else if ly >= rh - r {
+                (ly - (rh - r - 1)) as f32
+            } else {
+                0.0
+            };
+            if dx > 0.0 && dy > 0.0 && dx * dx + dy * dy > r2 {
+                continue;
+            }
+            blend_pixel(rgba, w, px as u32, py as u32, color);
+        }
+    }
+}
+
+fn blend_pixel(rgba: &mut [u8], w: u32, px: u32, py: u32, src: [u8; 4]) {
+    let idx = ((py * w + px) * 4) as usize;
+    if idx + 3 >= rgba.len() {
+        return;
+    }
+    let sa = src[3] as u32;
+    if sa == 255 {
+        rgba[idx] = src[0];
+        rgba[idx + 1] = src[1];
+        rgba[idx + 2] = src[2];
+        rgba[idx + 3] = 255;
+        return;
+    }
+    let da = rgba[idx + 3] as u32;
+    let inv = 255 - sa;
+    let out_a = sa + (da * inv + 127) / 255;
+    if out_a == 0 {
+        return;
+    }
+    for c in 0..3 {
+        let num = src[c] as u32 * sa + (rgba[idx + c] as u32 * da * inv + 127) / 255;
+        rgba[idx + c] = ((num + out_a / 2) / out_a).min(255) as u8;
+    }
+    rgba[idx + 3] = out_a.min(255) as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nanikaai_agent_sec_{tag}_{}_{}",
+            std::process::id(),
+            ns
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn redact_secrets_masks_api_keys_and_private_keys() {
+        let sk_tok = ["sk-", "proj-1234567890abcdef"].concat();
+        let g_tok = ["AIza", "SyD1234567890abcd"].concat();
+        let pem_hdr = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let raw = format!("Use {sk_tok} and {g_tok}\n{pem_hdr}\nabc");
+        let masked = redact_agent_secrets(&raw);
+        assert!(!masked.contains(&sk_tok));
+        assert!(!masked.contains(&g_tok));
+        assert!(!masked.contains(&pem_hdr));
+        assert!(masked.contains("[REDACTED]"));
+        assert!(masked.contains("[REDACTED_SECRET]"));
+    }
+
+    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+        GUARD
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn preset_approval_gate_and_always_allow_persistence_work() {
+        let _lock = test_guard();
+        let dir = fresh_dir("gate");
+        set_agent_storage_dir(dir.clone());
+        let _ = clear_always_allowed_policy(None);
+
+        let snap = run_secretary_preset(
+            SecretaryPreset::MorningPrep,
+            &dir,
+            None,
+            &[],
+            UiLang::Ko,
+        );
+        assert_eq!(snap.mission.status, MissionStatus::WaitingApproval);
+        assert!(snap.mission.pending_approval.is_some());
+        assert!(snap.engineer_mode_auto);
+
+        let resolved = resolve_pending_approval(true, true, Some(&dir), UiLang::Ko)
+            .expect("approve always");
+        assert_eq!(resolved.mission.status, MissionStatus::Completed);
+        assert!(resolved.always_allowed.contains(&"diary_sync".to_string()));
+
+        // Policy persists atomically to disk
+        let loaded_policy = load_policy_from(&dir);
+        assert!(loaded_policy.contains("diary_sync"));
+        let loaded_audit = load_audit_log_from(&dir);
+        assert!(!loaded_audit.is_empty());
+
+        // Second run auto-executes without blocking
+        let snap2 = run_secretary_preset(
+            SecretaryPreset::MorningPrep,
+            &dir,
+            None,
+            &[],
+            UiLang::Ko,
+        );
+        assert_eq!(snap2.mission.status, MissionStatus::Completed);
+        let _ = clear_always_allowed_policy(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chalkboard_renders_rich_pixels_and_hits_inline_buttons() {
+        let _lock = test_guard();
+        let dir = fresh_dir("render");
+        set_agent_storage_dir(dir.clone());
+        let _ = clear_always_allowed_policy(None);
+        let snap = run_secretary_preset(
+            SecretaryPreset::DailyWrapup,
+            &dir,
+            None,
+            &[],
+            UiLang::Ko,
+        );
+        assert_eq!(snap.mission.status, MissionStatus::WaitingApproval);
+
+        let mut tr = TextRenderer::new();
+        let mut bmp = RgbaBitmap {
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+        let hit = render_chalkboard_into(
+            &mut bmp,
+            &snap,
+            &mut tr,
+            CHALKBOARD_LOGICAL_W,
+            CHALKBOARD_LOGICAL_H,
+            1.0,
+            UiLang::Ko,
+            false,
+        );
+        assert_eq!(bmp.width, CHALKBOARD_LOGICAL_W);
+        assert_eq!(bmp.height, CHALKBOARD_LOGICAL_H);
+        let opaque = bmp.data.chunks_exact(4).filter(|p| p[3] > 200).count();
+        assert!(opaque > 250_000, "chalkboard should be richly opaque: {opaque}");
+
+        let r_ok = hit.approve_once.expect("approve_once rect");
+        assert_eq!(
+            hit.hit_test((r_ok.x + 10.0) as f64, (r_ok.y + 10.0) as f64),
+            ChalkboardClickAction::ApproveOnce
+        );
+        let (_, r_p0) = hit.presets[0];
+        assert_eq!(
+            hit.hit_test((r_p0.x + 10.0) as f64, (r_p0.y + 10.0) as f64),
+            ChalkboardClickAction::RunPreset(SecretaryPreset::MorningPrep)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

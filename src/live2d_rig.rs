@@ -700,11 +700,20 @@ impl LoadedCharacterRig {
     pub fn reset(&mut self) {
         let cw = self.canvas_size[0] as f32;
         let ch = self.canvas_size[1] as f32;
+        let sid = self.active_surface_id;
         for part in &mut self.parts {
             part.spring_x.reset();
             part.spring_y.reset();
             part.uniform = PartGpuUniform::identity(cw, ch);
-            part.uniform.meta[1] = part.spec.opacity.clamp(0.0, 1.0);
+            let visible = (part.spec.active_surfaces.is_empty()
+                || part.spec.active_surfaces.contains(&sid))
+                && !part.spec.hide_on_surfaces.contains(&sid);
+            part.uniform.meta[0] = if visible { 1.0 } else { 0.0 };
+            part.uniform.meta[1] = if visible {
+                part.spec.opacity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
         }
     }
 

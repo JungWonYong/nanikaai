@@ -255,6 +255,185 @@ pub trait ServerBackend: Send + Sync + 'static {
         )
         .map(|(val, _, _)| val)
     }
+    fn get_agent(&self) -> Value {
+        let snap = crate::agent_secretary::current_agent_snapshot();
+        crate::agent_secretary::agent_snapshot_json(&snap)
+    }
+    fn on_agent_action(&self, req: AgentActionReq) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        execute_agent_action_with_dir(&dir, &[], crate::i18n::UiLang::En, req)
+            .map(|(val, _)| val)
+    }
+}
+
+pub fn execute_agent_action_with_dir(
+    config_dir: &std::path::Path,
+    knowledge_folders: &[String],
+    default_lang: crate::i18n::UiLang,
+    req: AgentActionReq,
+) -> Result<(Value, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+    let action = req.action.trim().to_ascii_lowercase();
+    let eff_action = if action.is_empty() {
+        if req.preset.is_some() {
+            "preset"
+        } else if req.title.is_some() {
+            "start"
+        } else {
+            "status"
+        }
+    } else {
+        action.as_str()
+    };
+
+    let (snap, emit_script) = match eff_action {
+        "status" | "board" | "open_board" | "close_board" | "toggle_board" | "engineer_mode" => {
+            (crate::agent_secretary::current_agent_snapshot(), false)
+        }
+        "preset" => {
+            let raw = req
+                .preset
+                .as_deref()
+                .ok_or_else(|| "Missing 'preset' (morning_prep|clipboard_triage|knowledge_audit|daily_wrapup)".to_string())?;
+            let preset = crate::agent_secretary::SecretaryPreset::parse(raw).ok_or_else(|| {
+                format!("Invalid preset '{raw}' (expected morning_prep|clipboard_triage|knowledge_audit|daily_wrapup)")
+            })?;
+            let snap = crate::agent_secretary::run_secretary_preset(
+                preset,
+                config_dir,
+                req.clipboard_text.as_deref(),
+                knowledge_folders,
+                lang,
+            );
+            (snap, true)
+        }
+        "start" => {
+            let title = req.title.as_deref().unwrap_or("Secretary Mission");
+            let perm = match req
+                .permission
+                .as_deref()
+                .unwrap_or("read_only")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "write" | "write_local" => crate::agent_secretary::StepPermission::WriteLocal,
+                "external" | "external_call" => crate::agent_secretary::StepPermission::ExternalCall,
+                _ => crate::agent_secretary::StepPermission::ReadOnly,
+            };
+            let snap = crate::agent_secretary::start_custom_mission(
+                title,
+                &req.steps,
+                perm,
+                req.action_key.as_deref(),
+                lang,
+            );
+            (snap, true)
+        }
+        "update_step" => {
+            let step_id = req
+                .step_id
+                .ok_or_else(|| "Missing 'step_id' for update_step".to_string())?;
+            let status_raw = req.status.as_deref().unwrap_or("done");
+            let status = crate::agent_secretary::StepStatus::parse(status_raw).ok_or_else(|| {
+                format!("Invalid step status '{status_raw}' (expected pending|running|waiting_approval|done|skipped|failed)")
+            })?;
+            let snap = crate::agent_secretary::update_mission_step(
+                step_id,
+                status,
+                req.result.as_deref(),
+            )?;
+            (snap, false)
+        }
+        "request_approval" => {
+            let step_id = req.step_id.unwrap_or(1);
+            let key = req.action_key.as_deref().unwrap_or("custom_write");
+            let summary = req.summary.as_deref().unwrap_or("Execute gated action");
+            let perm = match req
+                .permission
+                .as_deref()
+                .unwrap_or("write_local")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "read_only" | "read" => crate::agent_secretary::StepPermission::ReadOnly,
+                "external" | "external_call" => crate::agent_secretary::StepPermission::ExternalCall,
+                _ => crate::agent_secretary::StepPermission::WriteLocal,
+            };
+            let snap = crate::agent_secretary::request_step_approval(
+                step_id,
+                key,
+                summary,
+                perm,
+                req.result.as_deref(),
+            )?;
+            (snap, true)
+        }
+        "approve" => {
+            let snap = crate::agent_secretary::resolve_pending_approval(
+                true,
+                req.allow_always,
+                Some(config_dir),
+                lang,
+            )?;
+            (snap, true)
+        }
+        "approve_always" => {
+            let snap = crate::agent_secretary::resolve_pending_approval(
+                true,
+                true,
+                Some(config_dir),
+                lang,
+            )?;
+            (snap, true)
+        }
+        "reject" => {
+            let snap = crate::agent_secretary::resolve_pending_approval(
+                false,
+                false,
+                Some(config_dir),
+                lang,
+            )?;
+            (snap, true)
+        }
+        "cancel" => {
+            let snap = crate::agent_secretary::cancel_active_mission(lang);
+            (snap, true)
+        }
+        "clear_policy" => {
+            let snap = crate::agent_secretary::clear_always_allowed_policy(req.action_key.as_deref());
+            (snap, false)
+        }
+        other => {
+            return Err(format!(
+                "Invalid agent action '{other}' (expected status|preset|start|update_step|request_approval|approve|approve_always|reject|cancel|clear_policy|open_board|close_board|toggle_board|engineer_mode)"
+            ));
+        }
+    };
+
+    let mut val = crate::agent_secretary::agent_snapshot_json(&snap);
+    let script_opt = if emit_script || req.speak {
+        let script = crate::agent_secretary::build_mission_report_script(&snap, lang);
+        if let Some(m) = val.as_object_mut() {
+            m.insert("script".to_string(), json!(script));
+        }
+        Some(script)
+    } else {
+        None
+    };
+    if let Some(m) = val.as_object_mut() {
+        m.insert("action".to_string(), json!(eff_action));
+    }
+    Ok((val, script_opt))
 }
 
 pub fn execute_wellness_action_with_dir(
@@ -607,6 +786,76 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
                 speak: req.speak,
             })?
         }
+        "do" => {
+            let trimmed = parsed.args.trim();
+            let first_tok = trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let agent_req = if trimmed.is_empty()
+                || matches!(first_tok.as_str(), "board" | "open" | "칠판" | "黒板")
+            {
+                AgentActionReq {
+                    action: "open_board".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if matches!(first_tok.as_str(), "approve" | "allow" | "ok" | "허용" | "許可") {
+                AgentActionReq {
+                    action: "approve".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if matches!(first_tok.as_str(), "always" | "approve_always") {
+                AgentActionReq {
+                    action: "approve_always".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if matches!(first_tok.as_str(), "reject" | "deny" | "no" | "거절" | "却下") {
+                AgentActionReq {
+                    action: "reject".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if matches!(first_tok.as_str(), "cancel" | "stop" | "취소" | "中止") {
+                AgentActionReq {
+                    action: "cancel".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if matches!(first_tok.as_str(), "engineer" | "helmet" | "엔지니어" | "安全帽") {
+                AgentActionReq {
+                    action: "engineer_mode".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if let Some(preset) = crate::agent_secretary::SecretaryPreset::parse(&first_tok) {
+                AgentActionReq {
+                    action: "preset".to_string(),
+                    preset: Some(preset.id().to_string()),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else {
+                AgentActionReq {
+                    action: "start".to_string(),
+                    title: Some(trimmed.to_string()),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            };
+            backend.on_agent_action(agent_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -797,6 +1046,38 @@ pub struct WellnessActionReq {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub interval_min: Option<u32>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct AgentActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub step_id: Option<usize>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub action_key: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub permission: Option<String>,
+    #[serde(default)]
+    pub clipboard_text: Option<String>,
+    #[serde(default)]
+    pub allow_always: bool,
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]
@@ -2057,6 +2338,40 @@ async fn handle_post_wellness(
     }
 }
 
+async fn handle_get_agent(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_agent())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_agent(
+    State(st): State<AppState>,
+    Json(req): Json<AgentActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_agent_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -2376,6 +2691,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/wellness",
                         get(handle_get_wellness).post(handle_post_wellness),
+                    )
+                    .route(
+                        "/api/agent",
+                        get(handle_get_agent).post(handle_post_agent),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

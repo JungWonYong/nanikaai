@@ -1,7 +1,7 @@
 # 何か藍 (`NanikaAi`) — 現行動作仕様および自動検証基準 (`BEHAVIOR_SPEC`)
 
-- **Document Version**: `v1.30.0`
-- **Target Software**: `nanikaai` `v0.1.24+`
+- **Document Version**: `v1.31.0`
+- **Target Software**: `nanikaai` `v0.1.25+`
 - **Purpose**: テスト実行前の機密・個人情報・AI指示配置境界検査（Phase 0）、改修後の自動動作確認テスト（`cargo test` / `--smoke-test` / 静的監査）における合否基準、変更内容に応じた検証ティアおよび結果報告様式を定義する。
 
 ---
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 現行動作仕様および判定基準一覧（63 項目）
+## 2. 現行動作仕様および判定基準一覧（64 項目）
 
 | 仕様 ID | 領域 | 期待される現行動作（仕様） | 合格基準（パス条件） | 検証手段 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -84,8 +84,9 @@
 | `SPEC-ACC-12` | 発話バックログお気に入りピン留め永続化・キーワード検索＆API/MCP リコール | `DialogueBacklog`（`src/accessory_utils.rs`）に重要発話のお気に入りピン留め（最大 30 件・機密行 `[redacted]` 自動マスク・同一内容書込スキップ付き原子保存 `~/.nanikaai/pinned_backlog.json`）、多言語（日韓英）複数トークン検索、吹き出しワンクリックピン留め/ピン一覧切替（`__pin_last_reply__`・`__show_pinned_backlog__`・`__copy_pin_*`・`__unpin_backlog_*`）、`GET /api/backlog?q=&pinned_only=`・`POST /api/backlog`（`list`/`search`/`pin_latest`/`pin`/`unpin`/`clear_pins`）、および MCP `nanikaai_backlog` 拡張・`nanikaai://backlog/pinned` リソースを提供すること | ピン永続化・機密行 `[redacted]` 化・30 件上限・変更なし時書込スキップ・再読込復元、日韓英キーワード検索、吹き出し選択肢生成、`GET/POST /api/backlog`（正常 `200`・不正 action / ID 欠落 `400`）、および MCP `nanikaai_backlog`・`nanikaai://backlog/pinned` が全件 PASS すること | `behavior_spec` (`spec_acc_12_backlog_persistent_pins_keyword_search_api_and_mcp`) / unit tests |
 | `SPEC-ACC-13` | 内蔵プロシージャル集中環境音ミキサー＆ポモドーロ自動連動 | 外部音源・通信・追加クレート不要の 100% Safe Rust 合成エンジン（`src/ambient_sound.rs`）で 4 種のシームレスクロスフェード 16-bit PCM WAV（`rain`・`fireplace`・`brown_noise`・`lofi_drone`）を生成・再生し、ポモドーロ集中自動連動（既定 OFF・集中開始で自動再生／休憩・おやすみモード・アプリ終了で即停止）、吹き出しミキサー操作・右クリック/トレイメニュー・`ConfigStore` 永続化・`GET/POST /api/ambient`・MCP `nanikaai_ambient_sound`・`nanikaai://ambient` リソースを提供すること | 4 プリセット全種の RIFF/WAVE ヘッダ・非無音/非クリップ合成、ポモドーロ連動およびおやすみモード抑止判定、`ConfigStore` 永続化と不正プリセット/音量 `400` 拒否、`dry_run` 非発音での `GET/POST /api/ambient` および MCP ツール/リソース全件が PASS すること | `behavior_spec` (`spec_acc_13_procedural_ambient_focus_soundscape_api_and_mcp`) / unit tests |
 | `SPEC-COMP-09` | 絆レベル (Bond XP) ＆ 30秒リフレッシュミニ遊びハブ（じゃんけん・脳トレクイズ・おやつ） | シェル別の絆レベル（Lv.1-10・日韓英 10 段階称号・4 種バッジ・1日1回初交流ボーナス）を `~/.nanikaai/bond_stats.json` へ最大 32 シェル上限＋同一内容書込スキップ付き原子保存し、頭撫で・会話・ポモドーロ完了・おやつ・ミニ遊び（じゃんけん・オフライン脳トレ 3 択クイズ）で自然成長する体験を、吹き出しワンクリックハブ・右クリック/トレイメニュー・`GET/POST /api/bond`・MCP `nanikaai_bond_game`・`nanikaai://bond` リソースで提供すること | シェル分離・日次ボーナス重複抑止・レベル/バッジ算出・原子保存、じゃんけん/クイズ判定と不正入力 `400` 拒否、吹き出しハブ/ゲーム選択肢生成、`GET/POST /api/bond` および MCP `nanikaai_bond_game`・`nanikaai://bond` が全件 PASS すること | `behavior_spec` (`spec_comp_09_bond_level_xp_mini_games_api_and_mcp`) / unit tests |
-| `SPEC-UI-08` | チャット入力バー スラッシュコマンドパレット＆即時オフライン実行（`Tab` 自動補完・14種） | 外部通信・LLM 呼び出し不要の 100% Safe Rust パーサー（`src/slash_commands.rs`）で 14 種コマンド（`/help`・`/pomo`・`/ambient`・`/brief`・`/memo`・`/capture`・`/diary`・`/bond`・`/backlog`・`/pins`・`/calendar`・`/quiet`・`/settings`・`/wellness`）と日韓英エイリアス／ファジー補完・`Tab` 補完・入力バー内リアルタイムヒントチップ・`/help` クリック可能パレット・機密自動遮断・`GET/POST /api/commands`・MCP `nanikaai_slash_command`・`nanikaai://commands` を提供すること | 14 コマンド定義・日韓英ファジー補完・`Tab` 補完・インラインヒント・さくらタグ無害化、`/memo` 機密文字列 `400` 拒否、未定義コマンド `400` 拒否、`GET/POST /api/commands` および MCP `nanikaai_slash_command`・`nanikaai://commands` が全件 PASS すること | `behavior_spec` (`spec_ui_08_slash_command_palette_offline_exec_api_and_mcp`) / unit tests |
+| `SPEC-UI-08` | チャット入力バー スラッシュコマンドパレット＆即時オフライン実行（`Tab` 自動補完・15種） | 外部通信・LLM 呼び出し不要の 100% Safe Rust パーサー（`src/slash_commands.rs`）で 15 種コマンド（`/help`・`/do`・`/pomo`・`/ambient`・`/brief`・`/memo`・`/capture`・`/diary`・`/bond`・`/backlog`・`/pins`・`/calendar`・`/quiet`・`/settings`・`/wellness`）と日韓英エイリアス／ファジー補完・`Tab` 補完・入力バー内リアルタイムヒントチップ・`/help` クリック可能パレット・機密自動遮断・`GET/POST /api/commands`・MCP `nanikaai_slash_command`・`nanikaai://commands` を提供すること | 15 コマンド定義・日韓英ファジー補完・`Tab` 補完・インラインヒント・さくらタグ無害化、`/memo` 機密文字列 `400` 拒否、未定義コマンド `400` 拒否、`GET/POST /api/commands` および MCP `nanikaai_slash_command`・`nanikaai://commands` が全件 PASS すること | `behavior_spec` (`spec_ui_08_slash_command_palette_offline_exec_api_and_mcp`) / unit tests |
 | `SPEC-COMP-10` | 20-20-20 目の休憩・水分・ストレッチ マイクロウェルネス伴走（5分スヌーズ＆絆 XP 連動） | 既定 OFF（オプトイン）で 10-90 分間隔（既定 20 分）の 20-20-20 目の休憩・水分補給・20 秒ストレッチを循環提案する 100% Safe Rust モジュール（`src/wellness_guard.rs`）を備え、おやすみモード・全画面・ポモドーロ集中・感情朗読・入力欄表示・非表示時は自動抑止し、完了時の絆 XP (+5) 連動・5 分スヌーズ・直近 90 日統計の同一内容書込スキップ付き原子保存（`~/.nanikaai/wellness_stats.json`）・吹き出し 1 クリック操作・右クリック/トレイメニュー・`/wellness` コマンド・`GET/POST /api/wellness`・MCP `nanikaai_wellness`・`nanikaai://wellness` を提供すること | 既定 OFF・間隔 10-90 分クランプ・全忙殺状態抑止判定・日次統計/連続日数/原子保存・`ConfigStore` 永続化・不正間隔 `400` 拒否、`/wellness` コマンドおよび HTTP `/api/wellness`・MCP `nanikaai_wellness`・`nanikaai://wellness` が全件 PASS すること | `behavior_spec` (`spec_comp_10_micro_wellness_20_20_20_companion_api_and_mcp`) / unit tests |
+| `SPEC-AGT-01` | AI 秘書リアルタイム作業黒板（Chalkboard）＆安全帽・チョーク エンジニアモードスキン＆承認ゲート | 100% Safe Rust モジュール（`src/agent_secretary.rs`）で 4 種のワンクリックオフライン秘書プリセット（`morning_prep`・`clipboard_triage`・`knowledge_audit`・`daily_wrapup`）とカスタムミッションを実行し、木枠ダークグリーン黒板ウィンドウ（`ChalkboardWindowState`・進捗バー・ステップ一覧・インライン 1 クリック承認ボタン・Markdown コピー・ドラッグ移動＆リサイズ・チョークトレイ）へ進捗を集約表示すること。ミッション実行中または黒板表示中は自動的に、さらにメニューから手動でもエンジニアモードスキン（さくら `surface20`・うにゅう `surface14`＋Live2D 5 パーツ）へ切替え、読取専用ステップは自動実行・書込/外部操作は Sentinel 承認ゲートで一時停止のうえ機密マスク済み監査ログ（`~/.nanikaai/agent_audit.json`・最大 100 件）および常時許可ポリシー（`~/.nanikaai/agent_policy.json`）を原子保存し、`/do`・`GET/POST /api/agent`・MCP `nanikaai_agent_mission`・`nanikaai://agent/missions` を提供すること | `surface20`/`surface14` および Live2D 5 パーツ存在、機密トークン完全マスク、Sentinel 承認待機→1 クリック承認/常時許可/却下遷移、黒板実描画＋ヒットマップ判定、監査ログ/ポリシー永続化、`/do` コマンド、HTTP `GET/POST /api/agent` および MCP 22 ツール・14 リソース全件が PASS すること | `behavior_spec` (`spec_agt_01_ai_secretary_chalkboard_engineer_skin_and_mcp`) / unit tests |
 
 ---
 

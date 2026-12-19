@@ -3261,6 +3261,8 @@ enum MenuCommand {
     KindleNarrateMenu,
     StopNarration,
     ToggleDiary,
+    ToggleChalkboard,
+    ToggleEngineerMode,
     ResetPositions,
     ClearHistory,
     Quit,
@@ -3550,6 +3552,61 @@ impl DiaryWindowState {
     }
 }
 
+struct ChalkboardWindowState {
+    ws: WindowSurface,
+    visible: bool,
+    win_size: (u32, u32),
+    dragging_header: bool,
+    resizing_corner: bool,
+    drag_start_cursor: (f64, f64),
+    drag_start_pos: (f64, f64),
+    resize_start_size: (u32, u32),
+    last_resize_redraw: Instant,
+    last_local_cursor: Option<(f64, f64)>,
+    md_copied_until: Option<Instant>,
+    last_hit_map: crate::agent_secretary::ChalkboardHitMap,
+    last_render_bmp: RgbaBitmap,
+}
+
+impl ChalkboardWindowState {
+    fn redraw(
+        &mut self,
+        snap: &crate::agent_secretary::AgentBoardSnapshot,
+        text_renderer: &mut TextRenderer,
+        gpu: &GpuContext,
+        lang: crate::i18n::UiLang,
+    ) {
+        let (lw, lh) =
+            crate::agent_secretary::clamp_chalkboard_size(self.win_size.0, self.win_size.1);
+        self.win_size = (lw, lh);
+        let _ = self
+            .ws
+            .window
+            .request_inner_size(LogicalSize::new(lw, lh));
+        let scale = self.ws.window.scale_factor().clamp(1.0, 3.0) as f32;
+        let md_copied = self
+            .md_copied_until
+            .is_some_and(|until| Instant::now() < until);
+        self.last_hit_map = crate::agent_secretary::render_chalkboard_into(
+            &mut self.last_render_bmp,
+            snap,
+            text_renderer,
+            lw,
+            lh,
+            scale,
+            lang,
+            md_copied,
+        );
+        let phys = PhysicalSize::new(
+            self.last_render_bmp.width.max(1),
+            self.last_render_bmp.height.max(1),
+        );
+        self.ws.resize(gpu, phys);
+        self.ws.upload_rgba(gpu, &self.last_render_bmp);
+        self.ws.window.request_redraw();
+    }
+}
+
 #[derive(Debug, Clone)]
 enum PlaybackStep {
     Action(DialogueAction),
@@ -3711,6 +3768,12 @@ enum UserEvent {
     DiaryUpdated {
         open: bool,
         close: bool,
+    },
+    AgentBoardUpdated {
+        open: bool,
+        close: bool,
+        toggle_board: bool,
+        toggle_engineer: Option<bool>,
     },
     ServerGetHealth(mpsc::Sender<Value>),
     ServerGetSkins(mpsc::Sender<Value>),
@@ -4923,6 +4986,87 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_agent(&self) -> Value {
+        let snap = crate::agent_secretary::current_agent_snapshot();
+        crate::agent_secretary::agent_snapshot_json(&snap)
+    }
+
+    fn on_agent_action(
+        &self,
+        req: crate::sstp_server::AgentActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let act = req.action.trim().to_ascii_lowercase();
+        let speak = req.speak;
+        let (val, script_opt) = crate::sstp_server::execute_agent_action_with_dir(
+            &self.config_store.config_dir,
+            &cfg.knowledge_folders,
+            lang,
+            req,
+        )?;
+        match act.as_str() {
+            "open_board" | "board" => {
+                let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                    open: true,
+                    close: false,
+                    toggle_board: false,
+                    toggle_engineer: None,
+                });
+            }
+            "close_board" => {
+                let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                    open: false,
+                    close: true,
+                    toggle_board: false,
+                    toggle_engineer: None,
+                });
+            }
+            "toggle_board" => {
+                let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                    open: false,
+                    close: false,
+                    toggle_board: true,
+                    toggle_engineer: None,
+                });
+            }
+            "engineer_mode" => {
+                let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                    open: false,
+                    close: false,
+                    toggle_board: false,
+                    toggle_engineer: Some(true),
+                });
+            }
+            "preset" | "start" | "request_approval" => {
+                let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                    open: true,
+                    close: false,
+                    toggle_board: false,
+                    toggle_engineer: None,
+                });
+            }
+            _ => {
+                let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                    open: false,
+                    close: false,
+                    toggle_board: false,
+                    toggle_engineer: None,
+                });
+            }
+        }
+        if speak {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -5047,6 +5191,8 @@ struct AppRuntime {
     menu: Option<MenuWindowState>,
     settings: Option<SettingsWindowState>,
     diary: Option<DiaryWindowState>,
+    chalkboard: Option<ChalkboardWindowState>,
+    engineer_mode_manual: bool,
     expanded_menu_section: Option<MenuSection>,
     playback: PlaybackQueue,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -5092,6 +5238,7 @@ enum UiWindowTarget {
     Menu,
     Settings,
     Diary,
+    Chalkboard,
 }
 
 impl AppRuntime {
@@ -5120,6 +5267,12 @@ impl AppRuntime {
             Some(UiWindowTarget::Settings)
         } else if self.diary.as_ref().is_some_and(|d| d.ws.window.id() == window_id) {
             Some(UiWindowTarget::Diary)
+        } else if self
+            .chalkboard
+            .as_ref()
+            .is_some_and(|c| c.ws.window.id() == window_id)
+        {
+            Some(UiWindowTarget::Chalkboard)
         } else {
             None
         }
@@ -5166,6 +5319,11 @@ impl AppRuntime {
                 .diary
                 .as_ref()
                 .map(|d| d.ws.window.scale_factor().max(1.0))
+                .unwrap_or(1.0),
+            Some(UiWindowTarget::Chalkboard) => self
+                .chalkboard
+                .as_ref()
+                .map(|c| c.ws.window.scale_factor().max(1.0))
                 .unwrap_or(1.0),
             None => 1.0,
         }
@@ -5983,6 +6141,117 @@ impl AppRuntime {
         }
     }
 
+    fn is_engineer_mode_active(&self) -> bool {
+        self.engineer_mode_manual
+            || self.chalkboard.as_ref().is_some_and(|c| c.visible)
+            || crate::agent_secretary::current_agent_snapshot().engineer_mode_auto
+    }
+
+    fn redraw_chalkboard_window(&mut self) {
+        if !self.chalkboard.as_ref().is_some_and(|c| c.visible) {
+            return;
+        }
+        let snap = crate::agent_secretary::current_agent_snapshot();
+        let ui_lang = self.effective_ui_lang();
+        if let (Some(ref gpu), Some(ref mut cw)) = (&self.gpu, &mut self.chalkboard) {
+            cw.redraw(&snap, &mut self.text_renderer, gpu, ui_lang);
+        }
+    }
+
+    fn open_chalkboard_window(&mut self) {
+        let (mx, my, mw, mh) = self.desktop_safe_work_area();
+        let snap = crate::agent_secretary::current_agent_snapshot();
+        let ui_lang = self.effective_ui_lang();
+        if let Some(ref mut cw) = self.chalkboard {
+            let (lw, lh) =
+                crate::agent_secretary::clamp_chalkboard_size(cw.win_size.0, cw.win_size.1);
+            cw.win_size = (lw, lh);
+            let w = lw as f64;
+            let h = lh as f64;
+            if !cw.visible {
+                let px =
+                    (mx + (mw - w) * 0.44).clamp(mx + 8.0, (mx + mw - w - 8.0).max(mx + 8.0));
+                let py =
+                    (my + (mh - h) * 0.36).clamp(my + 8.0, (my + mh - h - 8.0).max(my + 8.0));
+                cw.ws.window.set_outer_position(LogicalPosition::new(px, py));
+            }
+            cw.visible = true;
+            cw.dragging_header = false;
+            cw.resizing_corner = false;
+            cw.ws.window.set_visible(true);
+            if let Some(ref gpu) = self.gpu {
+                cw.redraw(&snap, &mut self.text_renderer, gpu, ui_lang);
+            }
+        }
+        self.sync_character_pose();
+    }
+
+    fn hide_chalkboard_window(&mut self) {
+        if let Some(ref mut cw) = self.chalkboard {
+            if cw.visible {
+                cw.visible = false;
+                cw.dragging_header = false;
+                cw.resizing_corner = false;
+                cw.ws.window.set_visible(false);
+                cw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
+                cw.ws.release_transient_gpu_texture();
+            }
+        }
+        self.sync_character_pose();
+    }
+
+    fn run_agent_preset_gui(&mut self, preset: crate::agent_secretary::SecretaryPreset) {
+        let cfg = self.config_store.get();
+        let lang = self.effective_ui_lang();
+        let clip = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok());
+        let snap = crate::agent_secretary::run_secretary_preset(
+            preset,
+            &self.config_store.config_dir,
+            clip.as_deref(),
+            &cfg.knowledge_folders,
+            lang,
+        );
+        self.open_chalkboard_window();
+        let script = crate::agent_secretary::build_mission_report_script(&snap, lang);
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn resolve_agent_approval_gui(&mut self, decision: &str) {
+        let lang = self.effective_ui_lang();
+        let (approved, allow_always) = match decision {
+            "approve_always" => (true, true),
+            "approve_once" => (true, false),
+            _ => (false, false),
+        };
+        match crate::agent_secretary::resolve_pending_approval(
+            approved,
+            allow_always,
+            Some(&self.config_store.config_dir),
+            lang,
+        ) {
+            Ok(snap) => {
+                if let Some(exported) = crate::agent_secretary::take_last_exported_markdown() {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(exported);
+                    }
+                }
+                self.redraw_chalkboard_window();
+                self.sync_character_pose();
+                let script = crate::agent_secretary::build_mission_report_script(&snap, lang);
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+            }
+            Err(_) => {
+                self.redraw_chalkboard_window();
+            }
+        }
+    }
+
     fn handle_settings_key(&mut self, logical_key: &Key) {
         if matches!(logical_key, Key::Named(NamedKey::Escape)) {
             self.hide_settings_panel();
@@ -6657,8 +6926,22 @@ impl AppRuntime {
     }
 
     fn sync_pomodoro_pose(&mut self) {
-        let active = self.pomodoro.is_active();
-        let (sak_target, ker_target) = if active { (9, 13) } else { (0, 10) };
+        self.sync_character_pose();
+    }
+
+    fn sync_character_pose(&mut self) {
+        let engineer = self.is_engineer_mode_active();
+        let pomo = self.pomodoro.is_active();
+        let (sak_target, ker_target) = if engineer {
+            (
+                crate::agent_secretary::ENGINEER_SAKURA_SURFACE,
+                crate::agent_secretary::ENGINEER_UNYU_SURFACE,
+            )
+        } else if pomo {
+            (9, 13)
+        } else {
+            (0, 10)
+        };
         if let Some(ref gpu) = self.gpu {
             let mut m = self.manifest.lock().expect("manifest mutex poisoned");
             if let Some(ref mut s) = self.sakura {
@@ -7049,6 +7332,51 @@ impl AppRuntime {
                         self.show_wellness_card_in_balloon(Some(self.wellness_preview_kind));
                     }
                     _ => self.show_wellness_card_in_balloon(None),
+                }
+            }
+            "do" => {
+                let raw_arg = parsed.args.trim();
+                let low = raw_arg.to_ascii_lowercase();
+                if raw_arg.is_empty() || matches!(low.as_str(), "board" | "open" | "칠판" | "黒板") {
+                    self.open_chalkboard_window();
+                } else if matches!(low.as_str(), "close" | "hide" | "닫기" | "閉じる") {
+                    self.hide_chalkboard_window();
+                } else if matches!(
+                    low.as_str(),
+                    "engineer" | "helmet" | "skin" | "안전모" | "엔지니어" | "ヘルメット"
+                ) {
+                    self.execute_menu_command_inner(None, MenuCommand::ToggleEngineerMode);
+                } else if matches!(low.as_str(), "approve" | "allow" | "ok" | "허용" | "許可") {
+                    self.resolve_agent_approval_gui("approve_once");
+                } else if matches!(low.as_str(), "always" | "항상" | "常に") {
+                    self.resolve_agent_approval_gui("approve_always");
+                } else if matches!(low.as_str(), "reject" | "deny" | "no" | "거절" | "却下") {
+                    self.resolve_agent_approval_gui("reject");
+                } else if matches!(low.as_str(), "cancel" | "stop" | "취소" | "中止") {
+                    let snap = crate::agent_secretary::cancel_active_mission(lang);
+                    self.redraw_chalkboard_window();
+                    self.sync_character_pose();
+                    let script = crate::agent_secretary::build_mission_report_script(&snap, lang);
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                } else if let Some(preset) =
+                    crate::agent_secretary::SecretaryPreset::parse(raw_arg)
+                {
+                    self.run_agent_preset_gui(preset);
+                } else {
+                    let snap = crate::agent_secretary::start_custom_mission(
+                        raw_arg,
+                        &[],
+                        crate::agent_secretary::StepPermission::ReadOnly,
+                        None,
+                        lang,
+                    );
+                    self.open_chalkboard_window();
+                    let script = crate::agent_secretary::build_mission_report_script(&snap, lang);
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
                 }
             }
             _ => self.show_slash_palette_in_balloon(),
@@ -7845,6 +8173,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ToggleDiary,
             },
             MenuRow {
+                label: ui_s.menu_chalkboard.trim_start().to_string(),
+                cmd: MenuCommand::ToggleChalkboard,
+            },
+            MenuRow {
                 label: ui_s.menu_settings.to_string(),
                 cmd: MenuCommand::OpenSettings,
             },
@@ -8108,6 +8440,18 @@ impl AppRuntime {
             rows.push(MenuRow {
                 label: ui_s.menu_slash_palette.to_string(),
                 cmd: MenuCommand::ShowSlashPalette,
+            });
+            rows.push(MenuRow {
+                label: ui_s.menu_chalkboard.to_string(),
+                cmd: MenuCommand::ToggleChalkboard,
+            });
+            rows.push(MenuRow {
+                label: format!(
+                    "  {}{}",
+                    if self.is_engineer_mode_active() { "✓ " } else { "" },
+                    ui_s.menu_engineer_mode.trim_start()
+                ),
+                cmd: MenuCommand::ToggleEngineerMode,
             });
             rows.push(MenuRow {
                 label: format!("  {}", ui_s.menu_show_backlog),
@@ -8582,6 +8926,20 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_slash_palette.trim(),
             MenuCommand::ShowSlashPalette,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_chalkboard.trim(),
+            MenuCommand::ToggleChalkboard,
+        );
+        add_item(
+            &view_sub,
+            &format!(
+                "{}{}",
+                if self.is_engineer_mode_active() { "✓ " } else { "   " },
+                ui_s.menu_engineer_mode.trim()
+            ),
+            MenuCommand::ToggleEngineerMode,
         );
         add_item(&view_sub, ui_s.menu_show_backlog, MenuCommand::ShowBacklog);
         add_item(&view_sub, ui_s.menu_copy_last, MenuCommand::CopyLastReply);
@@ -9566,6 +9924,44 @@ impl AppRuntime {
                     self.open_diary_window();
                 }
             }
+            MenuCommand::ToggleChalkboard => {
+                if self.chalkboard.as_ref().is_some_and(|c| c.visible) {
+                    self.hide_chalkboard_window();
+                } else {
+                    self.open_chalkboard_window();
+                }
+                self.rebuild_tray_menu();
+            }
+            MenuCommand::ToggleEngineerMode => {
+                self.engineer_mode_manual = !self.engineer_mode_manual;
+                self.sync_character_pose();
+                self.rebuild_tray_menu();
+                let lang = self.effective_ui_lang();
+                let active = self.is_engineer_mode_active();
+                let msg = match (active, lang) {
+                    (true, crate::i18n::UiLang::Ko) => {
+                        "\\0\\s[20]⛑ 엔지니어 모드 ON! 안전모와 분필 준비 완료했어요!\\1\\s[14]칠판에 정리할 일 있으면 바로 불러줘요!\\e"
+                    }
+                    (false, crate::i18n::UiLang::Ko) => {
+                        "\\0\\s[0]안전모를 벗고 평소 모드로 돌아왔어요!\\1\\s[10]수고했어요!\\e"
+                    }
+                    (true, crate::i18n::UiLang::Ja) => {
+                        "\\0\\s[20]⛑ エンジニアモードON！ヘルメットとチョークの準備完了だよ！\\1\\s[14]黒板にまとめる作業があればいつでも呼んでね！\\e"
+                    }
+                    (false, crate::i18n::UiLang::Ja) => {
+                        "\\0\\s[0]ヘルメットを外して通常モードに戻ったよ！\\1\\s[10]おつかれさま！\\e"
+                    }
+                    (true, crate::i18n::UiLang::En) => {
+                        "\\0\\s[20]⛑ Engineer Mode ON! Hard hat and chalk ready!\\1\\s[14]Call us whenever you want to track a task on the Chalkboard!\\e"
+                    }
+                    (false, crate::i18n::UiLang::En) => {
+                        "\\0\\s[0]Back to everyday mode!\\1\\s[10]Great work!\\e"
+                    }
+                };
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(msg)));
+            }
             MenuCommand::ResetPositions => {
                 self.reset_character_positions();
             }
@@ -10263,6 +10659,84 @@ impl AppRuntime {
                     dw.ws.window.set_outer_position(LogicalPosition::new(px, py));
                 }
             }
+            Some(UiWindowTarget::Chalkboard) => {
+                let mut drag_pos: Option<(f64, f64)> = None;
+                let mut need_resize_redraw = false;
+                let mut expired_md_redraw = false;
+                if let Some(ref mut cw) = self.chalkboard {
+                    if cw
+                        .md_copied_until
+                        .is_some_and(|until| Instant::now() >= until)
+                    {
+                        cw.md_copied_until = None;
+                        expired_md_redraw = true;
+                    }
+                    cw.last_local_cursor = Some(local);
+                    let act = cw.last_hit_map.hit_test(local.0, local.1);
+                    let in_grip = act == crate::agent_secretary::ChalkboardClickAction::ResizeGrip;
+                    let in_btn = matches!(
+                        act,
+                        crate::agent_secretary::ChalkboardClickAction::Close
+                            | crate::agent_secretary::ChalkboardClickAction::CopyMarkdown
+                            | crate::agent_secretary::ChalkboardClickAction::ApproveOnce
+                            | crate::agent_secretary::ChalkboardClickAction::ApproveAlways
+                            | crate::agent_secretary::ChalkboardClickAction::Reject
+                            | crate::agent_secretary::ChalkboardClickAction::RunPreset(_)
+                    );
+                    cw.ws.window.set_cursor(if cw.resizing_corner || in_grip {
+                        CursorIcon::NwseResize
+                    } else if in_btn {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
+
+                    if cw.resizing_corner {
+                        if let Mouse::Position { x, y } = Mouse::get_mouse_position() {
+                            #[cfg(target_os = "macos")]
+                            let (gx, gy) = (x as f64, y as f64);
+                            #[cfg(not(target_os = "macos"))]
+                            let (gx, gy) = {
+                                let scale = cw.ws.window.scale_factor().max(1.0);
+                                (x as f64 / scale, y as f64 / scale)
+                            };
+                            let dx = gx - cw.drag_start_cursor.0;
+                            let dy = gy - cw.drag_start_cursor.1;
+                            let target_w =
+                                (cw.resize_start_size.0 as f64 + dx).round().max(1.0) as u32;
+                            let target_h =
+                                (cw.resize_start_size.1 as f64 + dy).round().max(1.0) as u32;
+                            let clamped =
+                                crate::agent_secretary::clamp_chalkboard_size(target_w, target_h);
+                            if clamped != cw.win_size
+                                && cw.last_resize_redraw.elapsed() >= Duration::from_millis(28)
+                            {
+                                cw.win_size = clamped;
+                                cw.last_resize_redraw = Instant::now();
+                                need_resize_redraw = true;
+                            }
+                        }
+                    } else if cw.dragging_header {
+                        if let Mouse::Position { x, y } = Mouse::get_mouse_position() {
+                            #[cfg(target_os = "macos")]
+                            let (gx, gy) = (x as f64, y as f64);
+                            #[cfg(not(target_os = "macos"))]
+                            let (gx, gy) = {
+                                let scale = cw.ws.window.scale_factor().max(1.0);
+                                (x as f64 / scale, y as f64 / scale)
+                            };
+                            let dx = gx - cw.drag_start_cursor.0;
+                            let dy = gy - cw.drag_start_cursor.1;
+                            drag_pos = Some((cw.drag_start_pos.0 + dx, cw.drag_start_pos.1 + dy));
+                        }
+                    }
+                }
+                if need_resize_redraw || expired_md_redraw {
+                    self.redraw_chalkboard_window();
+                } else if let (Some((px, py)), Some(ref cw)) = (drag_pos, &self.chalkboard) {
+                    cw.ws.window.set_outer_position(LogicalPosition::new(px, py));
+                }
+            }
             None => {}
         }
     }
@@ -10800,6 +11274,22 @@ impl AppRuntime {
                             let _ = self
                                 .proxy
                                 .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                        } else if cid == "__agent_approve_once__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.resolve_agent_approval_gui("approve_once");
+                        } else if cid == "__agent_approve_always__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.resolve_agent_approval_gui("approve_always");
+                        } else if cid == "__agent_reject__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.resolve_agent_approval_gui("reject");
+                        } else if cid == "__agent_open_board__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.open_chalkboard_window();
                         } else if let Some(cmd_name) = cid
                             .strip_prefix("__slash_cmd_")
                             .and_then(|s| s.strip_suffix("__"))
@@ -11297,6 +11787,128 @@ impl AppRuntime {
                             ..Default::default()
                         });
                         self.redraw_diary_window();
+                    }
+                }
+            }
+            Some(UiWindowTarget::Chalkboard) if button == MouseButton::Left => {
+                if state == ElementState::Pressed {
+                    let mut should_close = false;
+                    let mut copied_md = false;
+                    let mut approval_cmd: Option<&'static str> = None;
+                    let mut preset_cmd: Option<crate::agent_secretary::SecretaryPreset> = None;
+                    let ui_lang = self.effective_ui_lang();
+                    if let Some(ref mut cw) = self.chalkboard {
+                        if let Some((lx, ly)) = cw.last_local_cursor {
+                            match cw.last_hit_map.hit_test(lx, ly) {
+                                crate::agent_secretary::ChalkboardClickAction::Close => {
+                                    should_close = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::CopyMarkdown => {
+                                    let snap = crate::agent_secretary::current_agent_snapshot();
+                                    let md = crate::agent_secretary::export_mission_markdown(
+                                        &snap, ui_lang,
+                                    );
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        let _ = cb.set_text(md);
+                                    }
+                                    cw.md_copied_until =
+                                        Some(Instant::now() + Duration::from_secs(2));
+                                    copied_md = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::ApproveOnce => {
+                                    approval_cmd = Some("approve_once");
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::ApproveAlways => {
+                                    approval_cmd = Some("approve_always");
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::Reject => {
+                                    approval_cmd = Some("reject");
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::RunPreset(p) => {
+                                    preset_cmd = Some(p);
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::ResizeGrip => {
+                                    cw.resizing_corner = true;
+                                    cw.dragging_header = false;
+                                    cw.resize_start_size = cw.win_size;
+                                    cw.last_resize_redraw =
+                                        Instant::now() - Duration::from_millis(60);
+                                    if let Mouse::Position { x, y } = Mouse::get_mouse_position() {
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            cw.drag_start_cursor = (x as f64, y as f64);
+                                        }
+                                        #[cfg(not(target_os = "macos"))]
+                                        {
+                                            let scale = cw.ws.window.scale_factor().max(1.0);
+                                            cw.drag_start_cursor =
+                                                (x as f64 / scale, y as f64 / scale);
+                                        }
+                                    }
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::HeaderDrag
+                                | crate::agent_secretary::ChalkboardClickAction::None => {
+                                    cw.dragging_header = true;
+                                    cw.resizing_corner = false;
+                                    let scale = cw.ws.window.scale_factor().max(1.0);
+                                    if let Ok(outer) = cw.ws.window.outer_position() {
+                                        let wl = outer.to_logical::<f64>(scale);
+                                        cw.drag_start_pos = (wl.x, wl.y);
+                                    }
+                                    if let Mouse::Position { x, y } = Mouse::get_mouse_position() {
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            cw.drag_start_cursor = (x as f64, y as f64);
+                                        }
+                                        #[cfg(not(target_os = "macos"))]
+                                        {
+                                            cw.drag_start_cursor =
+                                                (x as f64 / scale, y as f64 / scale);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if should_close {
+                        self.hide_chalkboard_window();
+                        self.rebuild_tray_menu();
+                    } else if let Some(cmd) = approval_cmd {
+                        self.resolve_agent_approval_gui(cmd);
+                    } else if let Some(preset) = preset_cmd {
+                        self.run_agent_preset_gui(preset);
+                    } else if copied_md {
+                        self.redraw_chalkboard_window();
+                    }
+                } else if state == ElementState::Released {
+                    let mut did_resize = false;
+                    if let Some(ref mut cw) = self.chalkboard {
+                        if cw.resizing_corner {
+                            if let Mouse::Position { x, y } = Mouse::get_mouse_position() {
+                                #[cfg(target_os = "macos")]
+                                let (gx, gy) = (x as f64, y as f64);
+                                #[cfg(not(target_os = "macos"))]
+                                let (gx, gy) = {
+                                    let scale = cw.ws.window.scale_factor().max(1.0);
+                                    (x as f64 / scale, y as f64 / scale)
+                                };
+                                let dx = gx - cw.drag_start_cursor.0;
+                                let dy = gy - cw.drag_start_cursor.1;
+                                let target_w =
+                                    (cw.resize_start_size.0 as f64 + dx).round().max(1.0) as u32;
+                                let target_h =
+                                    (cw.resize_start_size.1 as f64 + dy).round().max(1.0) as u32;
+                                cw.win_size = crate::agent_secretary::clamp_chalkboard_size(
+                                    target_w, target_h,
+                                );
+                            }
+                            did_resize = true;
+                        }
+                        cw.dragging_header = false;
+                        cw.resizing_corner = false;
+                    }
+                    if did_resize {
+                        self.redraw_chalkboard_window();
                     }
                 }
             }
@@ -12145,6 +12757,73 @@ impl AppRuntime {
                         .last_render_bmp
                         .save_png(&proof_dir.join("proof-wellness-nudge-ko.png"));
                 }
+                // v0.1.25 AI Secretary Chalkboard + Engineer Mode Skin real renders
+                let demo_agent_snap = crate::agent_secretary::run_secretary_preset(
+                    crate::agent_secretary::SecretaryPreset::MorningPrep,
+                    &self.config_store.config_dir,
+                    None,
+                    &[],
+                    crate::i18n::UiLang::Ko,
+                );
+                let mut cb_bmp = RgbaBitmap::new_transparent(16, 16);
+                let _ = crate::agent_secretary::render_chalkboard_into(
+                    &mut cb_bmp,
+                    &demo_agent_snap,
+                    &mut self.text_renderer,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+                    2.0,
+                    crate::i18n::UiLang::Ko,
+                    false,
+                );
+                let _ = cb_bmp.save_png(&proof_dir.join("proof-chalkboard-ko.png"));
+
+                let agent_balloon_script = crate::agent_secretary::build_mission_report_script(
+                    &demo_agent_snap,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&agent_balloon_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-agent-balloon-ko.png"));
+                }
+
+                if let Some(ref gpu) = self.gpu {
+                    let mut m = self.manifest.lock().expect("manifest mutex poisoned");
+                    if let Some(ref mut s) = self.sakura {
+                        if m.surfaces.contains_key(&crate::agent_secretary::ENGINEER_SAKURA_SURFACE)
+                        {
+                            s.set_surface(
+                                &mut m,
+                                gpu,
+                                crate::agent_secretary::ENGINEER_SAKURA_SURFACE,
+                                true,
+                            );
+                            let _ = s
+                                .composited
+                                .save_png(&proof_dir.join("proof-engineer-sakura.png"));
+                            s.set_surface(&mut m, gpu, 0, true);
+                        }
+                    }
+                    if let Some(ref mut k) = self.kero {
+                        if m.surfaces.contains_key(&crate::agent_secretary::ENGINEER_UNYU_SURFACE) {
+                            k.set_surface(
+                                &mut m,
+                                gpu,
+                                crate::agent_secretary::ENGINEER_UNYU_SURFACE,
+                                true,
+                            );
+                            let _ = k
+                                .composited
+                                .save_png(&proof_dir.join("proof-engineer-unyu.png"));
+                            k.set_surface(&mut m, gpu, 10, true);
+                        }
+                    }
+                }
+                let _ = crate::agent_secretary::cancel_active_mission(crate::i18n::UiLang::Ko);
                 self.config_store.update(ConfigPatch {
                     ui_language: Some(prev_lang),
                     ..Default::default()
@@ -12981,6 +13660,25 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 .ok()
                 .map(|surf| WindowSurface::from_existing(surf, win, &gpu))
         });
+        let chalkboard_ws = Self::create_borderless_window_opts(
+            event_loop,
+            "NanikaAi Secretary Chalkboard",
+            crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+            crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+            true,
+            true,
+            false,
+            true,
+            true,
+            false,
+        )
+        .ok()
+        .and_then(|win| {
+            gpu._instance
+                .create_surface(Arc::clone(&win))
+                .ok()
+                .map(|surf| WindowSurface::from_existing(surf, win, &gpu))
+        });
 
         self.sakura = Some(CharacterWindowState {
             scope: Scope::Sakura,
@@ -13171,6 +13869,29 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 last_render_bmp: RgbaBitmap::new_transparent(16, 16),
             });
         }
+        if let Some(cws) = chalkboard_ws {
+            self.chalkboard = Some(ChalkboardWindowState {
+                ws: cws,
+                visible: false,
+                win_size: (
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+                ),
+                dragging_header: false,
+                resizing_corner: false,
+                drag_start_cursor: (0.0, 0.0),
+                drag_start_pos: (0.0, 0.0),
+                resize_start_size: (
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+                ),
+                last_resize_redraw: Instant::now(),
+                last_local_cursor: None,
+                md_copied_until: None,
+                last_hit_map: crate::agent_secretary::ChalkboardHitMap::default(),
+                last_render_bmp: RgbaBitmap::new_transparent(16, 16),
+            });
+        }
 
         self.gpu = Some(gpu);
 
@@ -13342,6 +14063,33 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 } else {
                     self.redraw_diary_window();
                 }
+            }
+            UserEvent::AgentBoardUpdated {
+                open,
+                close,
+                toggle_board,
+                toggle_engineer,
+            } => {
+                if let Some(toggle) = toggle_engineer {
+                    if toggle {
+                        self.engineer_mode_manual = !self.engineer_mode_manual;
+                    }
+                }
+                if toggle_board {
+                    if self.chalkboard.as_ref().is_some_and(|c| c.visible) {
+                        self.hide_chalkboard_window();
+                    } else {
+                        self.open_chalkboard_window();
+                    }
+                } else if close {
+                    self.hide_chalkboard_window();
+                } else if open {
+                    self.open_chalkboard_window();
+                } else {
+                    self.redraw_chalkboard_window();
+                }
+                self.sync_character_pose();
+                self.rebuild_tray_menu();
             }
             UserEvent::PlayActionsNoBacklog(actions) => {
                 if actions.iter().any(|a| a.scope == Scope::Sakura) {
@@ -13738,6 +14486,8 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
         let is_comm = win_target == Some(UiWindowTarget::Communicate);
         let is_menu = win_target == Some(UiWindowTarget::Menu);
         let is_settings = win_target == Some(UiWindowTarget::Settings);
+        let is_diary = win_target == Some(UiWindowTarget::Diary);
+        let is_chalkboard = win_target == Some(UiWindowTarget::Chalkboard);
 
         match event {
             WindowEvent::CloseRequested => {
@@ -13749,6 +14499,10 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                     self.hide_menu();
                 } else if is_settings {
                     self.hide_settings_panel();
+                } else if is_diary {
+                    self.hide_diary_window();
+                } else if is_chalkboard {
+                    self.hide_chalkboard_window();
                 } else {
                     self.begin_graceful_quit(event_loop);
                 }
@@ -13799,6 +14553,11 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                                 d.ws.resize(gpu, phys);
                             }
                         }
+                        Some(UiWindowTarget::Chalkboard) => {
+                            if let Some(ref mut c) = self.chalkboard {
+                                c.ws.resize(gpu, phys);
+                            }
+                        }
                         None => {}
                     }
                 }
@@ -13844,6 +14603,11 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                         Some(UiWindowTarget::Diary) => {
                             if let Some(ref mut d) = self.diary {
                                 d.ws.render(gpu);
+                            }
+                        }
+                        Some(UiWindowTarget::Chalkboard) => {
+                            if let Some(ref mut c) = self.chalkboard {
+                                c.ws.render(gpu);
                             }
                         }
                         None => {}
@@ -13977,6 +14741,17 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 ..
             } if is_settings => {
                 self.handle_settings_key(&logical_key);
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        logical_key: Key::Named(NamedKey::Escape),
+                        state: ElementState::Pressed,
+                        ..
+                    },
+                ..
+            } if is_chalkboard => {
+                self.hide_chalkboard_window();
             }
             _ => {}
         }
@@ -14413,6 +15188,16 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
     crate::task_diary::set_diary_change_callback(Arc::new(move |open| {
         let _ = diary_proxy.send_event(UserEvent::DiaryUpdated { open, close: false });
     }));
+    let agent_proxy = proxy.clone();
+    crate::agent_secretary::set_agent_storage_dir(config_store.config_dir.clone());
+    crate::agent_secretary::set_agent_change_callback(Arc::new(move |open| {
+        let _ = agent_proxy.send_event(UserEvent::AgentBoardUpdated {
+            open,
+            close: false,
+            toggle_board: false,
+            toggle_engineer: None,
+        });
+    }));
 
     let cfg_dir_for_cal = config_store.config_dir.clone();
     let smoke_passed = Arc::new(Mutex::new(false));
@@ -14438,6 +15223,8 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
         menu: None,
         settings: None,
         diary: None,
+        chalkboard: None,
+        engineer_mode_manual: false,
         expanded_menu_section: None,
         playback: PlaybackQueue::new(),
         #[cfg(any(target_os = "macos", target_os = "windows"))]

@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 21);
-    assert_eq!(disc["resource_count"], 13);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 22);
+    assert_eq!(disc["resource_count"], 14);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 13);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 14);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 14);
+    assert_eq!(SLASH_COMMANDS.len(), 15);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 14);
+    assert_eq!(cat["count"], 15);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -7658,6 +7658,246 @@ fn spec_comp_10_micro_wellness_20_20_20_companion_api_and_mcp() {
     assert_eq!(mcp_tool["result"]["isError"], false);
     assert_eq!(mcp_tool["result"]["structuredContent"]["kind"], "stretch");
 
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_agt_01_ai_secretary_chalkboard_engineer_skin_and_mcp() {
+    let _diary_guard = DIARY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use nanikaai::agent_secretary::{
+        build_mission_report_script, cancel_active_mission, clear_always_allowed_policy,
+        export_mission_markdown, load_audit_log_from, load_policy_from, redact_agent_secrets,
+        render_chalkboard_into, resolve_pending_approval, run_secretary_preset,
+        set_agent_storage_dir, ChalkboardClickAction, MissionStatus, SecretaryPreset,
+        CHALKBOARD_LOGICAL_H, CHALKBOARD_LOGICAL_W, ENGINEER_SAKURA_SURFACE,
+        ENGINEER_UNYU_SURFACE,
+    };
+    use nanikaai::gui::TextRenderer;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::shell_parser::RgbaBitmap;
+    use nanikaai::sstp_server::{
+        execute_agent_action_with_dir, start_dual_server, AgentActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    // 1. Engineer Mode surface & Live2D assets exist and follow Scope surface-ID rules
+    assert_eq!(ENGINEER_SAKURA_SURFACE, 20);
+    assert_eq!(ENGINEER_UNYU_SURFACE, 14);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "assets/shells/neo_default/surface20.png",
+        "assets/shells/neo_default/surface14.png",
+        "assets/live2d/neo_default/parts/sakura_engineer_helmet.png",
+        "assets/live2d/neo_default/parts/sakura_engineer_chalk.png",
+        "assets/live2d/neo_default/parts/sakura_engineer_clipboard.png",
+        "assets/live2d/neo_default/parts/unyu_engineer_helmet.png",
+        "assets/live2d/neo_default/parts/unyu_engineer_chalk.png",
+    ] {
+        let p = root.join(rel);
+        assert!(p.exists(), "missing engineer mode asset: {}", p.display());
+    }
+    let surfaces_txt = fs::read_to_string(root.join("assets/shells/neo_default/surfaces.txt"))
+        .expect("read surfaces.txt");
+    assert!(surfaces_txt.contains(",20"));
+    assert!(surfaces_txt.contains(",14"));
+    let live2d_json = fs::read_to_string(root.join("assets/live2d/neo_default/live2d.json"))
+        .expect("read live2d.json");
+    assert!(live2d_json.contains("sakura_engineer_helmet.png"));
+    assert!(live2d_json.contains("unyu_engineer_helmet.png"));
+
+    // 2. Isolated storage dir, secret masking, Sentinel approval gate & persistence
+    let tmp = std::env::temp_dir().join(format!("nanikaai_spec_agt_01_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    set_agent_storage_dir(tmp.clone());
+    let _ = clear_always_allowed_policy(None);
+
+    let fake_tok = format!("{}AbCdEf1234567890XyZaBcDe", ["sk", "-"].concat());
+    let masked = redact_agent_secrets(&format!("token={fake_tok} ok"));
+    assert!(!masked.contains(&fake_tok));
+
+    let clip_sample = format!("- Review release notes\n- key: {fake_tok}\n- Prepare sprint demo");
+    let snap = run_secretary_preset(
+        SecretaryPreset::ClipboardTriage,
+        &tmp,
+        Some(&clip_sample),
+        &[],
+        UiLang::Ko,
+    );
+    assert_eq!(snap.mission.status, MissionStatus::WaitingApproval);
+    assert!(snap.engineer_mode_auto);
+    assert!(snap.mission.pending_approval.is_some());
+
+    // Concise balloon report contains approval buttons (no step log spam)
+    let balloon_script = build_mission_report_script(&snap, UiLang::Ko);
+    assert!(balloon_script.contains("__agent_approve_once__"));
+    assert!(balloon_script.contains("__agent_approve_always__"));
+    assert!(balloon_script.contains("__agent_reject__"));
+    assert!(balloon_script.contains("__agent_open_board__"));
+    assert!(!balloon_script.contains(&fake_tok));
+
+    // Chalkboard real bitmap render & interactive hit map
+    let mut tr = TextRenderer::new();
+    let mut bmp = RgbaBitmap::new_transparent(16, 16);
+    let hit_map = render_chalkboard_into(
+        &mut bmp,
+        &snap,
+        &mut tr,
+        CHALKBOARD_LOGICAL_W,
+        CHALKBOARD_LOGICAL_H,
+        1.0,
+        UiLang::Ko,
+        false,
+    );
+    assert_eq!(bmp.width, CHALKBOARD_LOGICAL_W);
+    assert_eq!(bmp.height, CHALKBOARD_LOGICAL_H);
+    assert!(hit_map.approve_once.is_some());
+    assert!(hit_map.approve_always.is_some());
+    assert!(hit_map.reject.is_some());
+    let close_cx = (hit_map.close.x + hit_map.close.w * 0.5) as f64;
+    let close_cy = (hit_map.close.y + hit_map.close.h * 0.5) as f64;
+    assert_eq!(hit_map.hit_test(close_cx, close_cy), ChalkboardClickAction::Close);
+    let ap_r = hit_map.approve_once.unwrap();
+    assert_eq!(
+        hit_map.hit_test((ap_r.x + ap_r.w * 0.5) as f64, (ap_r.y + ap_r.h * 0.5) as f64),
+        ChalkboardClickAction::ApproveOnce
+    );
+
+    // Approve with always-allow -> commits & persists audit + policy without secrets
+    let approved = resolve_pending_approval(true, true, Some(&tmp), UiLang::Ko)
+        .expect("approve pending mission");
+    assert_eq!(approved.mission.status, MissionStatus::Completed);
+    let md = export_mission_markdown(&approved, UiLang::Ko);
+    assert!(md.contains(&approved.mission.title) && !md.contains(&fake_tok));
+    let audit = load_audit_log_from(&tmp);
+    assert!(!audit.is_empty());
+    let audit_raw = fs::read_to_string(tmp.join("agent_audit.json")).unwrap_or_default();
+    assert!(!audit_raw.contains(&fake_tok));
+    let policy = load_policy_from(&tmp);
+    assert!(policy.contains("quick_capture"));
+
+    // 3. HTTP GET/POST /api/agent + /do slash command + MCP nanikaai_agent_mission & nanikaai://agent/missions
+    struct AgentTestBackend {
+        dir: PathBuf,
+    }
+    impl ServerBackend for AgentTestBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_agent_action(&self, req: AgentActionReq) -> Result<Value, String> {
+            execute_agent_action_with_dir(&self.dir, &[], UiLang::Ko, req).map(|(v, _)| v)
+        }
+    }
+
+    let mut handle = start_dual_server(Arc::new(AgentTestBackend { dir: tmp.clone() }), 0, 0)
+        .expect("start dual server for SPEC-AGT-01");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    let status_get: Value = client
+        .get(format!("{base}/api/agent"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(status_get["ok"], true);
+    assert_eq!(status_get["presets"].as_array().unwrap().len(), 4);
+
+    let start_resp: Value = client
+        .post(format!("{base}/api/agent"))
+        .json(&json!({
+            "action": "start",
+            "title": "Release Audit",
+            "steps": ["Scan files", "Write summary"],
+            "permission": "write_local",
+            "lang": "ko"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(start_resp["ok"], true);
+    assert_eq!(start_resp["mission"]["title"], "Release Audit");
+    assert_eq!(start_resp["engineer_mode_auto"], true);
+
+    let slash_do: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/do morning_prep" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(slash_do["ok"], true);
+    assert_eq!(slash_do["command"], "do");
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1201,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://agent/missions" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(mcp_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("morning_prep"));
+
+    let mcp_tool: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1202,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_agent_mission",
+                "arguments": { "action": "cancel", "lang": "ko" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_tool["result"]["isError"], false);
+
+    let _ = cancel_active_mission(UiLang::Ko);
+    let _ = clear_always_allowed_policy(None);
     handle.stop();
     let _ = fs::remove_dir_all(&tmp);
 }

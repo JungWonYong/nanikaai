@@ -671,7 +671,10 @@
           0.0
         ],
         "spring_omega": 15.2,
-        "spring_zeta": 0.24
+        "spring_zeta": 0.24,
+        "hide_on_surfaces": [
+          20
+        ]
       },
       {
         "id": "sakura_pomodoro_watch",
@@ -701,6 +704,93 @@
         "active_surfaces": [
           9
         ]
+      },
+      {
+        "id": "sakura_engineer_helmet",
+        "parent": "head_base",
+        "texture": "parts/sakura_engineer_helmet.png",
+        "z": 86,
+        "pivot_px": [
+          328.0,
+          194.0
+        ],
+        "role": "accessory",
+        "opacity": 1.0,
+        "parallax": [
+          0.18,
+          0.12
+        ],
+        "rot_deg": 0.0,
+        "bend_px": 0.0,
+        "breath_px": [
+          0.0,
+          0.0
+        ],
+        "scale_breath": [
+          0.0,
+          0.0
+        ],
+        "active_surfaces": [
+          20
+        ]
+      },
+      {
+        "id": "sakura_engineer_chalk",
+        "parent": "forearm_front",
+        "texture": "parts/sakura_engineer_chalk.png",
+        "z": 56,
+        "pivot_px": [
+          262.0,
+          448.0
+        ],
+        "role": "accessory",
+        "opacity": 1.0,
+        "parallax": [
+          0.0,
+          0.0
+        ],
+        "rot_deg": 0.0,
+        "bend_px": 0.0,
+        "breath_px": [
+          0.0,
+          0.0
+        ],
+        "scale_breath": [
+          0.0,
+          0.0
+        ],
+        "active_surfaces": [
+          20
+        ]
+      },
+      {
+        "id": "sakura_engineer_clipboard",
+        "parent": "arm_r",
+        "texture": "parts/sakura_engineer_clipboard.png",
+        "z": 55,
+        "pivot_px": [
+          482.0,
+          752.0
+        ],
+        "role": "accessory",
+        "opacity": 1.0,
+        "parallax": [
+          0.0,
+          0.0
+        ],
+        "rot_deg": 0.0,
+        "bend_px": 0.0,
+        "breath_px": [
+          0.0,
+          0.0
+        ],
+        "scale_breath": [
+          0.0,
+          0.0
+        ],
+        "active_surfaces": [
+          20
+        ]
       }
     ]
   },
@@ -713,7 +803,8 @@
       "10": "parts/unyu_clean_s10.png",
       "11": "parts/unyu_clean_s11.png",
       "12": "parts/unyu_clean_s12.png",
-      "13": "parts/unyu_clean_s10.png"
+      "13": "parts/unyu_clean_s10.png",
+      "14": "parts/unyu_clean_s10.png"
     },
     "parts": [
       {
@@ -960,6 +1051,64 @@
         "phase_offset": 0.0,
         "active_surfaces": [
           13
+        ]
+      },
+      {
+        "id": "unyu_engineer_helmet",
+        "parent": "mochi_body",
+        "texture": "parts/unyu_engineer_helmet.png",
+        "z": 55,
+        "pivot_px": [
+          204.0,
+          82.0
+        ],
+        "role": "accessory",
+        "opacity": 1.0,
+        "parallax": [
+          0.32,
+          0.18
+        ],
+        "rot_deg": 1.4,
+        "bend_px": 0.0,
+        "breath_px": [
+          0.0,
+          -1.8
+        ],
+        "scale_breath": [
+          0.0,
+          0.0
+        ],
+        "active_surfaces": [
+          14
+        ]
+      },
+      {
+        "id": "unyu_engineer_chalk",
+        "parent": "mochi_paw_r",
+        "texture": "parts/unyu_engineer_chalk.png",
+        "z": 45,
+        "pivot_px": [
+          306.0,
+          262.0
+        ],
+        "role": "accessory",
+        "opacity": 1.0,
+        "parallax": [
+          0.0,
+          0.0
+        ],
+        "rot_deg": 0.0,
+        "bend_px": 0.0,
+        "breath_px": [
+          0.0,
+          0.0
+        ],
+        "scale_breath": [
+          0.0,
+          0.0
+        ],
+        "active_surfaces": [
+          14
         ]
       }
     ]

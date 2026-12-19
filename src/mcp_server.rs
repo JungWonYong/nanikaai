@@ -771,6 +771,99 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_agent_mission",
+            "description": "Drive NanikaAi's AI Secretary Chalkboard window and Engineer Mode (yellow hard hat + chalk + clipboard): run 1-click Secretary playbooks (morning_prep, clipboard_triage, knowledge_audit, daily_wrapup), track custom multi-step progress on the Chalkboard, or request/resolve Sentinel write approvals.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "status",
+                            "preset",
+                            "start",
+                            "update_step",
+                            "request_approval",
+                            "approve",
+                            "approve_always",
+                            "reject",
+                            "cancel",
+                            "clear_policy",
+                            "open_board",
+                            "close_board",
+                            "toggle_board",
+                            "engineer_mode"
+                        ],
+                        "description": "Secretary/Chalkboard action to perform (default: 'status')."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["morning_prep", "clipboard_triage", "knowledge_audit", "daily_wrapup"],
+                        "description": "Built-in offline Secretary playbook when action='preset'."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Mission title when action='start'."
+                    },
+                    "steps": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Ordered step labels when action='start'."
+                    },
+                    "step_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based step ID for update_step or request_approval."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "running", "waiting_approval", "done", "skipped", "failed"],
+                        "description": "Target step status for update_step."
+                    },
+                    "result": {
+                        "type": "string",
+                        "description": "Concise step outcome note (secrets are auto-redacted)."
+                    },
+                    "action_key": {
+                        "type": "string",
+                        "description": "Approval category key (e.g., diary_sync, quick_capture)."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "User-facing approval prompt summary for request_approval."
+                    },
+                    "permission": {
+                        "type": "string",
+                        "enum": ["read_only", "write_local", "external_call"],
+                        "description": "Permission tier for the step."
+                    },
+                    "clipboard_text": {
+                        "type": "string",
+                        "description": "Optional text payload for clipboard_triage preset."
+                    },
+                    "allow_always": {
+                        "type": "boolean",
+                        "description": "Persist always-allow policy when action='approve'."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, speaks a concise Engineer Mode summary in the balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -851,13 +944,19 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
         json!({
             "uri": "nanikaai://commands",
             "name": "Offline Slash Command Catalog",
-            "description": "Full catalog of 14 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings, /wellness) with aliases and usage.",
+            "description": "Full catalog of 15 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings, /wellness, /do) with aliases and usage.",
             "mimeType": "application/json"
         }),
         json!({
             "uri": "nanikaai://wellness",
             "name": "20-20-20 Micro-Wellness Stats",
             "description": "Daily eye-rest, hydration, and stretch counts, wellness streak days, and automatic reminder status.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://agent/missions",
+            "name": "AI Secretary Chalkboard & Audit Log",
+            "description": "Current AI Secretary Chalkboard mission steps, pending approval gate, Engineer Mode auto-state, always-allowed policy, and secret-masked audit log.",
             "mimeType": "application/json"
         }),
     ]
@@ -1760,6 +1859,63 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_agent_mission" => {
+            let steps = args
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let req = crate::sstp_server::AgentActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                preset: args.get("preset").and_then(Value::as_str).map(String::from),
+                title: args.get("title").and_then(Value::as_str).map(String::from),
+                steps,
+                step_id: args
+                    .get("step_id")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+                status: args.get("status").and_then(Value::as_str).map(String::from),
+                result: args.get("result").and_then(Value::as_str).map(String::from),
+                action_key: args
+                    .get("action_key")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                summary: args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                permission: args
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                clipboard_text: args
+                    .get("clipboard_text")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                allow_always: args
+                    .get("allow_always")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_agent_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -1810,6 +1966,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://bond" => backend.get_bond(),
         "nanikaai://commands" => backend.get_commands(),
         "nanikaai://wellness" => backend.get_wellness(),
+        "nanikaai://agent/missions" => backend.get_agent(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);
