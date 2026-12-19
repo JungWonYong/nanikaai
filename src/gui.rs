@@ -13425,6 +13425,163 @@ impl AppRuntime {
             }
             check_sla("折りたたみメニュー・設定パネル操作", t_settings)?;
 
+            // Phase E-Agent: Interactive AI Secretary Chalkboard & Engineer Mode Functional Test
+            let t_agent = Instant::now();
+            let cb_id = self
+                .chalkboard
+                .as_ref()
+                .ok_or("칠판 창 없음")?
+                .ws
+                .window
+                .id();
+            let _ = crate::agent_secretary::clear_always_allowed_policy(None);
+            let _ = crate::agent_secretary::cancel_active_mission(crate::i18n::UiLang::Ko);
+
+            // 1) Open Chalkboard via menu -> auto-activates Engineer Mode (20/14) & renders rich bitmap
+            self.execute_menu_command(event_loop, MenuCommand::ToggleChalkboard);
+            let (cb_vis, cb_opaque, p0_pt) = {
+                let cw = self.chalkboard.as_ref().ok_or("칠판 창 없음")?;
+                let opq = cw
+                    .last_render_bmp
+                    .data
+                    .chunks_exact(4)
+                    .filter(|p| p[3] > 200)
+                    .count();
+                let (_, r0) = cw.last_hit_map.presets[0];
+                (
+                    cw.visible,
+                    opq,
+                    ((r0.x + r0.w * 0.5) as f64, (r0.y + r0.h * 0.5) as f64),
+                )
+            };
+            if !cb_vis || cb_opaque < 200_000 {
+                return Err(format!(
+                    "칠판 열기 실패: visible={cb_vis}, opaque={cb_opaque}"
+                ));
+            }
+            if self.sakura.as_ref().map(|s| s.surface_id)
+                != Some(crate::agent_secretary::ENGINEER_SAKURA_SURFACE)
+                || self.kero.as_ref().map(|k| k.surface_id)
+                    != Some(crate::agent_secretary::ENGINEER_UNYU_SURFACE)
+            {
+                return Err("칠판 열기 시 엔지니어 모드(20/14) 자동 전환 실패".to_string());
+            }
+
+            // 2) Real mouse click on Preset #0 (MorningPrep) -> pauses at WaitingApproval
+            self.handle_pointer_move(cb_id, p0_pt);
+            self.handle_mouse_button(event_loop, cb_id, MouseButton::Left, ElementState::Pressed);
+            self.handle_mouse_button(event_loop, cb_id, MouseButton::Left, ElementState::Released);
+            let snap_wait = crate::agent_secretary::current_agent_snapshot();
+            if snap_wait.mission.status != crate::agent_secretary::MissionStatus::WaitingApproval
+                || snap_wait.mission.pending_approval.is_none()
+            {
+                return Err(format!(
+                    "아침 정리 프리셋 클릭 후 승인 대기 미진입: {:?}",
+                    snap_wait.mission.status
+                ));
+            }
+
+            // 3) Real mouse click on inline [✓ 허용] -> completes mission
+            let approve_pt = {
+                let cw = self.chalkboard.as_ref().ok_or("칠판 창 없음")?;
+                let r = cw
+                    .last_hit_map
+                    .approve_once
+                    .ok_or("칠판 인라인 허용 버튼 히트맵 없음")?;
+                ((r.x + r.w * 0.5) as f64, (r.y + r.h * 0.5) as f64)
+            };
+            self.handle_pointer_move(cb_id, approve_pt);
+            self.handle_mouse_button(event_loop, cb_id, MouseButton::Left, ElementState::Pressed);
+            self.handle_mouse_button(event_loop, cb_id, MouseButton::Left, ElementState::Released);
+            let snap_done = crate::agent_secretary::current_agent_snapshot();
+            if snap_done.mission.status != crate::agent_secretary::MissionStatus::Completed {
+                return Err(format!(
+                    "칠판 인라인 허용 클릭 후 완료 미전환: {:?}",
+                    snap_done.mission.status
+                ));
+            }
+
+            // 4) Real mouse click on Preset #3 (DailyWrapup) -> inline [✗ 거절] -> Cancelled
+            let p3_pt = {
+                let cw = self.chalkboard.as_ref().ok_or("칠판 창 없음")?;
+                let (_, r3) = cw.last_hit_map.presets[3];
+                ((r3.x + r3.w * 0.5) as f64, (r3.y + r3.h * 0.5) as f64)
+            };
+            self.handle_pointer_move(cb_id, p3_pt);
+            self.handle_mouse_button(event_loop, cb_id, MouseButton::Left, ElementState::Pressed);
+            self.handle_mouse_button(event_loop, cb_id, MouseButton::Left, ElementState::Released);
+            let reject_pt = {
+                let cw = self.chalkboard.as_ref().ok_or("칠판 창 없음")?;
+                let r = cw
+                    .last_hit_map
+                    .reject
+                    .ok_or("칠판 인라인 거절 버튼 히트맵 없음")?;
+                ((r.x + r.w * 0.5) as f64, (r.y + r.h * 0.5) as f64)
+            };
+            self.handle_pointer_move(cb_id, reject_pt);
+            self.handle_mouse_button(event_loop, cb_id, MouseButton::Left, ElementState::Pressed);
+            self.handle_mouse_button(event_loop, cb_id, MouseButton::Left, ElementState::Released);
+            let snap_rej = crate::agent_secretary::current_agent_snapshot();
+            if snap_rej.mission.pending_approval.is_some()
+                || !snap_rej
+                    .mission
+                    .steps
+                    .iter()
+                    .any(|s| s.status == crate::agent_secretary::StepStatus::Skipped)
+            {
+                return Err(format!(
+                    "칠판 인라인 거절 클릭 후 단계 건너뜀 미반영: {:?}",
+                    snap_rej.mission.status
+                ));
+            }
+
+            // 5) Real mouse click on [×] Close button -> closes Chalkboard & reverts pose to (0, 10)
+            let close_pt = {
+                let cw = self.chalkboard.as_ref().ok_or("칠판 창 없음")?;
+                let r = cw.last_hit_map.close;
+                ((r.x + r.w * 0.5) as f64, (r.y + r.h * 0.5) as f64)
+            };
+            self.handle_pointer_move(cb_id, close_pt);
+            self.handle_mouse_button(event_loop, cb_id, MouseButton::Left, ElementState::Pressed);
+            self.handle_mouse_button(event_loop, cb_id, MouseButton::Left, ElementState::Released);
+            if self.chalkboard.as_ref().is_some_and(|c| c.visible) {
+                return Err("칠판 [×] 버튼 클릭으로 닫히지 않았습니다".to_string());
+            }
+            if self.sakura.as_ref().map(|s| s.surface_id) != Some(0)
+                || self.kero.as_ref().map(|k| k.surface_id) != Some(10)
+            {
+                return Err("칠판 닫기 후 기본 스킨(0/10) 자동 복귀 실패".to_string());
+            }
+
+            // 6) Manual Engineer Mode toggle ON -> (20, 14) -> OFF -> (0, 10)
+            self.execute_menu_command(event_loop, MenuCommand::ToggleEngineerMode);
+            if self.sakura.as_ref().map(|s| s.surface_id)
+                != Some(crate::agent_secretary::ENGINEER_SAKURA_SURFACE)
+                || self.kero.as_ref().map(|k| k.surface_id)
+                    != Some(crate::agent_secretary::ENGINEER_UNYU_SURFACE)
+            {
+                return Err("수동 엔지니어 모드 ON 전환 실패".to_string());
+            }
+            self.execute_menu_command(event_loop, MenuCommand::ToggleEngineerMode);
+            if self.sakura.as_ref().map(|s| s.surface_id) != Some(0)
+                || self.kero.as_ref().map(|k| k.surface_id) != Some(10)
+            {
+                return Err("수동 엔지니어 모드 OFF 복귀 실패".to_string());
+            }
+
+            // 7) Slash /do live execution: /do morning_prep opens board -> /do cancel -> /do close
+            if !self.try_execute_slash_command("/do morning_prep")
+                || !self.chalkboard.as_ref().is_some_and(|c| c.visible)
+            {
+                return Err("/do morning_prep 실행 시 칠판 자동 열기 실패".to_string());
+            }
+            let _ = self.try_execute_slash_command("/do cancel");
+            let _ = self.try_execute_slash_command("/do close");
+            if self.chalkboard.as_ref().is_some_and(|c| c.visible) {
+                return Err("/do close 실행 후 칠판 닫기 실패".to_string());
+            }
+            check_sla("AI 비서 칠판·엔지니어 모드 실동작 UI 조작", t_agent)?;
+
             self.execute_menu_command(event_loop, MenuCommand::ResetPositions);
             self.execute_menu_command(event_loop, MenuCommand::ResetDefaultSkin);
             let ui_ops_ms = check_sla("GUI全操作スイート合計", ui_t0)?;
@@ -13451,6 +13608,67 @@ impl AppRuntime {
             if !s_resp.status().is_success() {
                 return Err(format!("HTTP speak 상태 오류: {}", s_resp.status()));
             }
+
+            // Live HTTP /api/agent + secret redaction + approval + MCP nanikaai_agent_mission test
+            let agent_get: Value = client
+                .get(format!("http://127.0.0.1:{}/api/agent", srv.http_port))
+                .send()
+                .map_err(|e| format!("HTTP GET /api/agent 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("HTTP GET /api/agent JSON 오류: {e}"))?;
+            if agent_get["ok"] != true || agent_get["presets"].as_array().map(|a| a.len()) != Some(4) {
+                return Err(format!("GET /api/agent 응답 이상: {agent_get}"));
+            }
+            let syn_secret = format!("{}LiveSmokeSecret1234567890", ["sk", "-"].concat());
+            let agent_triage: Value = client
+                .post(format!("http://127.0.0.1:{}/api/agent", srv.http_port))
+                .json(&json!({
+                    "action": "preset",
+                    "preset": "clipboard_triage",
+                    "clipboard_text": format!("- 실동작 기능 테스트 점검\n- key={syn_secret}\n- 결과 보고"),
+                    "lang": "ko"
+                }))
+                .send()
+                .map_err(|e| format!("POST /api/agent triage 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("POST /api/agent triage JSON 오류: {e}"))?;
+            if agent_triage["ok"] != true
+                || agent_triage["mission"]["status"] != "waiting_approval"
+                || agent_triage.to_string().contains(&syn_secret)
+            {
+                return Err("POST /api/agent clipboard_triage 승인대기/시크릿 마스킹 검증 실패".to_string());
+            }
+            let agent_ok: Value = client
+                .post(format!("http://127.0.0.1:{}/api/agent", srv.http_port))
+                .json(&json!({ "action": "approve", "lang": "ko" }))
+                .send()
+                .map_err(|e| format!("POST /api/agent approve 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("POST /api/agent approve JSON 오류: {e}"))?;
+            if agent_ok["ok"] != true || agent_ok["mission"]["status"] != "completed" {
+                return Err(format!("POST /api/agent approve 완료 전환 실패: {agent_ok}"));
+            }
+            let mcp_agent: Value = client
+                .post(format!("http://127.0.0.1:{}/mcp", srv.http_port))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9901,
+                    "method": "resources/read",
+                    "params": { "uri": "nanikaai://agent/missions" }
+                }))
+                .send()
+                .map_err(|e| format!("MCP nanikaai://agent/missions 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("MCP JSON 오류: {e}"))?;
+            if !mcp_agent["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("clipboard_triage")
+            {
+                return Err("MCP nanikaai://agent/missions 최신 미션 조회 실패".to_string());
+            }
+            let _ = crate::agent_secretary::cancel_active_mission(crate::i18n::UiLang::Ko);
+            let _ = crate::agent_secretary::clear_always_allowed_policy(None);
 
             // TCP SSTP/1.4 test
             use std::io::{Read, Write};

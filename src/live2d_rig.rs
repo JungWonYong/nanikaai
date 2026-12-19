@@ -563,8 +563,17 @@ fn load_character_rig_inner(
             None
         };
 
+        let init_sid = if scope == Scope::Kero { 10 } else { 0 };
         let mut uniform = PartGpuUniform::identity(cw as f32, ch as f32);
-        uniform.meta[1] = p.opacity.clamp(0.0, 1.0);
+        let init_visible = (p.active_surfaces.is_empty()
+            || p.active_surfaces.contains(&init_sid))
+            && !p.hide_on_surfaces.contains(&init_sid);
+        uniform.meta[0] = if init_visible { 1.0 } else { 0.0 };
+        uniform.meta[1] = if init_visible {
+            p.opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         layers.push(LoadedPartLayer {
             spec: p,
             parent_idx: parent_indices[idx],
@@ -595,7 +604,7 @@ fn load_character_rig_inner(
         uv_rig: spec.uv_rig,
         surface_overrides,
         parts: layers,
-        active_surface_id: 0,
+        active_surface_id: if scope == Scope::Kero { 10 } else { 0 },
         scratch_locals: vec![Mat2D::identity(); n_layers],
         scratch_bend_meta: vec![(1.0, 100.0, 0.0); n_layers],
         scratch_worlds: vec![Mat2D::identity(); n_layers],
