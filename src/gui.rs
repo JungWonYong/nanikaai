@@ -1142,13 +1142,6 @@ impl WindowSurface {
         self.tex_size = (0, 0);
     }
 
-    /// Shrink hidden utility-window swapchain back to a minimal 16x16 surface so Metal/DX/Vulkan
-    /// immediately reclaims unused Retina backbuffers while the window is hidden.
-    fn shrink_surface_minimal(&mut self, gpu: &GpuContext) {
-        self.release_transient_gpu_texture();
-        self.resize(gpu, PhysicalSize::new(16, 16));
-    }
-
     fn ensure_offscreen_target(&mut self, gpu: &GpuContext, w: u32, h: u32) {
         let tw = w.max(1);
         let th = h.max(1);
@@ -3160,6 +3153,10 @@ impl CommunicateWindowState {
         gpu: &GpuContext,
         ui_lang: crate::i18n::UiLang,
     ) {
+        let _ = self
+            .ws
+            .window
+            .request_inner_size(LogicalSize::new(self.win_size.0, self.win_size.1));
         let scale = self.ws.window.scale_factor().clamp(1.0, 3.0) as f32;
         let phase_s = self.anim_start.elapsed().as_secs_f32();
         let canvas = self.render_bitmap(text_renderer, scale, phase_s, ui_lang);
@@ -3494,6 +3491,10 @@ struct SettingsWindowState {
 
 impl SettingsWindowState {
     fn redraw(&mut self, data: &SettingsPanelData, text_renderer: &mut TextRenderer, gpu: &GpuContext) {
+        let _ = self
+            .ws
+            .window
+            .request_inner_size(LogicalSize::new(self.win_size.0, self.win_size.1));
         let scale = self.ws.window.scale_factor().clamp(1.0, 3.0) as f32;
         self.model
             .render_into(&mut self.last_render_bmp, data, text_renderer, scale);
@@ -6134,11 +6135,7 @@ impl AppRuntime {
                 sw.ws.window.set_visible(false);
                 sw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
                 sw.model.release_scratch();
-                if let Some(ref gpu) = self.gpu {
-                    sw.ws.shrink_surface_minimal(gpu);
-                } else {
-                    sw.ws.release_transient_gpu_texture();
-                }
+                sw.ws.release_transient_gpu_texture();
             }
         }
     }
@@ -6191,11 +6188,7 @@ impl AppRuntime {
                 dw.resizing_corner = false;
                 dw.ws.window.set_visible(false);
                 dw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
-                if let Some(ref gpu) = self.gpu {
-                    dw.ws.shrink_surface_minimal(gpu);
-                } else {
-                    dw.ws.release_transient_gpu_texture();
-                }
+                dw.ws.release_transient_gpu_texture();
             }
         }
     }
@@ -6253,11 +6246,7 @@ impl AppRuntime {
                 cw.resizing_corner = false;
                 cw.ws.window.set_visible(false);
                 cw.last_render_bmp = RgbaBitmap::new_transparent(1, 1);
-                if let Some(ref gpu) = self.gpu {
-                    cw.ws.shrink_surface_minimal(gpu);
-                } else {
-                    cw.ws.release_transient_gpu_texture();
-                }
+                cw.ws.release_transient_gpu_texture();
             }
         }
         self.sync_character_pose();
@@ -13419,6 +13408,28 @@ impl AppRuntime {
                 if !sw.visible {
                     return Err("OpenSettings 後に設定パネルが表示されませんでした".to_string());
                 }
+                let os_sz = sw.ws.window.inner_size();
+                let sc = sw.ws.window.scale_factor().max(1.0);
+                let os_lw = (os_sz.width as f64 / sc).round() as u32;
+                let os_lh = (os_sz.height as f64 / sc).round() as u32;
+                if os_lw + 16 < SETTINGS_LOGICAL_W || os_lh + 16 < SETTINGS_LOGICAL_H {
+                    return Err(format!(
+                        "設定パネル OS ウィンドウ実サイズ異常: {}x{}pt (expected {}x{}pt)",
+                        os_lw, os_lh, SETTINGS_LOGICAL_W, SETTINGS_LOGICAL_H
+                    ));
+                }
+                if let Some(ref cw) = self.communicate {
+                    let c_sz = cw.ws.window.inner_size();
+                    let c_sc = cw.ws.window.scale_factor().max(1.0);
+                    let c_lw = (c_sz.width as f64 / c_sc).round() as u32;
+                    let c_lh = (c_sz.height as f64 / c_sc).round() as u32;
+                    if c_lw < 360 || c_lh < 70 {
+                        return Err(format!(
+                            "入力バー OS ウィンドウ実サイズ異常: {}x{}pt",
+                            c_lw, c_lh
+                        ));
+                    }
+                }
                 if sw.last_render_bmp.count_opaque_pixels() <= 50_000 {
                     return Err(format!(
                         "設定パネル描画ピクセル不足: {}",
@@ -14092,13 +14103,13 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
         });
         let sak_bal_ws = make_ws("NanikaAi Balloon Sakura", 260, 108, cfg.always_on_top, false, false);
         let kero_bal_ws = make_ws("NanikaAi Balloon Kero", 240, 96, cfg.always_on_top, false, false);
-        let comm_ws = make_ws("NanikaAi Communicate", 16, 16, true, true, false);
-        let menu_ws = make_ws("NanikaAi Menu", 16, 16, true, true, false);
+        let comm_ws = make_ws("NanikaAi Communicate", 452, 92, true, true, false);
+        let menu_ws = make_ws("NanikaAi Menu", 304, 420, true, true, false);
         let settings_ws = Self::create_borderless_window_opts(
             event_loop,
             "NanikaAi Settings",
-            16,
-            16,
+            SETTINGS_LOGICAL_W,
+            SETTINGS_LOGICAL_H,
             true,
             true,
             false,
@@ -14118,8 +14129,8 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
         let diary_ws = Self::create_borderless_window_opts(
             event_loop,
             "NanikaAi Task Diary",
-            16,
-            16,
+            init_diary_w,
+            init_diary_h,
             true,
             true,
             false,
@@ -14137,8 +14148,8 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
         let chalkboard_ws = Self::create_borderless_window_opts(
             event_loop,
             "NanikaAi Secretary Chalkboard",
-            16,
-            16,
+            crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+            crate::agent_secretary::CHALKBOARD_LOGICAL_H,
             true,
             true,
             false,
