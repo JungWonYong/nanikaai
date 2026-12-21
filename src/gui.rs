@@ -3267,6 +3267,7 @@ enum MenuCommand {
     ToggleDiary,
     ToggleChalkboard,
     ShowRoutinesHub,
+    ShowOrganizerHub,
     ToggleEngineerMode,
     ResetPositions,
     ClearHistory,
@@ -3542,7 +3543,8 @@ impl DiaryWindowState {
         let md_copied = self
             .md_copied_until
             .is_some_and(|until| Instant::now() < until);
-        let canvas = crate::task_diary::render_diary_canvas_with_state(
+        crate::task_diary::render_diary_into(
+            &mut self.last_render_bmp,
             diary,
             text_renderer,
             lw,
@@ -3553,10 +3555,12 @@ impl DiaryWindowState {
             hist_total,
             md_copied,
         );
-        let phys = PhysicalSize::new(canvas.width.max(1), canvas.height.max(1));
+        let phys = PhysicalSize::new(
+            self.last_render_bmp.width.max(1),
+            self.last_render_bmp.height.max(1),
+        );
         self.ws.resize(gpu, phys);
-        self.ws.upload_rgba(gpu, &canvas);
-        self.last_render_bmp = canvas;
+        self.ws.upload_rgba(gpu, &self.last_render_bmp);
         self.ws.window.request_redraw();
     }
 }
@@ -5118,6 +5122,50 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_organizer(&self) -> Value {
+        crate::folder_organizer::organizer_status_json(&self.config_store.config_dir)
+    }
+
+    fn on_organizer_action(
+        &self,
+        req: crate::sstp_server::OrganizeActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let act = req.action.trim().to_ascii_lowercase();
+        let speak = req.speak;
+        let (val, script_opt) = crate::sstp_server::execute_organizer_action_with_dir(
+            &self.config_store.config_dir,
+            lang,
+            req,
+        )?;
+        if act == "dry_run" {
+            let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                open: true,
+                close: false,
+                toggle_board: false,
+                toggle_engineer: None,
+            });
+        } else if matches!(act.as_str(), "apply" | "undo" | "cancel_plan") {
+            let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                open: false,
+                close: false,
+                toggle_board: false,
+                toggle_engineer: None,
+            });
+        }
+        if speak || matches!(act.as_str(), "dry_run" | "apply" | "undo" | "hub") {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6313,6 +6361,91 @@ impl AppRuntime {
         }
     }
 
+    fn show_organizer_hub_in_balloon(&mut self) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let script = crate::folder_organizer::build_organizer_hub_script(
+            &self.config_store.config_dir,
+            self.effective_ui_lang(),
+        );
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn run_organizer_dry_run_gui(
+        &mut self,
+        raw_path: &str,
+        mode: crate::folder_organizer::OrganizeMode,
+    ) {
+        let lang = self.effective_ui_lang();
+        match crate::folder_organizer::resolve_user_target_dir(raw_path).and_then(|dir| {
+            crate::folder_organizer::stage_dry_run_on_chalkboard(&dir, mode, lang)
+        }) {
+            Ok((_, script)) => {
+                self.open_chalkboard_window();
+                self.sync_character_pose();
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+            }
+            Err(err) => {
+                let safe = crate::morning_briefing::escape_sakura_plain(&err);
+                let msg = format!("\\0\\s[0]⚠ {safe}\\e");
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+            }
+        }
+    }
+
+    fn apply_organizer_plan_gui(&mut self) {
+        let lang = self.effective_ui_lang();
+        match crate::folder_organizer::apply_staged_plan(&self.config_store.config_dir, None, lang) {
+            Ok((_, script)) => {
+                let _ = crate::agent_secretary::resolve_pending_approval(
+                    true,
+                    false,
+                    Some(&self.config_store.config_dir),
+                    lang,
+                );
+                self.redraw_chalkboard_window();
+                self.sync_character_pose();
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+            }
+            Err(err) => {
+                let safe = crate::morning_briefing::escape_sakura_plain(&err);
+                let msg = format!("\\0\\s[0]⚠ {safe}\\e");
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+            }
+        }
+    }
+
+    fn undo_organizer_latest_gui(&mut self) {
+        let lang = self.effective_ui_lang();
+        match crate::folder_organizer::undo_batch(&self.config_store.config_dir, None, lang) {
+            Ok((_, script)) => {
+                self.redraw_chalkboard_window();
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+            }
+            Err(err) => {
+                let safe = crate::morning_briefing::escape_sakura_plain(&err);
+                let msg = format!("\\0\\s[0]⚠ {safe}\\e");
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+            }
+        }
+    }
+
     fn resolve_agent_approval_gui(&mut self, decision: &str) {
         let lang = self.effective_ui_lang();
         let (approved, allow_always) = match decision {
@@ -6320,6 +6453,27 @@ impl AppRuntime {
             "approve_once" => (true, false),
             _ => (false, false),
         };
+        let is_folder_org = crate::agent_secretary::current_agent_snapshot()
+            .mission
+            .pending_approval
+            .as_ref()
+            .is_some_and(|p| p.action_key == "folder_organize");
+        if is_folder_org {
+            if approved {
+                self.apply_organizer_plan_gui();
+            } else {
+                crate::folder_organizer::clear_staged_plan();
+                let _ = crate::agent_secretary::resolve_pending_approval(
+                    false,
+                    false,
+                    Some(&self.config_store.config_dir),
+                    lang,
+                );
+                self.redraw_chalkboard_window();
+                self.sync_character_pose();
+            }
+            return;
+        }
         match crate::agent_secretary::resolve_pending_approval(
             approved,
             allow_always,
@@ -7552,6 +7706,30 @@ impl AppRuntime {
                     _ => self.show_routines_hub_in_balloon(),
                 }
             }
+            "organize" => {
+                let mut parts = parsed.args.split_whitespace();
+                let first = parts.next().unwrap_or("").trim();
+                let low = first.to_ascii_lowercase();
+                if first.is_empty() || matches!(low.as_str(), "hub" | "menu" | "history" | "status")
+                {
+                    self.show_organizer_hub_in_balloon();
+                } else if matches!(low.as_str(), "apply" | "confirm" | "approve" | "실행" | "承認") {
+                    self.apply_organizer_plan_gui();
+                } else if matches!(low.as_str(), "undo" | "rollback" | "원복" | "元に戻す") {
+                    self.undo_organizer_latest_gui();
+                } else if matches!(low.as_str(), "cancel" | "취소" | "中止") {
+                    crate::folder_organizer::clear_staged_plan();
+                    let _ = crate::agent_secretary::cancel_active_mission(lang);
+                    self.redraw_chalkboard_window();
+                    self.sync_character_pose();
+                } else {
+                    let mode = parts
+                        .next()
+                        .and_then(crate::folder_organizer::OrganizeMode::parse)
+                        .unwrap_or(crate::folder_organizer::OrganizeMode::Category);
+                    self.run_organizer_dry_run_gui(first, mode);
+                }
+            }
             _ => self.show_slash_palette_in_balloon(),
         }
         true
@@ -8623,6 +8801,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowRoutinesHub,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_organizer.to_string(),
+                cmd: MenuCommand::ShowOrganizerHub,
+            });
+            rows.push(MenuRow {
                 label: format!(
                     "  {}{}",
                     if self.is_engineer_mode_active() { "✓ " } else { "" },
@@ -9113,6 +9295,11 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_routines.trim(),
             MenuCommand::ShowRoutinesHub,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_organizer.trim(),
+            MenuCommand::ShowOrganizerHub,
         );
         add_item(
             &view_sub,
@@ -10116,6 +10303,9 @@ impl AppRuntime {
             }
             MenuCommand::ShowRoutinesHub => {
                 self.show_routines_hub_in_balloon();
+            }
+            MenuCommand::ShowOrganizerHub => {
+                self.show_organizer_hub_in_balloon();
             }
             MenuCommand::ToggleEngineerMode => {
                 self.engineer_mode_manual = !self.engineer_mode_manual;
@@ -11520,6 +11710,48 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.run_routine_gui(rid);
+                        } else if cid == "__org_hub__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_organizer_hub_in_balloon();
+                        } else if cid == "__org_dry_downloads_category__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.run_organizer_dry_run_gui(
+                                "downloads",
+                                crate::folder_organizer::OrganizeMode::Category,
+                            );
+                        } else if cid == "__org_dry_downloads_date__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.run_organizer_dry_run_gui(
+                                "downloads",
+                                crate::folder_organizer::OrganizeMode::DateMonth,
+                            );
+                        } else if cid == "__org_dry_desktop_category__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.run_organizer_dry_run_gui(
+                                "desktop",
+                                crate::folder_organizer::OrganizeMode::Category,
+                            );
+                        } else if cid == "__org_apply__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.apply_organizer_plan_gui();
+                        } else if cid == "__org_cancel__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            crate::folder_organizer::clear_staged_plan();
+                            let _ = crate::agent_secretary::cancel_active_mission(
+                                self.effective_ui_lang(),
+                            );
+                            self.redraw_chalkboard_window();
+                            self.sync_character_pose();
+                        } else if cid == "__org_undo_latest__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.undo_organizer_latest_gui();
                         } else if let Some(cmd_name) = cid
                             .strip_prefix("__slash_cmd_")
                             .and_then(|s| s.strip_suffix("__"))
@@ -12900,6 +13132,14 @@ impl AppRuntime {
                     m.max_visible_rows = 24;
                     let (_, tools_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
                     let _ = tools_bmp.save_png(&proof_dir.join("proof-menu-tools-ko.png"));
+                    m.scroll_row = m.rows.len().saturating_sub(m.max_visible_rows);
+                    m.hovered_idx = m
+                        .rows
+                        .iter()
+                        .position(|r| matches!(r.cmd, MenuCommand::ShowOrganizerHub));
+                    let (_, tools_org_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
+                    let _ = tools_org_bmp
+                        .save_png(&proof_dir.join("proof-menu-tools-organizer-ko.png"));
                 }
                 self.expanded_menu_section = prev_sec;
 
@@ -13034,6 +13274,19 @@ impl AppRuntime {
                     let _ = sb
                         .last_render_bmp
                         .save_png(&proof_dir.join("proof-routines-hub-ko.png"));
+                }
+
+                let org_hub_script = crate::folder_organizer::build_organizer_hub_script(
+                    &self.config_store.config_dir,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&org_hub_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-organizer-hub-ko.png"));
                 }
 
                 if let Some(ref gpu) = self.gpu {

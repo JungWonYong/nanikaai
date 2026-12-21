@@ -601,34 +601,54 @@ pub fn clear_diary() -> TaskDiary {
 // Illustrated Open-Book Paper Diary Renderer (100% Safe Rust, HiDPI RGBA)
 // ---------------------------------------------------------------------------
 
-fn blend_px(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, c: [u8; 4]) {
-    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 || c[3] == 0 {
-        return;
-    }
-    let idx = ((y as u32 * w + x as u32) * 4) as usize;
-    let sa = c[3] as f32 / 255.0;
-    let da = buf[idx + 3] as f32 / 255.0;
-    let out_a = sa + da * (1.0 - sa);
-    if out_a <= 0.0001 {
-        return;
-    }
-    for ch in 0..3 {
-        let sc = c[ch] as f32 / 255.0;
-        let dc = buf[idx + ch] as f32 / 255.0;
-        let oc = (sc * sa + dc * da * (1.0 - sa)) / out_a;
-        buf[idx + ch] = (oc * 255.0).round().clamp(0.0, 255.0) as u8;
-    }
-    buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-}
-
 fn fill_rect(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, rw: i32, rh: i32, c: [u8; 4]) {
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + rw).min(w as i32);
-    let y1 = (y + rh).min(h as i32);
+    if rw <= 0 || rh <= 0 || c[3] == 0 {
+        return;
+    }
+    let x0 = x.max(0) as u32;
+    let y0 = y.max(0) as u32;
+    let x1 = (x + rw).min(w as i32).max(0) as u32;
+    let y1 = (y + rh).min(h as i32).max(0) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let row_stride = (w as usize) * 4;
+    if c[3] == 255 {
+        for py in y0..y1 {
+            let s = (py as usize) * row_stride + (x0 as usize) * 4;
+            let e = (py as usize) * row_stride + (x1 as usize) * 4;
+            if e > buf.len() {
+                break;
+            }
+            for pix in buf[s..e].chunks_exact_mut(4) {
+                pix.copy_from_slice(&c);
+            }
+        }
+        return;
+    }
+    let sa = c[3] as u32;
+    let inv = 255 - sa;
+    let sr = c[0] as u32 * sa;
+    let sg = c[1] as u32 * sa;
+    let sb = c[2] as u32 * sa;
     for py in y0..y1 {
-        for px in x0..x1 {
-            blend_px(buf, w, h, px, py, c);
+        let s = (py as usize) * row_stride + (x0 as usize) * 4;
+        let e = (py as usize) * row_stride + (x1 as usize) * 4;
+        if e > buf.len() {
+            break;
+        }
+        for pix in buf[s..e].chunks_exact_mut(4) {
+            let da = pix[3] as u32;
+            let da_inv = (da * inv + 127) / 255;
+            let out_a = sa + da_inv;
+            if out_a == 0 {
+                continue;
+            }
+            let half = out_a / 2;
+            pix[0] = ((sr + pix[0] as u32 * da_inv + half) / out_a).min(255) as u8;
+            pix[1] = ((sg + pix[1] as u32 * da_inv + half) / out_a).min(255) as u8;
+            pix[2] = ((sb + pix[2] as u32 * da_inv + half) / out_a).min(255) as u8;
+            pix[3] = out_a.min(255) as u8;
         }
     }
 }
@@ -644,37 +664,28 @@ fn fill_rounded_rect(
     radius: i32,
     c: [u8; 4],
 ) {
+    if rw <= 0 || rh <= 0 || c[3] == 0 {
+        return;
+    }
     let r = radius.min(rw / 2).min(rh / 2).max(0);
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + rw).min(w as i32);
-    let y1 = (y + rh).min(h as i32);
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let lx = px - x;
-            let ly = py - y;
-            let inside = if lx < r && ly < r {
-                let dx = r - lx;
-                let dy = r - ly;
-                dx * dx + dy * dy <= r * r
-            } else if lx >= rw - r && ly < r {
-                let dx = lx - (rw - r - 1);
-                let dy = r - ly;
-                dx * dx + dy * dy <= r * r
-            } else if lx < r && ly >= rh - r {
-                let dx = r - lx;
-                let dy = ly - (rh - r - 1);
-                dx * dx + dy * dy <= r * r
-            } else if lx >= rw - r && ly >= rh - r {
-                let dx = lx - (rw - r - 1);
-                let dy = ly - (rh - r - 1);
-                dx * dx + dy * dy <= r * r
-            } else {
-                true
-            };
-            if inside {
-                blend_px(buf, w, h, px, py, c);
-            }
+    if r == 0 {
+        fill_rect(buf, w, h, x, y, rw, rh, c);
+        return;
+    }
+    let mid_h = rh - 2 * r;
+    if mid_h > 0 {
+        fill_rect(buf, w, h, x, y + r, rw, mid_h, c);
+    }
+    let r2 = (r as i64) * (r as i64);
+    for dy_i in 0..r {
+        let dy = (r - dy_i) as i64;
+        let rem = (r2 - dy * dy).max(0) as f64;
+        let dx = (rem.sqrt().floor() as i32).min(r);
+        let inset = (r - dx).max(0);
+        let span_w = rw - 2 * inset;
+        if span_w > 0 {
+            fill_rect(buf, w, h, x + inset, y + dy_i, span_w, 1, c);
+            fill_rect(buf, w, h, x + inset, y + rh - 1 - dy_i, span_w, 1, c);
         }
     }
 }
@@ -814,6 +825,41 @@ pub fn render_diary_canvas_with_state(
     hist_total: usize,
     md_copied: bool,
 ) -> RgbaBitmap {
+    let mut canvas = RgbaBitmap {
+        width: 0,
+        height: 0,
+        data: Vec::new(),
+    };
+    render_diary_into(
+        &mut canvas,
+        diary,
+        text_renderer,
+        logical_w,
+        logical_h,
+        scale,
+        lang,
+        hist_pos,
+        hist_total,
+        md_copied,
+    );
+    canvas
+}
+
+/// Render the two-page open paper diary directly into a reusable `RgbaBitmap` buffer
+/// (zero per-redraw MB-scale heap reallocations).
+#[allow(clippy::too_many_arguments)]
+pub fn render_diary_into(
+    out_canvas: &mut RgbaBitmap,
+    diary: &TaskDiary,
+    text_renderer: &mut TextRenderer,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    lang: UiLang,
+    hist_pos: usize,
+    hist_total: usize,
+    md_copied: bool,
+) {
     let (lw_u, lh_u) = clamp_diary_size(logical_w, logical_h);
     let m = diary_layout_metrics(lw_u, lh_u);
     let lw = m.lw;
@@ -822,7 +868,8 @@ pub fn render_diary_canvas_with_state(
     let sc = |v: f32| -> i32 { (v * s).round() as i32 };
     let w = (lw * s).round() as u32;
     let h = (lh * s).round() as u32;
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    out_canvas.reset_transparent(w, h);
+    let mut rgba = std::mem::take(&mut out_canvas.data);
 
     let cover_w = lw - 20.0;
     let cover_h = lh - 22.0;
@@ -1564,8 +1611,7 @@ pub fn render_diary_canvas_with_state(
             );
         }
     }
-
-    canvas
+    *out_canvas = canvas;
 }
 
 #[cfg(test)]

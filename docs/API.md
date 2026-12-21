@@ -20,13 +20,14 @@ NanikaAi exposes a local **HTTP JSON API** (`127.0.0.1:9821`) and a classic **SS
 | Ambient Morning Briefing | `GET/POST /api/briefing` | `{"action": "preview" \| "speak" \| "export_markdown", "lang": "auto" \| "ja" \| "ko" \| "en"}` |
 | Procedural Ambient Soundscape | `GET/POST /api/ambient` | `{"action": "start" \| "stop" \| "toggle" \| "configure", "preset": "rain" \| "fireplace" \| "brown_noise" \| "lofi_drone", "volume": 0.35, "sync_pomodoro": false}` |
 | Companion Bond Level & Mini-Games | `GET/POST /api/bond` | `{"action": "status" \| "pet" \| "treat" \| "rps" \| "quiz_next" \| "quiz_answer" \| "reset", "choice": "rock" \| "scissors" \| "paper", "quiz_id": 0, "choice_idx": 1}` |
-| Offline Slash Commands | `GET/POST /api/commands` | `{"command": "/help" \| "/do morning_prep" \| "/routine on" \| "/pomo start" \| "/ambient rain" \| "/memo Buy milk" \| "/wellness now", "dry_run": false}` |
+| Offline Slash Commands | `GET/POST /api/commands` | `{"command": "/help" \| "/do morning_prep" \| "/routine on" \| "/organize downloads" \| "/pomo start" \| "/ambient rain" \| "/memo Buy milk" \| "/wellness now", "dry_run": false}` |
 | 20-20-20 Micro-Wellness Companion | `GET/POST /api/wellness` | `{"action": "status" \| "configure" \| "toggle" \| "nudge" \| "complete" \| "snooze", "kind": "eye_rest" \| "hydrate" \| "stretch", "enabled": true, "interval_min": 20}` |
 | AI Secretary Chalkboard & Approvals | `GET/POST /api/agent` | `{"action": "preset" \| "start" \| "update_step" \| "request_approval" \| "approve" \| "approve_always" \| "reject" \| "cancel" \| "open_board" \| "close_board" \| "engineer_mode", "preset": "morning_prep" \| "clipboard_triage" \| "knowledge_audit" \| "daily_wrapup"}` |
 | Scheduled AI Secretary Routines | `GET/POST /api/routines` | `{"action": "status" \| "hub" \| "configure" \| "toggle_master" \| "toggle" \| "run_now" \| "add_custom" \| "remove_custom" \| "reset_defaults", "id": "morning_routine", "time": "08:30", "cadence": "daily" \| "weekdays" \| "weekly_fri", "enabled": true}` |
+| Local Folder & Doc Organizer | `GET/POST /api/organize` | `{"action": "status" \| "hub" \| "history" \| "dry_run" \| "apply" \| "undo" \| "cancel_plan", "path": "downloads" \| "desktop" \| "<safe_dir>", "mode": "category" \| "date_month"}` |
 | Settings / Backlog (Pin & Search) | `GET/POST /api/settings` · `GET/POST /api/backlog` | `GET /api/backlog?q=keyword&pinned_only=true` · `POST /api/backlog {"action": "pin_latest" \| "pin" \| "unpin" \| "search" \| "clear_pins"}` |
 | List skins / providers | `GET /api/skins` · `GET /api/providers` | `curl -s http://127.0.0.1:9821/api/providers` |
-| Local MCP Server (Streamable HTTP) | `GET http://127.0.0.1:9821/mcp` · `POST http://127.0.0.1:9821/mcp` | `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` (`127.0.0.1` only, Origin CSRF guard, 23 tools & 15 `nanikaai://` resources) |
+| Local MCP Server (Streamable HTTP) | `GET http://127.0.0.1:9821/mcp` · `POST http://127.0.0.1:9821/mcp` | `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` (`127.0.0.1` only, Origin CSRF guard, 24 tools & 16 `nanikaai://` resources) |
 | Classic TCP `SSTP/1.4` | `127.0.0.1:9801` | `SEND SSTP/1.4` (`Charset: UTF-8`, `Script: ...`) |
 
 ## Local MCP Server (`POST /mcp`)

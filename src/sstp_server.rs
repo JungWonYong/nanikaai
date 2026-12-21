@@ -274,6 +274,116 @@ pub trait ServerBackend: Send + Sync + 'static {
         execute_routine_action_with_dir(&dir, &[], crate::i18n::UiLang::En, req, true)
             .map(|(val, _, _)| val)
     }
+    fn get_organizer(&self) -> Value {
+        let dir = crate::config_store::default_user_data_dir();
+        crate::folder_organizer::organizer_status_json(&dir)
+    }
+    fn on_organizer_action(&self, req: OrganizeActionReq) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        execute_organizer_action_with_dir(&dir, crate::i18n::UiLang::En, req).map(|(val, _)| val)
+    }
+}
+
+pub fn execute_organizer_action_with_dir(
+    config_dir: &std::path::Path,
+    default_lang: crate::i18n::UiLang,
+    req: OrganizeActionReq,
+) -> Result<(Value, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+    let act = req.action.trim().to_ascii_lowercase();
+    let eff = if act.is_empty() {
+        if req.path.is_some() {
+            "dry_run"
+        } else {
+            "status"
+        }
+    } else {
+        act.as_str()
+    };
+
+    let mut script_opt: Option<String> = None;
+    let mut extra: Option<(&'static str, Value)> = None;
+
+    match eff {
+        "status" | "history" | "hub" => {
+            if eff == "hub" || req.speak {
+                script_opt = Some(crate::folder_organizer::build_organizer_hub_script(
+                    config_dir, lang,
+                ));
+            }
+        }
+        "dry_run" => {
+            let raw_path = req
+                .path
+                .as_deref()
+                .ok_or_else(|| "Missing 'path' (e.g. downloads, desktop, or subfolder path).".to_string())?;
+            let target = crate::folder_organizer::resolve_user_target_dir(raw_path)?;
+            let mode = match req.mode.as_deref() {
+                Some(m) if !m.trim().is_empty() => crate::folder_organizer::OrganizeMode::parse(m)
+                    .ok_or_else(|| format!("Invalid mode '{m}' (expected category|date_month)"))?,
+                _ => crate::folder_organizer::OrganizeMode::Category,
+            };
+            let (plan, script) =
+                crate::folder_organizer::stage_dry_run_on_chalkboard(&target, mode, lang)?;
+            extra = Some((
+                "plan",
+                json!({
+                    "plan_id": plan.plan_id,
+                    "root_label": plan.root_label,
+                    "mode": plan.mode.id(),
+                    "move_count": plan.moves.len(),
+                    "bucket_counts": plan.bucket_counts,
+                    "skipped_hidden_or_sensitive": plan.skipped_hidden_or_sensitive,
+                    "skipped_directories_or_links": plan.skipped_directories_or_links,
+                }),
+            ));
+            script_opt = Some(script);
+        }
+        "apply" => {
+            let (res, script) = crate::folder_organizer::apply_staged_plan(
+                config_dir,
+                req.plan_id.as_deref(),
+                lang,
+            )?;
+            extra = Some(("applied", serde_json::to_value(&res).unwrap_or_else(|_| json!({}))));
+            script_opt = Some(script);
+        }
+        "undo" => {
+            let (res, script) =
+                crate::folder_organizer::undo_batch(config_dir, req.batch_id.as_deref(), lang)?;
+            extra = Some(("undone", serde_json::to_value(&res).unwrap_or_else(|_| json!({}))));
+            script_opt = Some(script);
+        }
+        "cancel_plan" => {
+            crate::folder_organizer::clear_staged_plan();
+            let _ = crate::agent_secretary::cancel_active_mission(lang);
+        }
+        other => {
+            return Err(format!(
+                "Invalid organizer action '{other}' (expected status|hub|history|dry_run|apply|undo|cancel_plan)"
+            ));
+        }
+    }
+
+    let mut val = crate::folder_organizer::organizer_status_json(config_dir);
+    if let Some(m) = val.as_object_mut() {
+        m.insert("action".to_string(), json!(eff));
+        if let Some((k, v)) = extra {
+            m.insert(k.to_string(), v);
+        }
+        if let Some(ref sc) = script_opt {
+            m.insert("sakura_script".to_string(), json!(sc));
+        }
+    }
+    Ok((val, script_opt))
 }
 
 pub fn execute_routine_action_with_dir(
@@ -1167,6 +1277,59 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_routine_action(r_req)?
         }
+        "organize" => {
+            let mut parts = parsed.args.split_whitespace();
+            let first = parts.next().unwrap_or("").trim();
+            let low = first.to_ascii_lowercase();
+            let o_req = if first.is_empty() || matches!(low.as_str(), "hub" | "menu") {
+                OrganizeActionReq {
+                    action: "hub".to_string(),
+                    lang: req.lang.clone(),
+                    speak: true,
+                    ..Default::default()
+                }
+            } else if matches!(low.as_str(), "apply" | "confirm" | "approve" | "실행" | "承認") {
+                OrganizeActionReq {
+                    action: "apply".to_string(),
+                    plan_id: parts.next().map(String::from),
+                    lang: req.lang.clone(),
+                    speak: true,
+                    ..Default::default()
+                }
+            } else if matches!(low.as_str(), "undo" | "rollback" | "원복" | "元に戻す") {
+                OrganizeActionReq {
+                    action: "undo".to_string(),
+                    batch_id: parts.next().map(String::from),
+                    lang: req.lang.clone(),
+                    speak: true,
+                    ..Default::default()
+                }
+            } else if matches!(low.as_str(), "history" | "status" | "이력" | "履歴") {
+                OrganizeActionReq {
+                    action: "history".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if matches!(low.as_str(), "cancel" | "취소" | "中止") {
+                OrganizeActionReq {
+                    action: "cancel_plan".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else {
+                OrganizeActionReq {
+                    action: "dry_run".to_string(),
+                    path: Some(first.to_string()),
+                    mode: parts.next().map(String::from),
+                    lang: req.lang.clone(),
+                    speak: true,
+                    ..Default::default()
+                }
+            };
+            backend.on_organizer_action(o_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -1389,6 +1552,24 @@ pub struct AgentActionReq {
     pub clipboard_text: Option<String>,
     #[serde(default)]
     pub allow_always: bool,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct OrganizeActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]
@@ -2745,6 +2926,40 @@ async fn handle_post_routines(
     }
 }
 
+async fn handle_get_organize(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_organizer())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_organize(
+    State(st): State<AppState>,
+    Json(req): Json<OrganizeActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_organizer_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -3072,6 +3287,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/routines",
                         get(handle_get_routines).post(handle_post_routines),
+                    )
+                    .route(
+                        "/api/organize",
+                        get(handle_get_organize).post(handle_post_organize),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

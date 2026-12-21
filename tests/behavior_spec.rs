@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 23);
-    assert_eq!(disc["resource_count"], 15);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 24);
+    assert_eq!(disc["resource_count"], 16);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 15);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 16);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 16);
+    assert_eq!(SLASH_COMMANDS.len(), 17);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 16);
+    assert_eq!(cat["count"], 17);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -8126,4 +8126,204 @@ fn spec_agt_02_scheduled_background_secretary_routines_api_and_mcp() {
     let _ = cancel_active_mission(UiLang::Ko);
     handle.stop();
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn spec_agt_03_local_folder_organizer_dry_run_approval_and_undo_api_and_mcp() {
+    let _agent_guard = nanikaai::agent_secretary::acquire_test_lock();
+    use nanikaai::agent_secretary::{cancel_active_mission, set_agent_storage_dir};
+    use nanikaai::folder_organizer::{
+        clear_staged_plan, organizer_status_json, validate_safe_organizer_dir,
+    };
+    use nanikaai::i18n::UiLang;
+    use nanikaai::sstp_server::{
+        execute_organizer_action_with_dir, start_dual_server, OrganizeActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "nanikaai_spec_agt_03_cfg_{}",
+        std::process::id()
+    ));
+    let tmp_inbox = std::env::temp_dir().join(format!(
+        "nanikaai_spec_agt_03_inbox_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_cfg);
+    let _ = fs::remove_dir_all(&tmp_inbox);
+    fs::create_dir_all(&tmp_cfg).unwrap();
+    fs::create_dir_all(&tmp_inbox).unwrap();
+    set_agent_storage_dir(tmp_cfg.clone());
+    clear_staged_plan();
+
+    // 1. Security boundaries block system root, /etc, and .ssh
+    assert!(validate_safe_organizer_dir(Path::new("/")).is_err());
+    assert!(validate_safe_organizer_dir(Path::new("/etc")).is_err());
+    let ssh_sub = tmp_inbox.join(".ssh");
+    fs::create_dir_all(&ssh_sub).unwrap();
+    assert!(validate_safe_organizer_dir(&ssh_sub).is_err());
+    let _ = fs::remove_dir_all(&ssh_sub);
+
+    // Prepare mixed files + sensitive files + pre-existing collision file
+    fs::write(tmp_inbox.join("invoice.pdf"), b"pdf-new").unwrap();
+    fs::write(tmp_inbox.join("shot.png"), b"png-data").unwrap();
+    fs::write(tmp_inbox.join(".env"), b"API_KEY=secret").unwrap();
+    fs::write(tmp_inbox.join("id_rsa"), b"private").unwrap();
+    fs::create_dir_all(tmp_inbox.join("Documents")).unwrap();
+    fs::write(tmp_inbox.join("Documents/invoice.pdf"), b"pdf-existing").unwrap();
+
+    struct OrgTestBackend {
+        dir: PathBuf,
+    }
+    impl ServerBackend for OrgTestBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_organizer(&self) -> Value {
+            organizer_status_json(&self.dir)
+        }
+        fn on_organizer_action(&self, req: OrganizeActionReq) -> Result<Value, String> {
+            execute_organizer_action_with_dir(&self.dir, UiLang::Ko, req).map(|(v, _)| v)
+        }
+    }
+
+    let mut handle = start_dual_server(Arc::new(OrgTestBackend { dir: tmp_cfg.clone() }), 0, 0)
+        .expect("start dual server for SPEC-AGT-03");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // 2. HTTP rejects blocked system path with 400
+    let bad = client
+        .post(format!("{base}/api/organize"))
+        .json(&json!({ "action": "dry_run", "path": "/etc" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad.status().as_u16(), 400);
+
+    // 3. Dry-Run stages plan without moving files
+    let dry: Value = client
+        .post(format!("{base}/api/organize"))
+        .json(&json!({
+            "action": "dry_run",
+            "path": tmp_inbox.to_string_lossy(),
+            "mode": "category",
+            "lang": "ko"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(dry["ok"], true);
+    assert_eq!(dry["plan"]["move_count"], 2);
+    assert_eq!(dry["plan"]["skipped_hidden_or_sensitive"], 2);
+    assert!(tmp_inbox.join("invoice.pdf").exists());
+    let plan_id = dry["plan"]["plan_id"].as_str().unwrap().to_string();
+
+    // 4. Apply moves with collision avoidance & saves Undo journal
+    let app: Value = client
+        .post(format!("{base}/api/organize"))
+        .json(&json!({ "action": "apply", "plan_id": plan_id, "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(app["ok"], true);
+    assert_eq!(app["applied"]["moved_count"], 2);
+    assert_eq!(
+        fs::read(tmp_inbox.join("Documents/invoice.pdf")).unwrap(),
+        b"pdf-existing"
+    );
+    assert_eq!(
+        fs::read(tmp_inbox.join("Documents/invoice (1).pdf")).unwrap(),
+        b"pdf-new"
+    );
+    assert!(tmp_inbox.join("Images/shot.png").exists());
+    assert!(tmp_inbox.join(".env").exists());
+    assert!(tmp_inbox.join("id_rsa").exists());
+
+    // 5. /organize 17th slash command
+    let slash_o: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/organize history" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(slash_o["ok"], true);
+    assert_eq!(slash_o["command"], "organize");
+
+    // 6. MCP 16th resource nanikaai://organizer/history & 24th tool nanikaai_folder_organizer undo
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1401,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://organizer/history" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_text = mcp_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(res_text.contains("undo_available_count"));
+    assert!(res_text.contains("nanikaai_spec_agt_03_inbox"));
+
+    let mcp_undo: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1402,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_folder_organizer",
+                "arguments": { "action": "undo", "lang": "ko" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_undo["result"]["isError"], false);
+    assert_eq!(fs::read(tmp_inbox.join("invoice.pdf")).unwrap(), b"pdf-new");
+    assert!(tmp_inbox.join("shot.png").exists());
+    assert!(!tmp_inbox.join("Images").exists());
+
+    clear_staged_plan();
+    let _ = cancel_active_mission(UiLang::Ko);
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_cfg);
+    let _ = fs::remove_dir_all(&tmp_inbox);
 }

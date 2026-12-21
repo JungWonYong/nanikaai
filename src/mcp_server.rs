@@ -953,6 +953,52 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_folder_organizer",
+            "description": "Safely organize a user-specified local folder (Downloads, Desktop, Documents, or explicit safe subfolder) with mandatory Dry-Run preview on the Chalkboard, zero-overwrite collision avoidance, and transactional 1-click Undo (~/.nanikaai/agent_undo.json). Strictly blocks system dirs, bare home root, symlinks, .ssh, .aws, .nanikaai, and .env/key files.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "hub", "history", "dry_run", "apply", "undo", "cancel_plan"],
+                        "description": "Organizer action (default: 'status'). Always run 'dry_run' before 'apply'."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Target subfolder shortcut ('downloads', 'desktop', 'documents') or explicit safe local path for dry_run."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["category", "date_month"],
+                        "description": "Classification mode (default: 'category')."
+                    },
+                    "plan_id": {
+                        "type": "string",
+                        "description": "Optional staged dry-run plan_id verification token for 'apply'."
+                    },
+                    "batch_id": {
+                        "type": "string",
+                        "description": "Optional batch_id to revert for 'undo' (defaults to latest active batch)."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, shows preview or completion card in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1033,7 +1079,7 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
         json!({
             "uri": "nanikaai://commands",
             "name": "Offline Slash Command Catalog",
-            "description": "Full catalog of 16 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings, /wellness, /do, /routine) with aliases and usage.",
+            "description": "Full catalog of 17 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings, /wellness, /do, /routine, /organize) with aliases and usage.",
             "mimeType": "application/json"
         }),
         json!({
@@ -1052,6 +1098,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://routines",
             "name": "Scheduled AI Secretary Routines",
             "description": "Opt-in background routine scheduler state, configured morning/midday/evening/weekly schedules, and recent execution logs.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://organizer/history",
+            "name": "Folder Organizer Dry-Run & Undo Journal",
+            "description": "Staged dry-run folder organization plan and privacy-safe Undo batch history (folder basenames and counts only).",
             "mimeType": "application/json"
         }),
     ]
@@ -2051,6 +2103,32 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_folder_organizer" => {
+            let req = crate::sstp_server::OrganizeActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                path: args.get("path").and_then(Value::as_str).map(String::from),
+                mode: args.get("mode").and_then(Value::as_str).map(String::from),
+                plan_id: args.get("plan_id").and_then(Value::as_str).map(String::from),
+                batch_id: args
+                    .get("batch_id")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_organizer_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -2103,6 +2181,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://wellness" => backend.get_wellness(),
         "nanikaai://agent/missions" => backend.get_agent(),
         "nanikaai://routines" => backend.get_routines(),
+        "nanikaai://organizer/history" => backend.get_organizer(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);
