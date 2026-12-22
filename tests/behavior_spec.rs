@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 24);
-    assert_eq!(disc["resource_count"], 16);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 25);
+    assert_eq!(disc["resource_count"], 17);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 16);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 17);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 17);
+    assert_eq!(SLASH_COMMANDS.len(), 18);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 17);
+    assert_eq!(cat["count"], 18);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -8326,4 +8326,377 @@ fn spec_agt_03_local_folder_organizer_dry_run_approval_and_undo_api_and_mcp() {
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_cfg);
     let _ = fs::remove_dir_all(&tmp_inbox);
+}
+
+#[test]
+fn spec_agt_04_external_local_mcp_client_hub_whitelist_and_approval_gate() {
+    let _agent_guard = nanikaai::agent_secretary::acquire_test_lock();
+    use axum::{routing::post, Json, Router};
+    use nanikaai::agent_secretary::{cancel_active_mission, set_agent_storage_dir};
+    use nanikaai::i18n::UiLang;
+    use nanikaai::mcp_client::{clear_staged_call, mcp_hub_status_json};
+    use nanikaai::sstp_server::{
+        execute_mcp_hub_action_with_dir, start_dual_server, McpHubActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "nanikaai_spec_agt_04_cfg_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_cfg);
+    fs::create_dir_all(&tmp_cfg).unwrap();
+    set_agent_storage_dir(tmp_cfg.clone());
+    clear_staged_call();
+
+    // Start a real loopback mock external MCP server (127.0.0.1:0)
+    let create_calls = Arc::new(AtomicUsize::new(0));
+    let create_calls_srv = create_calls.clone();
+    let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let mock_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("mock mcp rt");
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock mcp");
+            let port = listener.local_addr().unwrap().port();
+            let _ = port_tx.send(port);
+            let app = Router::new().route(
+                "/mcp",
+                post(move |Json(body): Json<Value>| {
+                    let calls = create_calls_srv.clone();
+                    async move {
+                        let id = body.get("id").cloned().unwrap_or_else(|| json!(1));
+                        let method = body
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let result = match method {
+                            "initialize" => json!({
+                                "protocolVersion": "2025-03-26",
+                                "serverInfo": { "name": "mock-local-notes", "version": "1.0.0" }
+                            }),
+                            "tools/list" => json!({
+                                "tools": [
+                                    {
+                                        "name": "list_notes",
+                                        "description": "Read-only local notes query",
+                                        "annotations": { "readOnlyHint": true, "destructiveHint": false }
+                                    },
+                                    {
+                                        "name": "create_note",
+                                        "description": "Create a local note (mutating)",
+                                        "annotations": { "readOnlyHint": false, "destructiveHint": false }
+                                    }
+                                ]
+                            }),
+                            "tools/call" => {
+                                let name = body
+                                    .get("params")
+                                    .and_then(|p| p.get("name"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if name == "list_notes" {
+                                    let syn_tok = ["ghp", "_1234567890abcdefghijklmnopqrstuvwx"].concat();
+                                    json!({
+                                        "content": [{
+                                            "type": "text",
+                                            "text": format!("Notes: Sprint Plan; secret={syn_tok}")
+                                        }]
+                                    })
+                                } else if name == "create_note" {
+                                    calls.fetch_add(1, Ordering::SeqCst);
+                                    let title = body
+                                        .get("params")
+                                        .and_then(|p| p.get("arguments"))
+                                        .and_then(|a| a.get("title"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("untitled");
+                                    json!({
+                                        "content": [{
+                                            "type": "text",
+                                            "text": format!("Created note: {title}")
+                                        }]
+                                    })
+                                } else {
+                                    json!({ "content": [{ "type": "text", "text": "unknown" }] })
+                                }
+                            }
+                            _ => json!({}),
+                        };
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result
+                        }))
+                    }
+                }),
+            );
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+    });
+    let mock_port = port_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("mock mcp port");
+    let mock_url = format!("http://127.0.0.1:{mock_port}/mcp");
+
+    struct McpHubTestBackend {
+        dir: PathBuf,
+    }
+    impl ServerBackend for McpHubTestBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({ "shells": [], "balloons": [] })
+        }
+        fn get_providers(&self) -> Value {
+            json!({ "current": { "provider": "ollama" } })
+        }
+        fn on_speak(&self, s: &str) -> Vec<DialogueAction> {
+            parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> AgentReply {
+            AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_mcp_hub(&self) -> Value {
+            mcp_hub_status_json(&self.dir)
+        }
+        fn on_mcp_hub_action(&self, req: McpHubActionReq) -> Result<Value, String> {
+            execute_mcp_hub_action_with_dir(&self.dir, UiLang::Ko, req).map(|(v, _)| v)
+        }
+    }
+
+    let mut handle = start_dual_server(
+        Arc::new(McpHubTestBackend {
+            dir: tmp_cfg.clone(),
+        }),
+        0,
+        0,
+    )
+    .expect("start dual server for SPEC-AGT-04");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // 1. SSRF / non-loopback URLs are rejected with 400
+    for bad_url in [
+        "https://example.com/mcp",
+        "http://198.51.100.10:9900/mcp",
+        "http://169.254.169.254/latest/meta-data",
+        "file:///etc/passwd",
+        "http://user:pass@127.0.0.1:9900/mcp",
+    ] {
+        let r = client
+            .post(format!("{base}/api/mcp-hub"))
+            .json(&json!({
+                "action": "add_server",
+                "server_id": "bad",
+                "url": bad_url
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 400, "must block URL {bad_url}");
+    }
+
+    // 2. Register loopback mock MCP server & discover tools (Deny-by-Default keeps whitelist empty)
+    let added: Value = client
+        .post(format!("{base}/api/mcp-hub"))
+        .json(&json!({
+            "action": "add_server",
+            "server_id": "local-notes",
+            "name": "Local Notes",
+            "url": mock_url
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(added["ok"], true);
+    assert_eq!(added["server"]["allowed_tools"].as_array().unwrap().len(), 0);
+
+    let disc: Value = client
+        .post(format!("{base}/api/mcp-hub"))
+        .json(&json!({
+            "action": "discover",
+            "server_id": "local-notes"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(disc["ok"], true);
+    assert_eq!(disc["discovered"]["tool_count"], 2);
+    assert_eq!(disc["discovered"]["server"]["allowed_tools"].as_array().unwrap().len(), 0);
+
+    // 3. Un-whitelisted tool call is denied by default (400)
+    let denied = client
+        .post(format!("{base}/api/mcp-hub"))
+        .json(&json!({
+            "action": "call_tool",
+            "server_id": "local-notes",
+            "tool_name": "list_notes"
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(denied.status().as_u16(), 400);
+
+    // 4. Whitelist read-only tool -> executes immediately with secret redaction & <untrusted_data>
+    let allow_ro: Value = client
+        .post(format!("{base}/api/mcp-hub"))
+        .json(&json!({
+            "action": "allow_tool",
+            "server_id": "local-notes",
+            "tool_name": "list_notes"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(allow_ro["ok"], true);
+
+    let call_ro: Value = client
+        .post(format!("{base}/api/mcp-hub"))
+        .json(&json!({
+            "action": "call_tool",
+            "server_id": "local-notes",
+            "tool_name": "list_notes",
+            "arguments": {},
+            "lang": "ko"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(call_ro["ok"], true);
+    assert_eq!(call_ro["call"]["executed"], true);
+    assert_eq!(call_ro["call"]["waiting_approval"], false);
+    let wrapped = call_ro["call"]["wrapped_output"].as_str().unwrap_or("");
+    assert!(wrapped.starts_with("<untrusted_data source=\"external_mcp\""));
+    assert!(wrapped.contains("Sprint Plan"));
+    let syn_prefix = ["ghp", "_1234567890"].concat();
+    assert!(!wrapped.contains(&syn_prefix));
+
+    // 5. Secret / sensitive path arguments are blocked (400)
+    let bad_arg = client
+        .post(format!("{base}/api/mcp-hub"))
+        .json(&json!({
+            "action": "call_tool",
+            "server_id": "local-notes",
+            "tool_name": "list_notes",
+            "arguments": { "path": "/home/user/.ssh/id_rsa" }
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_arg.status().as_u16(), 400);
+
+    // 6. Whitelist mutating tool -> stages on Chalkboard Approval Gate (does NOT invoke server yet)
+    let _ = client
+        .post(format!("{base}/api/mcp-hub"))
+        .json(&json!({
+            "action": "allow_tool",
+            "server_id": "local-notes",
+            "tool_name": "create_note"
+        }))
+        .send()
+        .unwrap();
+
+    let staged_resp: Value = client
+        .post(format!("{base}/api/mcp-hub"))
+        .json(&json!({
+            "action": "call_tool",
+            "server_id": "local-notes",
+            "tool_name": "create_note",
+            "arguments": { "title": "Sprint Review" },
+            "lang": "ko"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(staged_resp["ok"], true);
+    assert_eq!(staged_resp["call"]["executed"], false);
+    assert_eq!(staged_resp["call"]["waiting_approval"], true);
+    assert_eq!(create_calls.load(Ordering::SeqCst), 0);
+
+    // 7. MCP 17th resource nanikaai://mcp-hub & 25th tool nanikaai_mcp_hub approve
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1501,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://mcp-hub" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_text = mcp_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(res_text.contains("local-notes"));
+    assert!(res_text.contains("create_note"));
+
+    let mcp_approve: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1502,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_mcp_hub",
+                "arguments": { "action": "approve", "lang": "ko" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_approve["result"]["isError"], false);
+    assert_eq!(create_calls.load(Ordering::SeqCst), 1);
+
+    // 8. 18th slash command /mcp
+    let slash_mcp: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/mcp status" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(slash_mcp["ok"], true);
+    assert_eq!(slash_mcp["command"], "mcp");
+
+    clear_staged_call();
+    let _ = cancel_active_mission(UiLang::Ko);
+    let _ = stop_tx.send(());
+    let _ = mock_thread.join();
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_cfg);
 }

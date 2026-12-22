@@ -17,6 +17,7 @@ pub mod gui;
 pub mod i18n;
 pub mod live2d_rig;
 pub mod local_rag;
+pub mod mcp_client;
 pub mod mcp_server;
 pub mod morning_briefing;
 pub mod narrator;

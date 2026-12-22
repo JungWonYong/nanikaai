@@ -999,6 +999,80 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_mcp_hub",
+            "description": "Manage and invoke external loopback-only (127.0.0.1 / localhost / [::1]) MCP tool servers with a strict Deny-by-Default tool whitelist, secret argument/output redaction, <untrusted_data> isolation, and Chalkboard Sentinel 1-click approval gate for mutating or unknown tools.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "status", "hub", "add_server", "remove_server", "toggle_server",
+                            "discover", "discover_all", "allow_tool", "deny_tool",
+                            "call_tool", "approve", "cancel"
+                        ],
+                        "description": "MCP Hub action (default: 'status')."
+                    },
+                    "server_id": {
+                        "type": "string",
+                        "description": "Server identifier (a-z, 0-9, '-', '_')."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional display label for add_server."
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Loopback-only MCP endpoint URL (http://127.0.0.1:PORT/mcp)."
+                    },
+                    "allowed_tools": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional explicit tool whitelist for add_server."
+                    },
+                    "allow_write_tools": {
+                        "type": "boolean",
+                        "description": "Whether write tools may be staged for Chalkboard approval."
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Optional explicit enabled flag for toggle_server."
+                    },
+                    "tool_name": {
+                        "type": "string",
+                        "description": "Tool name for allow_tool, deny_tool, or call_tool."
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "JSON arguments object passed to call_tool."
+                    },
+                    "force_approval": {
+                        "type": "boolean",
+                        "description": "When true, forces Chalkboard approval gate even for read-only tools."
+                    },
+                    "call_id": {
+                        "type": "string",
+                        "description": "Optional staged call_id token for approve."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, shows the MCP Hub or call status in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1079,7 +1153,7 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
         json!({
             "uri": "nanikaai://commands",
             "name": "Offline Slash Command Catalog",
-            "description": "Full catalog of 17 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings, /wellness, /do, /routine, /organize) with aliases and usage.",
+            "description": "Full catalog of 18 built-in offline slash commands (/help, /pomo, /ambient, /brief, /memo, /capture, /diary, /bond, /backlog, /pins, /calendar, /quiet, /settings, /wellness, /do, /routine, /organize, /mcp) with aliases and usage.",
             "mimeType": "application/json"
         }),
         json!({
@@ -1104,6 +1178,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://organizer/history",
             "name": "Folder Organizer Dry-Run & Undo Journal",
             "description": "Staged dry-run folder organization plan and privacy-safe Undo batch history (folder basenames and counts only).",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://mcp-hub",
+            "name": "External Local MCP Client Hub",
+            "description": "Registered loopback-only local MCP servers, Deny-by-Default tool whitelists, staged Chalkboard approval call, and secret-redacted recent call audit log.",
             "mimeType": "application/json"
         }),
     ]
@@ -2129,6 +2209,49 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_mcp_hub" => {
+            let allowed_tools = args.get("allowed_tools").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            });
+            let req = crate::sstp_server::McpHubActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                server_id: args
+                    .get("server_id")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                name: args.get("name").and_then(Value::as_str).map(String::from),
+                url: args.get("url").and_then(Value::as_str).map(String::from),
+                allowed_tools,
+                allow_write_tools: args.get("allow_write_tools").and_then(Value::as_bool),
+                enabled: args.get("enabled").and_then(Value::as_bool),
+                tool_name: args
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                arguments: args.get("arguments").cloned(),
+                force_approval: args
+                    .get("force_approval")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                call_id: args.get("call_id").and_then(Value::as_str).map(String::from),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_mcp_hub_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -2182,6 +2305,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://agent/missions" => backend.get_agent(),
         "nanikaai://routines" => backend.get_routines(),
         "nanikaai://organizer/history" => backend.get_organizer(),
+        "nanikaai://mcp-hub" => backend.get_mcp_hub(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

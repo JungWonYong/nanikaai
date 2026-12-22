@@ -282,6 +282,196 @@ pub trait ServerBackend: Send + Sync + 'static {
         let dir = crate::config_store::default_user_data_dir();
         execute_organizer_action_with_dir(&dir, crate::i18n::UiLang::En, req).map(|(val, _)| val)
     }
+    fn get_mcp_hub(&self) -> Value {
+        let dir = crate::config_store::default_user_data_dir();
+        crate::mcp_client::mcp_hub_status_json(&dir)
+    }
+    fn on_mcp_hub_action(&self, req: McpHubActionReq) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        execute_mcp_hub_action_with_dir(&dir, crate::i18n::UiLang::En, req).map(|(val, _)| val)
+    }
+}
+
+pub fn execute_mcp_hub_action_with_dir(
+    config_dir: &std::path::Path,
+    default_lang: crate::i18n::UiLang,
+    req: McpHubActionReq,
+) -> Result<(Value, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+    let act = req.action.trim().to_ascii_lowercase();
+    let eff = if act.is_empty() { "status" } else { act.as_str() };
+
+    let mut script_opt: Option<String> = None;
+    let mut extra: Option<(&'static str, Value)> = None;
+
+    match eff {
+        "status" | "hub" => {
+            if eff == "hub" || req.speak {
+                script_opt = Some(crate::mcp_client::build_mcp_hub_script(config_dir, lang));
+            }
+        }
+        "add_server" | "register" => {
+            let sid = req
+                .server_id
+                .as_deref()
+                .ok_or_else(|| "Missing 'server_id'.".to_string())?;
+            let url = req
+                .url
+                .as_deref()
+                .ok_or_else(|| "Missing loopback 'url' (e.g. http://127.0.0.1:9900/mcp).".to_string())?;
+            let entry = crate::mcp_client::add_or_update_server(
+                config_dir,
+                sid,
+                req.name.as_deref(),
+                url,
+                req.allowed_tools,
+                req.allow_write_tools,
+            )?;
+            extra = Some(("server", serde_json::to_value(&entry).unwrap_or_else(|_| json!({}))));
+            if req.speak {
+                script_opt = Some(crate::mcp_client::build_mcp_hub_script(config_dir, lang));
+            }
+        }
+        "remove_server" => {
+            let sid = req
+                .server_id
+                .as_deref()
+                .ok_or_else(|| "Missing 'server_id'.".to_string())?;
+            crate::mcp_client::remove_server(config_dir, sid)?;
+            if req.speak {
+                script_opt = Some(crate::mcp_client::build_mcp_hub_script(config_dir, lang));
+            }
+        }
+        "toggle_server" => {
+            let sid = req
+                .server_id
+                .as_deref()
+                .ok_or_else(|| "Missing 'server_id'.".to_string())?;
+            let entry = crate::mcp_client::toggle_server(config_dir, sid, req.enabled)?;
+            extra = Some(("server", serde_json::to_value(&entry).unwrap_or_else(|_| json!({}))));
+        }
+        "discover" => {
+            let sid = req
+                .server_id
+                .as_deref()
+                .ok_or_else(|| "Missing 'server_id' for discover.".to_string())?;
+            let (entry, discovered) = crate::mcp_client::discover_server_tools(config_dir, sid)?;
+            extra = Some((
+                "discovered",
+                json!({
+                    "server": entry,
+                    "tool_count": discovered.len(),
+                    "tools": discovered,
+                }),
+            ));
+            if req.speak {
+                script_opt = Some(crate::mcp_client::build_mcp_hub_script(config_dir, lang));
+            }
+        }
+        "discover_all" => {
+            let store = crate::mcp_client::load_mcp_hub_store(config_dir);
+            let mut results = Vec::new();
+            for s in store.servers.iter().filter(|s| s.enabled) {
+                match crate::mcp_client::discover_server_tools(config_dir, &s.id) {
+                    Ok((_, tools)) => results.push(json!({
+                        "server_id": s.id,
+                        "ok": true,
+                        "tool_count": tools.len(),
+                    })),
+                    Err(err) => results.push(json!({
+                        "server_id": s.id,
+                        "ok": false,
+                        "error": err,
+                    })),
+                }
+            }
+            extra = Some(("discovered_all", json!(results)));
+            if req.speak {
+                script_opt = Some(crate::mcp_client::build_mcp_hub_script(config_dir, lang));
+            }
+        }
+        "allow_tool" | "deny_tool" => {
+            let sid = req
+                .server_id
+                .as_deref()
+                .ok_or_else(|| "Missing 'server_id'.".to_string())?;
+            let tool = req
+                .tool_name
+                .as_deref()
+                .ok_or_else(|| "Missing 'tool_name'.".to_string())?;
+            let allow = eff == "allow_tool";
+            let entry = crate::mcp_client::set_tool_whitelist(config_dir, sid, tool, allow)?;
+            extra = Some(("server", serde_json::to_value(&entry).unwrap_or_else(|_| json!({}))));
+        }
+        "call_tool" => {
+            let sid = req
+                .server_id
+                .as_deref()
+                .ok_or_else(|| "Missing 'server_id'.".to_string())?;
+            let tool = req
+                .tool_name
+                .as_deref()
+                .ok_or_else(|| "Missing 'tool_name'.".to_string())?;
+            let args = req.arguments.unwrap_or_else(|| json!({}));
+            let (res, script) = crate::mcp_client::call_or_stage_tool(
+                config_dir,
+                sid,
+                tool,
+                args,
+                req.force_approval,
+                lang,
+            )?;
+            extra = Some(("call", serde_json::to_value(&res).unwrap_or_else(|_| json!({}))));
+            script_opt = Some(script);
+        }
+        "approve" => {
+            let (res, script) = crate::mcp_client::approve_staged_call(
+                config_dir,
+                req.call_id.as_deref(),
+                lang,
+            )?;
+            let _ = crate::agent_secretary::resolve_pending_approval(
+                true,
+                false,
+                Some(config_dir),
+                lang,
+            );
+            extra = Some(("call", serde_json::to_value(&res).unwrap_or_else(|_| json!({}))));
+            script_opt = Some(script);
+        }
+        "cancel" => {
+            crate::mcp_client::clear_staged_call();
+            let _ = crate::agent_secretary::cancel_active_mission(lang);
+            if req.speak {
+                script_opt = Some(crate::mcp_client::build_mcp_hub_script(config_dir, lang));
+            }
+        }
+        other => {
+            return Err(format!(
+                "Invalid mcp_hub action '{other}' (expected status|hub|add_server|remove_server|toggle_server|discover|discover_all|allow_tool|deny_tool|call_tool|approve|cancel)"
+            ));
+        }
+    }
+
+    let mut val = crate::mcp_client::mcp_hub_status_json(config_dir);
+    if let Some(m) = val.as_object_mut() {
+        m.insert("action".to_string(), json!(eff));
+        if let Some((k, v)) = extra {
+            m.insert(k.to_string(), v);
+        }
+        if let Some(ref sc) = script_opt {
+            m.insert("sakura_script".to_string(), json!(sc));
+        }
+    }
+    Ok((val, script_opt))
 }
 
 pub fn execute_organizer_action_with_dir(
@@ -1330,6 +1520,119 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_organizer_action(o_req)?
         }
+        "mcp" => {
+            let mut parts = parsed.args.split_whitespace();
+            let first = parts.next().unwrap_or("").trim();
+            let low = first.to_ascii_lowercase();
+            let m_req = if first.is_empty() || matches!(low.as_str(), "hub" | "status" | "list") {
+                McpHubActionReq {
+                    action: "hub".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if matches!(low.as_str(), "discover" | "scan" | "탐색" | "探索") {
+                if let Some(sid) = parts.next() {
+                    McpHubActionReq {
+                        action: "discover".to_string(),
+                        server_id: Some(sid.to_string()),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    }
+                } else {
+                    McpHubActionReq {
+                        action: "discover_all".to_string(),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    }
+                }
+            } else if matches!(low.as_str(), "approve" | "confirm" | "승인" | "承認") {
+                McpHubActionReq {
+                    action: "approve".to_string(),
+                    call_id: parts.next().map(String::from),
+                    lang: req.lang.clone(),
+                    speak: true,
+                    ..Default::default()
+                }
+            } else if matches!(low.as_str(), "cancel" | "reject" | "취소" | "中止") {
+                McpHubActionReq {
+                    action: "cancel".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if low == "add" {
+                let sid = parts
+                    .next()
+                    .ok_or_else(|| "Usage: /mcp add <server_id> <http://127.0.0.1:PORT/mcp>".to_string())?;
+                let url = parts
+                    .next()
+                    .ok_or_else(|| "Usage: /mcp add <server_id> <http://127.0.0.1:PORT/mcp>".to_string())?;
+                McpHubActionReq {
+                    action: "add_server".to_string(),
+                    server_id: Some(sid.to_string()),
+                    url: Some(url.to_string()),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if matches!(low.as_str(), "allow" | "deny") {
+                let sid = parts
+                    .next()
+                    .ok_or_else(|| "Usage: /mcp allow|deny <server_id> <tool_name>".to_string())?;
+                let tool = parts
+                    .next()
+                    .ok_or_else(|| "Usage: /mcp allow|deny <server_id> <tool_name>".to_string())?;
+                McpHubActionReq {
+                    action: if low == "allow" {
+                        "allow_tool".to_string()
+                    } else {
+                        "deny_tool".to_string()
+                    },
+                    server_id: Some(sid.to_string()),
+                    tool_name: Some(tool.to_string()),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if low == "call" {
+                let sid = parts
+                    .next()
+                    .ok_or_else(|| "Usage: /mcp call <server_id> <tool_name> [json_args]".to_string())?;
+                let tool = parts
+                    .next()
+                    .ok_or_else(|| "Usage: /mcp call <server_id> <tool_name> [json_args]".to_string())?;
+                let rest: Vec<&str> = parts.collect();
+                let args_val = if rest.is_empty() {
+                    Some(json!({}))
+                } else {
+                    let raw = rest.join(" ");
+                    Some(
+                        serde_json::from_str::<Value>(&raw)
+                            .map_err(|e| format!("Invalid JSON arguments for /mcp call: {e}"))?,
+                    )
+                };
+                McpHubActionReq {
+                    action: "call_tool".to_string(),
+                    server_id: Some(sid.to_string()),
+                    tool_name: Some(tool.to_string()),
+                    arguments: args_val,
+                    lang: req.lang.clone(),
+                    speak: true,
+                    ..Default::default()
+                }
+            } else {
+                McpHubActionReq {
+                    action: "hub".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            };
+            backend.on_mcp_hub_action(m_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -1570,6 +1873,36 @@ pub struct OrganizeActionReq {
     pub plan_id: Option<String>,
     #[serde(default)]
     pub batch_id: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct McpHubActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub allow_write_tools: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<Value>,
+    #[serde(default)]
+    pub force_approval: bool,
+    #[serde(default)]
+    pub call_id: Option<String>,
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]
@@ -2960,6 +3293,40 @@ async fn handle_post_organize(
     }
 }
 
+async fn handle_get_mcp_hub(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_mcp_hub())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_mcp_hub(
+    State(st): State<AppState>,
+    Json(req): Json<McpHubActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_mcp_hub_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -3291,6 +3658,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/organize",
                         get(handle_get_organize).post(handle_post_organize),
+                    )
+                    .route(
+                        "/api/mcp-hub",
+                        get(handle_get_mcp_hub).post(handle_post_mcp_hub),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

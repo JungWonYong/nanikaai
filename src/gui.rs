@@ -880,6 +880,7 @@ struct GpuPartLayer {
     bind_group: wgpu::BindGroup,
     tex_size: (u32, u32),
     last_uniform_bytes: [u8; 64],
+    visible: bool,
 }
 
 struct GpuOffscreenTarget {
@@ -1012,8 +1013,17 @@ impl WindowSurface {
         if self.part_layers.len() != rig.parts.len() {
             self.part_layers.clear();
             for part in &mut rig.parts {
-                let bw = part.current_bitmap.width.max(1);
-                let bh = part.current_bitmap.height.max(1);
+                let part_visible = part.uniform.meta[0] >= 0.5;
+                // Defer full-resolution GPU texture allocation for initially hidden accessory/mode parts
+                // (e.g. Engineer hard hat, Pomodoro watch, alternate expression layers) until first shown.
+                let (bw, bh) = if part_visible {
+                    (
+                        part.current_bitmap.width.max(1),
+                        part.current_bitmap.height.max(1),
+                    )
+                } else {
+                    (1, 1)
+                };
                 let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("part-layer-tex"),
                     size: wgpu::Extent3d {
@@ -1055,6 +1065,7 @@ impl WindowSurface {
                     bind_group,
                     tex_size: (bw, bh),
                     last_uniform_bytes: init_uniform_bytes,
+                    visible: part_visible,
                 });
                 part.dirty_gpu = true;
             }
@@ -1062,7 +1073,9 @@ impl WindowSurface {
 
         for (i, part) in rig.parts.iter_mut().enumerate() {
             let gpu_layer = &mut self.part_layers[i];
-            if part.dirty_gpu {
+            let part_visible = part.uniform.meta[0] >= 0.5;
+            gpu_layer.visible = part_visible;
+            if part_visible && part.dirty_gpu {
                 if part.current_bitmap.data.is_empty() {
                     if let Err(err) = part.ensure_cpu_bitmap(&rig.sidecar_dir) {
                         eprintln!("[Live2D GPU] Failed lazy load '{}': {err}", part.spec.id);
@@ -1295,6 +1308,9 @@ impl WindowSurface {
                     });
                     p_pass.set_pipeline(&gpu.part_pipeline);
                     for layer in &self.part_layers {
+                        if !layer.visible {
+                            continue;
+                        }
                         p_pass.set_bind_group(0, &layer.bind_group, &[]);
                         p_pass.draw(0..3, 0..1);
                     }
@@ -2079,7 +2095,13 @@ impl CharacterWindowState {
         self.aspect_hw = (h_f / w_f).clamp(0.5, 4.0);
         let phys = self.ws.window.inner_size();
         self.ws.resize(gpu, phys);
-        self.ws.upload_rgba(gpu, &comp);
+        let has_multipart_rig = self.rig_parts.as_ref().is_some_and(|r| !r.parts.is_empty());
+        if has_multipart_rig {
+            // Multipart Live2D pipeline renders directly from `part_layers`; skip redundant single-quad upload.
+            self.ws.release_transient_gpu_texture();
+        } else {
+            self.ws.upload_rgba(gpu, &comp);
+        }
         self.composited = comp;
         self.sync_rig_with_current_surface(gpu);
         self.ws.window.request_redraw();
@@ -2352,10 +2374,11 @@ impl BalloonWindowState {
             self.utterance_min_w = self.utterance_min_w.max(desired_w).min(max_w_pt as u32);
             let logical_w = self.utterance_min_w.max(desired_w);
 
-            // 2. Wrap & measure total height at logical_w (reserve scroll gutter proactively if near cap)
+            // 2. Wrap & measure total height at logical_w (reserve scroll gutter only if near cap)
             let font_px = font_pt * scale;
             let line_h_px = line_h_pt * scale;
-            let inner_w_no_scroll = ((logical_w as f32) - left_out - right_out - pad_x * 2.0 - 6.0).max(80.0);
+            let inner_w_no_scroll =
+                ((logical_w as f32) - left_out - right_out - pad_x * 2.0).max(80.0);
             let (_, est_text_h_px) =
                 text_renderer.measure_lines(display_str, font_px, line_h_px, inner_w_no_scroll * scale);
             let choices_block_pt = if self.choices.is_empty() {
@@ -2368,9 +2391,16 @@ impl BalloonWindowState {
             let needs_scroll = (chrome_h_pt + est_total_pt) > max_h_pt;
             let scroll_gutter_pt = if needs_scroll { 12.0 } else { 0.0 };
 
-            let usable_w_pt = ((logical_w as f32) - left_out - right_out - pad_x * 2.0 - scroll_gutter_pt).max(80.0);
+            let usable_w_pt =
+                ((logical_w as f32) - left_out - right_out - pad_x * 2.0 - scroll_gutter_pt).max(80.0);
             let usable_w = usable_w_pt * scale;
-            let (_, text_h_px) = text_renderer.measure_lines(display_str, font_px, line_h_px, usable_w);
+            let text_h_px = if needs_scroll {
+                text_renderer
+                    .measure_lines(display_str, font_px, line_h_px, usable_w)
+                    .1
+            } else {
+                est_text_h_px
+            };
             let total_content_pt = (text_h_px / scale) + choices_block_pt;
             let logical_h = (chrome_h_pt + total_content_pt)
                 .ceil()
@@ -3268,6 +3298,7 @@ enum MenuCommand {
     ToggleChalkboard,
     ShowRoutinesHub,
     ShowOrganizerHub,
+    ShowMcpHub,
     ToggleEngineerMode,
     ResetPositions,
     ClearHistory,
@@ -5166,6 +5197,55 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_mcp_hub(&self) -> Value {
+        crate::mcp_client::mcp_hub_status_json(&self.config_store.config_dir)
+    }
+
+    fn on_mcp_hub_action(
+        &self,
+        req: crate::sstp_server::McpHubActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let act = req.action.trim().to_ascii_lowercase();
+        let speak = req.speak;
+        let (val, script_opt) = crate::sstp_server::execute_mcp_hub_action_with_dir(
+            &self.config_store.config_dir,
+            lang,
+            req,
+        )?;
+        let waiting = val
+            .get("call")
+            .and_then(|c| c.get("waiting_approval"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if waiting {
+            let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                open: true,
+                close: false,
+                toggle_board: false,
+                toggle_engineer: None,
+            });
+        } else if matches!(act.as_str(), "call_tool" | "approve" | "cancel") {
+            let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                open: false,
+                close: false,
+                toggle_board: false,
+                toggle_engineer: None,
+            });
+        }
+        if speak || waiting || matches!(act.as_str(), "call_tool" | "approve" | "hub") {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6446,6 +6526,84 @@ impl AppRuntime {
         }
     }
 
+    fn show_mcp_hub_in_balloon(&mut self) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let script = crate::mcp_client::build_mcp_hub_script(
+            &self.config_store.config_dir,
+            self.effective_ui_lang(),
+        );
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn discover_all_mcp_servers_gui(&mut self) {
+        let dir = self.config_store.config_dir.clone();
+        let lang = self.effective_ui_lang();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let store = crate::mcp_client::load_mcp_hub_store(&dir);
+            for s in store.servers.iter().filter(|s| s.enabled) {
+                let _ = crate::mcp_client::discover_server_tools(&dir, &s.id);
+            }
+            let script = crate::mcp_client::build_mcp_hub_script(&dir, lang);
+            let _ = proxy.send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+        });
+    }
+
+    fn approve_mcp_hub_call_gui(&mut self) {
+        let dir = self.config_store.config_dir.clone();
+        let lang = self.effective_ui_lang();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            match crate::mcp_client::approve_staged_call(&dir, None, lang) {
+                Ok((_, script)) => {
+                    let _ = crate::agent_secretary::resolve_pending_approval(
+                        true,
+                        false,
+                        Some(&dir),
+                        lang,
+                    );
+                    let _ = proxy.send_event(UserEvent::AgentBoardUpdated {
+                        open: false,
+                        close: false,
+                        toggle_board: false,
+                        toggle_engineer: None,
+                    });
+                    let _ =
+                        proxy.send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+                Err(err) => {
+                    let safe = crate::morning_briefing::escape_sakura_plain(&err);
+                    let msg = format!("\\0\\s[0]⚠ {safe}\\e");
+                    let _ = proxy.send_event(UserEvent::AgentBoardUpdated {
+                        open: false,
+                        close: false,
+                        toggle_board: false,
+                        toggle_engineer: None,
+                    });
+                    let _ = proxy.send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+                }
+            }
+        });
+    }
+
+    fn cancel_mcp_hub_call_gui(&mut self) {
+        let lang = self.effective_ui_lang();
+        crate::mcp_client::clear_staged_call();
+        let _ = crate::agent_secretary::resolve_pending_approval(
+            false,
+            false,
+            Some(&self.config_store.config_dir),
+            lang,
+        );
+        self.redraw_chalkboard_window();
+        self.sync_character_pose();
+    }
+
     fn resolve_agent_approval_gui(&mut self, decision: &str) {
         let lang = self.effective_ui_lang();
         let (approved, allow_always) = match decision {
@@ -6471,6 +6629,19 @@ impl AppRuntime {
                 );
                 self.redraw_chalkboard_window();
                 self.sync_character_pose();
+            }
+            return;
+        }
+        let is_mcp_hub_call = crate::agent_secretary::current_agent_snapshot()
+            .mission
+            .pending_approval
+            .as_ref()
+            .is_some_and(|p| p.action_key == "mcp_hub_call");
+        if is_mcp_hub_call {
+            if approved {
+                self.approve_mcp_hub_call_gui();
+            } else {
+                self.cancel_mcp_hub_call_gui();
             }
             return;
         }
@@ -7730,6 +7901,101 @@ impl AppRuntime {
                     self.run_organizer_dry_run_gui(first, mode);
                 }
             }
+            "mcp" => {
+                let mut parts = parsed.args.split_whitespace();
+                let first = parts.next().unwrap_or("").trim();
+                let low = first.to_ascii_lowercase();
+                if first.is_empty() || matches!(low.as_str(), "hub" | "status" | "list") {
+                    self.show_mcp_hub_in_balloon();
+                } else if matches!(low.as_str(), "discover" | "scan" | "탐색" | "探索") {
+                    self.discover_all_mcp_servers_gui();
+                } else if matches!(low.as_str(), "approve" | "confirm" | "승인" | "承認") {
+                    self.approve_mcp_hub_call_gui();
+                } else if matches!(low.as_str(), "cancel" | "reject" | "취소" | "中止") {
+                    self.cancel_mcp_hub_call_gui();
+                } else {
+                    let dir = self.config_store.config_dir.clone();
+                    let args_str = parsed.args.clone();
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        let mut p = args_str.split_whitespace();
+                        let sub = p.next().unwrap_or("").to_ascii_lowercase();
+                        let req = match sub.as_str() {
+                            "add" => crate::sstp_server::McpHubActionReq {
+                                action: "add_server".to_string(),
+                                server_id: p.next().map(String::from),
+                                url: p.next().map(String::from),
+                                speak: true,
+                                ..Default::default()
+                            },
+                            "allow" | "deny" => crate::sstp_server::McpHubActionReq {
+                                action: if sub == "allow" {
+                                    "allow_tool".to_string()
+                                } else {
+                                    "deny_tool".to_string()
+                                },
+                                server_id: p.next().map(String::from),
+                                tool_name: p.next().map(String::from),
+                                speak: true,
+                                ..Default::default()
+                            },
+                            "call" => {
+                                let sid = p.next().map(String::from);
+                                let tool = p.next().map(String::from);
+                                let rest: Vec<&str> = p.collect();
+                                let args_val = if rest.is_empty() {
+                                    Some(serde_json::json!({}))
+                                } else {
+                                    serde_json::from_str(&rest.join(" ")).ok()
+                                };
+                                crate::sstp_server::McpHubActionReq {
+                                    action: "call_tool".to_string(),
+                                    server_id: sid,
+                                    tool_name: tool,
+                                    arguments: args_val,
+                                    speak: true,
+                                    ..Default::default()
+                                }
+                            }
+                            _ => crate::sstp_server::McpHubActionReq {
+                                action: "hub".to_string(),
+                                speak: true,
+                                ..Default::default()
+                            },
+                        };
+                        match crate::sstp_server::execute_mcp_hub_action_with_dir(&dir, lang, req) {
+                            Ok((val, script_opt)) => {
+                                let waiting = val
+                                    .get("call")
+                                    .and_then(|c| c.get("waiting_approval"))
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                if waiting {
+                                    let _ = proxy.send_event(UserEvent::AgentBoardUpdated {
+                                        open: true,
+                                        close: false,
+                                        toggle_board: false,
+                                        toggle_engineer: None,
+                                    });
+                                }
+                                let sc = script_opt.unwrap_or_else(|| {
+                                    crate::mcp_client::build_mcp_hub_script(&dir, lang)
+                                });
+                                let _ = proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                                    parse_dialogue(&sc),
+                                ));
+                            }
+                            Err(err) => {
+                                let safe = crate::morning_briefing::escape_sakura_plain(&err);
+                                let msg = format!("\\0\\s[0]⚠ {safe}\\e");
+                                let _ = proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                                    parse_dialogue(&msg),
+                                ));
+                            }
+                        }
+                    });
+                }
+            }
             _ => self.show_slash_palette_in_balloon(),
         }
         true
@@ -8805,6 +9071,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowOrganizerHub,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_mcp_hub.to_string(),
+                cmd: MenuCommand::ShowMcpHub,
+            });
+            rows.push(MenuRow {
                 label: format!(
                     "  {}{}",
                     if self.is_engineer_mode_active() { "✓ " } else { "" },
@@ -9300,6 +9570,11 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_organizer.trim(),
             MenuCommand::ShowOrganizerHub,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_mcp_hub.trim(),
+            MenuCommand::ShowMcpHub,
         );
         add_item(
             &view_sub,
@@ -10306,6 +10581,9 @@ impl AppRuntime {
             }
             MenuCommand::ShowOrganizerHub => {
                 self.show_organizer_hub_in_balloon();
+            }
+            MenuCommand::ShowMcpHub => {
+                self.show_mcp_hub_in_balloon();
             }
             MenuCommand::ToggleEngineerMode => {
                 self.engineer_mode_manual = !self.engineer_mode_manual;
@@ -11752,6 +12030,22 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.undo_organizer_latest_gui();
+                        } else if cid == "__mcp_hub_refresh__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_mcp_hub_in_balloon();
+                        } else if cid == "__mcp_hub_discover_all__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.discover_all_mcp_servers_gui();
+                        } else if cid == "__mcp_hub_approve__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.approve_mcp_hub_call_gui();
+                        } else if cid == "__mcp_hub_cancel__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.cancel_mcp_hub_call_gui();
                         } else if let Some(cmd_name) = cid
                             .strip_prefix("__slash_cmd_")
                             .and_then(|s| s.strip_suffix("__"))
@@ -13140,6 +13434,13 @@ impl AppRuntime {
                     let (_, tools_org_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
                     let _ = tools_org_bmp
                         .save_png(&proof_dir.join("proof-menu-tools-organizer-ko.png"));
+                    m.hovered_idx = m
+                        .rows
+                        .iter()
+                        .position(|r| matches!(r.cmd, MenuCommand::ShowMcpHub));
+                    let (_, tools_mcp_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
+                    let _ = tools_mcp_bmp
+                        .save_png(&proof_dir.join("proof-menu-tools-mcphub-ko.png"));
                 }
                 self.expanded_menu_section = prev_sec;
 
@@ -13288,6 +13589,84 @@ impl AppRuntime {
                         .last_render_bmp
                         .save_png(&proof_dir.join("proof-organizer-hub-ko.png"));
                 }
+
+                let mcp_hub_script = crate::mcp_client::build_mcp_hub_script(
+                    &self.config_store.config_dir,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&mcp_hub_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-mcp-hub-ko.png"));
+                }
+
+                // Purely in-memory Chalkboard preview showing a staged MCP Hub Sentinel approval card
+                let demo_mcp_cb_snap = crate::agent_secretary::AgentBoardSnapshot {
+                    mission: crate::agent_secretary::AgentMission {
+                        id: "mcp-demo".to_string(),
+                        preset_id: None,
+                        title: "MCP 허브 호출: local-notes/create_note".to_string(),
+                        status: crate::agent_secretary::MissionStatus::WaitingApproval,
+                        started_at: "01:15:00".to_string(),
+                        updated_at: "01:15:01".to_string(),
+                        steps: vec![
+                            crate::agent_secretary::MissionStep {
+                                id: 1,
+                                title: "루프백 URL·화이트리스트 검증".to_string(),
+                                detail: "127.0.0.1 전용 경계 확인".to_string(),
+                                permission: crate::agent_secretary::StepPermission::ReadOnly,
+                                status: crate::agent_secretary::StepStatus::Done,
+                                result: "local-notes (127.0.0.1 whitelist OK)".to_string(),
+                            },
+                            crate::agent_secretary::MissionStep {
+                                id: 2,
+                                title: "인자 시크릿·권한 경계 점검".to_string(),
+                                detail: "시크릿·민감경로 0건".to_string(),
+                                permission: crate::agent_secretary::StepPermission::ReadOnly,
+                                status: crate::agent_secretary::StepStatus::Done,
+                                result: "perm=외부 연동".to_string(),
+                            },
+                            crate::agent_secretary::MissionStep {
+                                id: 3,
+                                title: "로컬 MCP 호출 (create_note)".to_string(),
+                                detail: "칠판 1클릭 승인 대기".to_string(),
+                                permission: crate::agent_secretary::StepPermission::ExternalCall,
+                                status: crate::agent_secretary::StepStatus::WaitingApproval,
+                                result: String::new(),
+                            },
+                        ],
+                        pending_approval: Some(crate::agent_secretary::PendingApproval {
+                            step_id: 3,
+                            action_key: "mcp_hub_call".to_string(),
+                            title: "로컬 MCP 외부 툴 호출 승인".to_string(),
+                            summary: "로컬 MCP 'Local Notes'의 'create_note' 툴을 실행할까요?"
+                                .to_string(),
+                            permission: crate::agent_secretary::StepPermission::ExternalCall,
+                            payload_preview: "{\"title\":\"Sprint Review\"}".to_string(),
+                        }),
+                        summary_lines: vec![
+                            "127.0.0.1 루프백 전용 · Deny-by-Default 화이트리스트 통과".to_string(),
+                        ],
+                    },
+                    engineer_mode_auto: true,
+                    recent_audit: Vec::new(),
+                    always_allowed: Vec::new(),
+                };
+                let mut mcp_cb_bmp = RgbaBitmap::new_transparent(16, 16);
+                let _ = crate::agent_secretary::render_chalkboard_into(
+                    &mut mcp_cb_bmp,
+                    &demo_mcp_cb_snap,
+                    &mut self.text_renderer,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+                    2.0,
+                    crate::i18n::UiLang::Ko,
+                    false,
+                );
+                let _ = mcp_cb_bmp.save_png(&proof_dir.join("proof-mcp-approval-chalkboard-ko.png"));
 
                 if let Some(ref gpu) = self.gpu {
                     let mut m = self.manifest.lock().expect("manifest mutex poisoned");
