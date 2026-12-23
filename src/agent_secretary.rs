@@ -22,6 +22,8 @@ pub const CHALKBOARD_MAX_W: u32 = 1200;
 pub const CHALKBOARD_MIN_H: u32 = 400;
 pub const CHALKBOARD_MAX_H: u32 = 860;
 pub const MAX_AUDIT_ENTRIES: usize = 100;
+pub const MAX_MISSION_HISTORY: usize = 20;
+pub const MISSION_HISTORY_FILE: &str = "agent_missions.json";
 
 pub const ENGINEER_SAKURA_SURFACE: i32 = 20;
 pub const ENGINEER_UNYU_SURFACE: i32 = 14;
@@ -330,12 +332,28 @@ struct AgentPolicyFile {
     always_allowed: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AgentMissionHistoryFile {
+    #[serde(default)]
+    missions: Vec<AgentMission>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentBoardSnapshot {
     pub mission: AgentMission,
     pub engineer_mode_auto: bool,
     pub recent_audit: Vec<AuditEntry>,
     pub always_allowed: Vec<String>,
+    #[serde(default)]
+    pub history_count: usize,
+    #[serde(default)]
+    pub history_index: Option<usize>,
+    #[serde(default)]
+    pub viewing_history: bool,
+    #[serde(default)]
+    pub history_pos: usize,
+    #[serde(default)]
+    pub history_total: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -362,18 +380,96 @@ struct AgentRuntime {
     deferred_op: Option<DeferredWriteOp>,
     audit: Vec<AuditEntry>,
     always_allowed: BTreeSet<String>,
+    history: Vec<AgentMission>,
+    history_cursor: Option<usize>,
     storage_dir: Option<PathBuf>,
     last_exported_markdown: Option<String>,
     seq: u64,
 }
 
+fn sanitize_mission_for_archive(src: &AgentMission) -> AgentMission {
+    let mut m = src.clone();
+    m.title = redact_agent_secrets(&clean_line(&m.title, 120));
+    m.pending_approval = None;
+    for s in &mut m.steps {
+        s.title = redact_agent_secrets(&clean_line(&s.title, 120));
+        s.detail = redact_agent_secrets(&clean_line(&s.detail, 140));
+        s.result = redact_agent_secrets(&clean_line(&s.result, 140));
+    }
+    for line in &mut m.summary_lines {
+        *line = redact_agent_secrets(&clean_line(line, 180));
+    }
+    m
+}
+
 impl AgentRuntime {
+    fn live_is_head_of_history(&self) -> bool {
+        self.history
+            .first()
+            .is_some_and(|h| !h.id.is_empty() && h.id == self.mission.id)
+    }
+
+    fn effective_history_position(&self) -> (usize, usize) {
+        let total = self.history.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        match self.history_cursor {
+            Some(idx) if idx < total => (idx + 1, total),
+            _ => {
+                if self.live_is_head_of_history() || self.mission.status == MissionStatus::Idle {
+                    (1, total)
+                } else {
+                    (0, total)
+                }
+            }
+        }
+    }
+
     fn snapshot(&self) -> AgentBoardSnapshot {
+        let (active_mission, viewing_history, valid_idx) = match self.history_cursor {
+            Some(idx) if idx < self.history.len() => (self.history[idx].clone(), true, Some(idx)),
+            _ => (self.mission.clone(), false, None),
+        };
+        let (history_pos, history_total) = self.effective_history_position();
         AgentBoardSnapshot {
-            mission: self.mission.clone(),
+            mission: active_mission,
             engineer_mode_auto: self.mission.status.is_active(),
             recent_audit: self.audit.iter().take(6).cloned().collect(),
             always_allowed: self.always_allowed.iter().cloned().collect(),
+            history_count: self.history.len(),
+            history_index: valid_idx,
+            viewing_history,
+            history_pos,
+            history_total,
+        }
+    }
+
+    fn archive_current_if_meaningful(&mut self) {
+        if self.mission.status == MissionStatus::Idle
+            || self.mission.title.trim().is_empty()
+            || self.mission.steps.is_empty()
+        {
+            return;
+        }
+        let archived = sanitize_mission_for_archive(&self.mission);
+        self.history.retain(|h| h.id != archived.id);
+        self.history.insert(0, archived);
+        self.history.truncate(MAX_MISSION_HISTORY);
+        if let Some(ref dir) = self.storage_dir {
+            let _ = save_mission_history_to(dir, &self.history);
+        }
+    }
+
+    fn set_new_mission(&mut self, new_mission: AgentMission) {
+        self.archive_current_if_meaningful();
+        self.mission = new_mission;
+        self.history_cursor = None;
+        if matches!(
+            self.mission.status,
+            MissionStatus::Completed | MissionStatus::Cancelled | MissionStatus::Failed
+        ) {
+            self.archive_current_if_meaningful();
         }
     }
 
@@ -574,14 +670,198 @@ fn write_atomic_if_changed(dst: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Configure `~/.nanikaai` storage directory and load persisted audit log + always-allowed policy.
+pub fn load_mission_history_from(dir: &Path) -> Vec<AgentMission> {
+    let path = dir.join(MISSION_HISTORY_FILE);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut items = serde_json::from_str::<AgentMissionHistoryFile>(&raw)
+        .map(|f| f.missions)
+        .unwrap_or_default();
+    items.truncate(MAX_MISSION_HISTORY);
+    for m in &mut items {
+        *m = sanitize_mission_for_archive(m);
+    }
+    items
+}
+
+pub fn save_mission_history_to(dir: &Path, history: &[AgentMission]) -> Result<bool, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create agent dir failed: {e}"))?;
+    let mut list: Vec<AgentMission> = history
+        .iter()
+        .take(MAX_MISSION_HISTORY)
+        .map(sanitize_mission_for_archive)
+        .collect();
+    list.truncate(MAX_MISSION_HISTORY);
+    let payload = serde_json::to_string_pretty(&AgentMissionHistoryFile { missions: list })
+        .map_err(|e| format!("serialize agent mission history failed: {e}"))?;
+    let path = dir.join(MISSION_HISTORY_FILE);
+    if fs::read(&path).ok().as_deref() == Some(payload.as_bytes()) {
+        return Ok(false);
+    }
+    write_atomic_if_changed(&path, payload.as_bytes())?;
+    Ok(true)
+}
+
+/// Configure `~/.nanikaai` storage directory and load persisted audit log, always-allowed policy, and mission history.
 pub fn set_agent_storage_dir(dir: PathBuf) {
     let audit = load_audit_log_from(&dir);
     let policy = load_policy_from(&dir);
+    let history = load_mission_history_from(&dir);
     let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
     g.storage_dir = Some(dir);
     g.audit = audit;
     g.always_allowed = policy;
+    g.history = history;
+    g.history_cursor = None;
+}
+
+/// Step through persisted Chalkboard mission history (`delta > 0` = older, `delta < 0` = newer / Live).
+pub fn step_mission_history(delta: isize) -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let len = g.history.len();
+        if len == 0 || delta == 0 {
+            g.snapshot()
+        } else {
+            let live_is_head = g.live_is_head_of_history();
+            let cur = g.history_cursor;
+            if delta > 0 {
+                // Move to older archived mission
+                let next_idx = match cur {
+                    None => {
+                        if live_is_head && len > 1 {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    Some(i) => (i + delta as usize).min(len - 1),
+                };
+                if next_idx == 0 && live_is_head && cur.is_none() {
+                    g.history_cursor = Some(0);
+                } else {
+                    g.history_cursor = Some(next_idx);
+                }
+            } else {
+                // Move to newer archived mission or back to Live
+                let step = delta.unsigned_abs();
+                match cur {
+                    None => {}
+                    Some(i) => {
+                        if i < step || (live_is_head && i <= step) {
+                            g.history_cursor = None;
+                        } else {
+                            g.history_cursor = Some(i - step);
+                        }
+                    }
+                }
+            }
+            g.snapshot()
+        }
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Select a specific archived mission by 0-based index (`None` returns to Live view).
+pub fn select_mission_history(index: Option<usize>) -> Result<AgentBoardSnapshot, String> {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        match index {
+            None => g.history_cursor = None,
+            Some(idx) => {
+                if idx >= g.history.len() {
+                    return Err(format!(
+                        "Mission history index {} out of range (total: {}).",
+                        idx,
+                        g.history.len()
+                    ));
+                }
+                g.history_cursor = Some(idx);
+            }
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    Ok(snap)
+}
+
+/// Compact JSON summary of up to 20 archived Chalkboard missions (newest first).
+pub fn list_mission_history_summaries() -> Vec<Value> {
+    let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+    g.history
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            json!({
+                "index": idx,
+                "id": m.id,
+                "preset_id": m.preset_id,
+                "title": m.title,
+                "status": m.status,
+                "started_at": m.started_at,
+                "updated_at": m.updated_at,
+                "completed_steps": m.completed_count(),
+                "total_steps": m.steps.len(),
+                "progress_pct": m.progress_pct(),
+            })
+        })
+        .collect()
+}
+
+pub fn clear_mission_history() -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.history.clear();
+        g.history_cursor = None;
+        if let Some(ref dir) = g.storage_dir {
+            let _ = save_mission_history_to(dir, &g.history);
+        }
+        g.record_audit("history_clear", "cleared", "agent_missions.json");
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Concise zero-gap Sakura Script balloon overview of recent Chalkboard mission history.
+pub fn build_mission_history_balloon_script(lang: UiLang) -> String {
+    let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let total = g.history.len();
+    let esc = morning_briefing::escape_sakura_plain;
+    if total == 0 {
+        return match lang {
+            UiLang::Ko => "\\_q\\0\\s[20]📜 칠판 미션 이력이 아직 없어요. 비서 프리셋이나 /do로 작업을 실행하면 최대 20건까지 자동 저장돼요!\\q[🖍 칠판 열기,__agent_open_board__]\\_q\\e".to_string(),
+            UiLang::Ja => "\\_q\\0\\s[20]📜 黒板ミッション履歴はまだありません。秘書プリセットや /do 実行で最大20件まで自動保存されます！\\q[🖍 黒板を開く,__agent_open_board__]\\_q\\e".to_string(),
+            UiLang::En => "\\_q\\0\\s[20]📜 No Chalkboard mission history yet. Completed missions are saved automatically (up to 20)!\\q[🖍 Open Chalkboard,__agent_open_board__]\\_q\\e".to_string(),
+        };
+    }
+    let mut out = match lang {
+        UiLang::Ko => format!(
+            "\\_q\\0\\s[20]📜 칠판 미션 히스토리 ({total}건 저장 · 최대 {MAX_MISSION_HISTORY}건)\\n칠판 상단 [◀]/[▶]으로 언제든 이전 리포트를 열람·복사할 수 있어요."
+        ),
+        UiLang::Ja => format!(
+            "\\_q\\0\\s[20]📜 黒板ミッション履歴（{total}件保存・最大{MAX_MISSION_HISTORY}件）\\n黒板上部の [◀]/[▶] からいつでも過去レポートを再閲覧・コピーできます。"
+        ),
+        UiLang::En => format!(
+            "\\_q\\0\\s[20]📜 Chalkboard Mission History ({total} saved · max {MAX_MISSION_HISTORY})\\nUse [◀]/[▶] on the Chalkboard header to browse & copy past reports."
+        ),
+    };
+    for (idx, m) in g.history.iter().take(3).enumerate() {
+        let lbl = esc(&truncate_chars(&m.title, 24));
+        let st = m.status.label(lang);
+        out.push_str(&format!(
+            "\\q[#{idx_disp} [{st}] {lbl},__agent_hist_{idx}__]",
+            idx_disp = idx + 1
+        ));
+    }
+    match lang {
+        UiLang::Ko => out.push_str("\\q[🖍 칠판 열기,__agent_open_board__]\\_q\\1\\s[14]지난 작업 결과도 바로 다시 꺼내 볼 수 있어요!\\e"),
+        UiLang::Ja => out.push_str("\\q[🖍 黒板を開く,__agent_open_board__]\\_q\\1\\s[14]過去の作業レポートもすぐ見返せるよ！\\e"),
+        UiLang::En => out.push_str("\\q[🖍 Open Chalkboard,__agent_open_board__]\\_q\\1\\s[14]Reopen and copy any past report in 1 click!\\e"),
+    }
+    out
 }
 
 pub fn current_agent_snapshot() -> AgentBoardSnapshot {
@@ -719,8 +999,9 @@ pub fn start_custom_mission(
             }
         }
 
-        g.mission = AgentMission {
-            id: format!("mission-{}", g.seq),
+        let seq = g.seq;
+        g.set_new_mission(AgentMission {
+            id: format!("mission-{seq}"),
             preset_id: None,
             title: final_title.clone(),
             status: mission_status,
@@ -733,7 +1014,7 @@ pub fn start_custom_mission(
                 UiLang::Ja => "エンジニアモードで黒板に進捗を記録中です。".to_string(),
                 UiLang::En => "Tracking live progress on the Engineer Chalkboard.".to_string(),
             }],
-        };
+        });
         g.deferred_op = deferred;
         g.record_audit("mission_start", "started", &final_title);
         g.snapshot()
@@ -765,6 +1046,7 @@ pub fn update_mission_step(
         if status == StepStatus::Failed {
             g.mission.status = MissionStatus::Failed;
             g.mission.pending_approval = None;
+            g.archive_current_if_meaningful();
         } else if status == StepStatus::WaitingApproval {
             g.mission.status = MissionStatus::WaitingApproval;
         } else if g
@@ -775,6 +1057,7 @@ pub fn update_mission_step(
         {
             g.mission.status = MissionStatus::Completed;
             g.mission.pending_approval = None;
+            g.archive_current_if_meaningful();
         } else if g.mission.pending_approval.is_none() {
             g.mission.status = MissionStatus::Running;
         }
@@ -1001,8 +1284,9 @@ pub fn run_secretary_preset(
                 )
             };
 
-            g.mission = AgentMission {
-                id: format!("preset-morning-{}", g.seq),
+            let seq = g.seq;
+            g.set_new_mission(AgentMission {
+                id: format!("preset-morning-{seq}"),
                 preset_id: Some(preset.id().to_string()),
                 title: title.clone(),
                 status: mission_status,
@@ -1011,7 +1295,7 @@ pub fn run_secretary_preset(
                 steps,
                 pending_approval: pending,
                 summary_lines,
-            };
+            });
             g.deferred_op = deferred;
             g.record_audit("preset_morning_prep", "executed", &title);
             g.snapshot()
@@ -1129,8 +1413,9 @@ pub fn run_secretary_preset(
                         )
                     };
 
-                    g.mission = AgentMission {
-                        id: format!("preset-clip-{}", g.seq),
+                    let seq = g.seq;
+                    g.set_new_mission(AgentMission {
+                        id: format!("preset-clip-{seq}"),
                         preset_id: Some(preset.id().to_string()),
                         title: title.clone(),
                         status: mission_status,
@@ -1139,12 +1424,13 @@ pub fn run_secretary_preset(
                         steps,
                         pending_approval: pending,
                         summary_lines,
-                    };
+                    });
                     g.deferred_op = deferred;
                 }
                 Err(_) => {
-                    g.mission = AgentMission {
-                        id: format!("preset-clip-{}", g.seq),
+                    let seq = g.seq;
+                    g.set_new_mission(AgentMission {
+                        id: format!("preset-clip-{seq}"),
                         preset_id: Some(preset.id().to_string()),
                         title: title.clone(),
                         status: MissionStatus::Completed,
@@ -1172,7 +1458,7 @@ pub fn run_secretary_preset(
                             UiLang::Ja => "テキストをコピーしてから [📥 クリップ] を押してください。".to_string(),
                             UiLang::En => "Copy notes or tasks, then click [📥 Clipboard].".to_string(),
                         }],
-                    };
+                    });
                     g.deferred_op = None;
                 }
             }
@@ -1247,8 +1533,9 @@ pub fn run_secretary_preset(
                 },
             }];
 
-            g.mission = AgentMission {
-                id: format!("preset-notes-{}", g.seq),
+            let seq = g.seq;
+            g.set_new_mission(AgentMission {
+                id: format!("preset-notes-{seq}"),
                 preset_id: Some(preset.id().to_string()),
                 title: title.clone(),
                 status: MissionStatus::Completed,
@@ -1257,7 +1544,7 @@ pub fn run_secretary_preset(
                 steps,
                 pending_approval: None,
                 summary_lines,
-            };
+            });
             g.deferred_op = None;
             g.record_audit("preset_knowledge_audit", "auto_completed", &title);
             g.snapshot()
@@ -1372,8 +1659,9 @@ pub fn run_secretary_preset(
                 )
             };
 
-            g.mission = AgentMission {
-                id: format!("preset-wrapup-{}", g.seq),
+            let seq = g.seq;
+            g.set_new_mission(AgentMission {
+                id: format!("preset-wrapup-{seq}"),
                 preset_id: Some(preset.id().to_string()),
                 title: title.clone(),
                 status: mission_status,
@@ -1395,7 +1683,7 @@ pub fn run_secretary_preset(
                         focus.today_focus_mins, wellness.today_total, done_tasks, total_tasks
                     ),
                 }],
-            };
+            });
             g.deferred_op = deferred;
             g.record_audit("preset_daily_wrapup", "executed", &title);
             g.snapshot()
@@ -1489,6 +1777,7 @@ pub fn resolve_pending_approval(
                 .all(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
             {
                 g.mission.status = MissionStatus::Completed;
+                g.archive_current_if_meaningful();
             } else {
                 g.mission.status = MissionStatus::Running;
             }
@@ -1522,6 +1811,7 @@ pub fn resolve_pending_approval(
             } else {
                 g.mission.status = MissionStatus::Cancelled;
             }
+            g.archive_current_if_meaningful();
             g.record_audit(&pending.action_key, "rejected", &pending.title);
         }
 
@@ -1549,6 +1839,7 @@ pub fn cancel_active_mission(lang: UiLang) -> AgentBoardSnapshot {
             }
         }
         let title = g.mission.title.clone();
+        g.archive_current_if_meaningful();
         g.record_audit("mission_cancel", "cancelled", &title);
         g.snapshot()
     };
@@ -1608,6 +1899,12 @@ pub fn agent_snapshot_json(snap: &AgentBoardSnapshot) -> Value {
         "progress_pct": snap.mission.progress_pct(),
         "completed_steps": snap.mission.completed_count(),
         "total_steps": snap.mission.steps.len(),
+        "history_count": snap.history_count,
+        "history_index": snap.history_index,
+        "viewing_history": snap.viewing_history,
+        "history_pos": snap.history_pos,
+        "history_total": snap.history_total,
+        "history": list_mission_history_summaries(),
         "recent_audit": snap.recent_audit,
         "always_allowed": snap.always_allowed,
         "presets": SecretaryPreset::ALL.iter().map(|p| json!({
@@ -1719,6 +2016,9 @@ impl LogicalRect {
 pub struct ChalkboardHitMap {
     pub close: LogicalRect,
     pub md_copy: LogicalRect,
+    pub hist_prev: Option<LogicalRect>,
+    pub hist_next: Option<LogicalRect>,
+    pub hist_live: Option<LogicalRect>,
     pub approve_once: Option<LogicalRect>,
     pub approve_always: Option<LogicalRect>,
     pub reject: Option<LogicalRect>,
@@ -1731,6 +2031,9 @@ pub struct ChalkboardHitMap {
 pub enum ChalkboardClickAction {
     Close,
     CopyMarkdown,
+    HistoryPrev,
+    HistoryNext,
+    HistoryLive,
     ApproveOnce,
     ApproveAlways,
     Reject,
@@ -1747,6 +2050,21 @@ impl ChalkboardHitMap {
         }
         if self.md_copy.contains(lx, ly) {
             return ChalkboardClickAction::CopyMarkdown;
+        }
+        if let Some(r) = self.hist_prev {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::HistoryPrev;
+            }
+        }
+        if let Some(r) = self.hist_next {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::HistoryNext;
+            }
+        }
+        if let Some(r) = self.hist_live {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::HistoryLive;
+            }
         }
         if let Some(r) = self.approve_once {
             if r.contains(lx, ly) {
@@ -1847,7 +2165,6 @@ pub fn render_chalkboard_into(
         sc(9.0),
         [146, 98, 58, 255],
     );
-    // Subtle wood grain highlight stripes along top and side frame
     fill_rect(
         &mut canvas.data,
         w,
@@ -1859,7 +2176,7 @@ pub fn render_chalkboard_into(
         [182, 130, 82, 145],
     );
 
-    // 3. Dark slate-green chalkboard interior with subtle vertical classroom vignette
+    // 3. Dark slate-green chalkboard interior with zero-alloc fixed-point vignette
     fill_rounded_rect(
         &mut canvas.data,
         w,
@@ -1876,15 +2193,15 @@ pub fn render_chalkboard_into(
     let bx1 = sc(board_x + board_w).min(w as i32) as u32;
     let by1 = sc(board_y + board_h).min(h as i32) as u32;
     let bh_span = (by1.saturating_sub(by0)).max(1) as f32;
-    let bw_span = (bx1.saturating_sub(bx0)).max(1) as f32;
-    let inv_bw = 1.0 / bw_span;
+    let bw_span = (bx1.saturating_sub(bx0)).max(1) as i32;
+    let half_bw = (bw_span / 2).max(1);
     let row_stride = (w as usize) * 4;
     for py in by0..by1 {
         let ty = (py - by0) as f32 / bh_span;
         let base_r = (29.0 - ty * 8.0) as i32;
         let base_g = (62.0 - ty * 15.0) as i32;
         let base_b = (47.0 - ty * 12.0) as i32;
-        let cy_term = 1.0 - (ty - 0.44).abs() * 1.1;
+        let cy_glow_fp = ((1.0 - (ty - 0.44).abs() * 1.1) * 2048.0) as i32;
         let py_hash = py.wrapping_mul(668265263);
         let row_start = (py as usize) * row_stride + (bx0 as usize) * 4;
         let row_end = (py as usize) * row_stride + (bx1 as usize) * 4;
@@ -1893,8 +2210,9 @@ pub fn render_chalkboard_into(
         }
         for (off, pix) in canvas.data[row_start..row_end].chunks_exact_mut(4).enumerate() {
             let px = bx0 + off as u32;
-            let cx_d = ((off as f32) * inv_bw - 0.5).abs();
-            let glow = ((cy_term - cx_d * 1.3).max(0.0) * 8.0) as i32;
+            let dx = (off as i32 - half_bw).abs();
+            let cx_term = (dx * 1331) / half_bw;
+            let glow = ((cy_glow_fp - cx_term).max(0) * 8) >> 11;
             let dust = if (((px.wrapping_mul(374761393) ^ py_hash) >> 24) & 0x07) == 0 {
                 4
             } else {
@@ -1969,6 +2287,123 @@ pub fn render_chalkboard_into(
         [244, 250, 240, 255],
     );
 
+    // 4.5. Header Mission History Pager ([◀] pos/N [▶]) when archived missions exist
+    let mut hist_prev_rect: Option<LogicalRect> = None;
+    let mut hist_next_rect: Option<LogicalRect> = None;
+    let mut hist_live_rect: Option<LogicalRect> = None;
+    let controls_left_x = if snap.history_total > 0 {
+        let btn_w = 22.0;
+        let mid_w = 46.0;
+        let gap = 3.0;
+        let next_r = LogicalRect {
+            x: md_rect.x - 8.0 - btn_w,
+            y: board_y + 10.0,
+            w: btn_w,
+            h: 24.0,
+        };
+        let mid_r = LogicalRect {
+            x: next_r.x - gap - mid_w,
+            y: board_y + 10.0,
+            w: mid_w,
+            h: 24.0,
+        };
+        let prev_r = LogicalRect {
+            x: mid_r.x - gap - btn_w,
+            y: board_y + 10.0,
+            w: btn_w,
+            h: 24.0,
+        };
+        hist_prev_rect = Some(prev_r);
+        hist_next_rect = Some(next_r);
+        if snap.viewing_history {
+            hist_live_rect = Some(mid_r);
+        }
+        let pager_bg = if snap.viewing_history {
+            [42, 86, 108, 225]
+        } else {
+            [42, 76, 60, 210]
+        };
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(prev_r.x),
+            sc(prev_r.y),
+            sc(prev_r.w),
+            sc(prev_r.h),
+            sc(5.0),
+            pager_bg,
+        );
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            "◀",
+            sc(prev_r.x + 5.0),
+            sc(prev_r.y + 4.5),
+            16.0 * s,
+            11.0 * s,
+            [240, 248, 242, 255],
+        );
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(mid_r.x),
+            sc(mid_r.y),
+            sc(mid_r.w),
+            sc(mid_r.h),
+            sc(5.0),
+            if snap.viewing_history {
+                [36, 72, 92, 220]
+            } else {
+                [30, 58, 45, 200]
+            },
+        );
+        let pos_lbl = if snap.history_pos == 0 {
+            format!("L/{}", snap.history_total)
+        } else {
+            format!("{}/{}", snap.history_pos, snap.history_total)
+        };
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            &pos_lbl,
+            sc(mid_r.x + 6.0),
+            sc(mid_r.y + 4.5),
+            (mid_r.w - 8.0) * s,
+            11.0 * s,
+            if snap.viewing_history {
+                [168, 232, 255, 255]
+            } else {
+                [230, 242, 232, 245]
+            },
+        );
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(next_r.x),
+            sc(next_r.y),
+            sc(next_r.w),
+            sc(next_r.h),
+            sc(5.0),
+            pager_bg,
+        );
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            "▶",
+            sc(next_r.x + 6.0),
+            sc(next_r.y + 4.5),
+            16.0 * s,
+            11.0 * s,
+            [240, 248, 242, 255],
+        );
+        prev_r.x
+    } else {
+        md_rect.x
+    };
+
     // 5. Chalkboard Header Title & Mission Status Pill
     let inner_x = board_x + 18.0;
     let inner_w = board_w - 36.0;
@@ -1978,33 +2413,47 @@ pub fn render_chalkboard_into(
         UiLang::En => "🖍 AI Secretary Chalkboard",
     };
     let mission = &snap.mission;
-    let status_txt = format!("[{}]", mission.status.label(lang));
-    let status_col = match mission.status {
-        MissionStatus::WaitingApproval => [255, 178, 134, 255],
-        MissionStatus::Completed => [152, 242, 186, 255],
-        MissionStatus::Running => [255, 236, 146, 255],
-        MissionStatus::Failed => [255, 142, 142, 255],
-        _ => [212, 228, 220, 240],
+    let status_txt = if snap.viewing_history {
+        match lang {
+            UiLang::Ko => format!("[이력·{}]", mission.status.label(lang)),
+            UiLang::Ja => format!("[履歴·{}]", mission.status.label(lang)),
+            UiLang::En => format!("[HIST·{}]", mission.status.label(lang)),
+        }
+    } else {
+        format!("[{}]", mission.status.label(lang))
+    };
+    let status_col = if snap.viewing_history {
+        [158, 226, 255, 255]
+    } else {
+        match mission.status {
+            MissionStatus::WaitingApproval => [255, 178, 134, 255],
+            MissionStatus::Completed => [152, 242, 186, 255],
+            MissionStatus::Running => [255, 236, 146, 255],
+            MissionStatus::Failed => [255, 142, 142, 255],
+            _ => [212, 228, 220, 240],
+        }
     };
 
+    let status_w = if snap.viewing_history { 108.0 } else { 88.0 };
+    let status_x = (controls_left_x - status_w - 6.0).max(inner_x + 150.0);
     draw_chalk_text(
         canvas,
         text_renderer,
         header_title,
         sc(inner_x),
         sc(board_y + 11.0),
-        (md_rect.x - inner_x - 108.0).max(160.0) * s,
-        16.0 * s,
+        (status_x - inner_x - 6.0).max(120.0) * s,
+        15.5 * s,
         [255, 238, 156, 255],
     );
     draw_chalk_text(
         canvas,
         text_renderer,
         &status_txt,
-        sc(md_rect.x - 98.0),
+        sc(status_x),
         sc(board_y + 13.0),
-        92.0 * s,
-        12.5 * s,
+        status_w * s,
+        12.0 * s,
         status_col,
     );
 
@@ -2194,6 +2643,9 @@ pub fn render_chalkboard_into(
     let mut hit = ChalkboardHitMap {
         close: close_rect,
         md_copy: md_rect,
+        hist_prev: hist_prev_rect,
+        hist_next: hist_next_rect,
+        hist_live: hist_live_rect,
         approve_once: None,
         approve_always: None,
         reject: None,
@@ -2546,6 +2998,15 @@ fn fill_rect(
         }
         for pix in rgba[s..e].chunks_exact_mut(4) {
             let da = pix[3] as u32;
+            if da == 255 {
+                let rx = sr + pix[0] as u32 * inv + 128;
+                let gx = sg + pix[1] as u32 * inv + 128;
+                let bx = sb + pix[2] as u32 * inv + 128;
+                pix[0] = ((rx + (rx >> 8)) >> 8) as u8;
+                pix[1] = ((gx + (gx >> 8)) >> 8) as u8;
+                pix[2] = ((bx + (bx >> 8)) >> 8) as u8;
+                continue;
+            }
             let da_inv = (da * inv + 127) / 255;
             let out_a = sa + da_inv;
             if out_a == 0 {

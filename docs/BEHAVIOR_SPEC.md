@@ -1,7 +1,7 @@
 # 何か藍 (`NanikaAi`) — 現行動作仕様および自動検証基準 (`BEHAVIOR_SPEC`)
 
-- **Document Version**: `v1.34.0`
-- **Target Software**: `nanikaai` `v0.1.30+`
+- **Document Version**: `v1.35.0`
+- **Target Software**: `nanikaai` `v0.1.31+`
 - **Purpose**: テスト実行前の機密・個人情報・AI指示配置境界検査（Phase 0）、改修後の自動動作確認テスト（`cargo test` / `--smoke-test` / 静的監査）における合否基準、変更内容に応じた検証ティアおよび結果報告様式を定義する。
 
 ---
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 現行動作仕様および判定基準一覧（67 項目）
+## 2. 現行動作仕様および判定基準一覧（68 項目）
 
 | 仕様 ID | 領域 | 期待される現行動作（仕様） | 合格基準（パス条件） | 検証手段 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -90,6 +90,7 @@
 | `SPEC-AGT-02` | バックグラウンド予約 AI 秘書ルーチンスケジューラ（朝整理・日次締め・週次整理＋黒板＆承認ゲート連動） | 100% Safe Rust モジュール（`src/agent_routines.rs`）で既定 OFF（オプトイン）のローカル時刻/曜日別ルーチン（既定 4 種＋カスタム最大 12 件・`~/.nanikaai/agent_routines.json` 同一内容書込スキップ付き原子保存・実行ログ最大 30 件）を管理し、おやすみ・全画面・ポモドーロ集中・感情朗読・入力欄表示・実行中ミッション時は自動延期（180 分キャッチアップ窓＋同日 1 回重複抑止）のうえ、到達時に作業黒板とエンジニアモードへ静かに報告すること。無効時はロックフリー `AtomicBool` によりディスク I/O ゼロとし、吹き出しハブ・右クリック/トレイメニュー・`/routine`（16 種目）・`GET/POST /api/routines`・MCP `nanikaai_routines`（23 ツール目）・`nanikaai://routines`（15 リソース目）を提供すること | 既定 OFF・同一内容書込スキップ原子保存・抑止時延期/キャッチアップ窓/曜日判定/同日重複抑止、`GET/POST /api/routines`（正常 `200`・不正時刻/組込削除 `400`）、`/routine` コマンド、MCP 23 ツール・15 リソース全件が PASS すること | `behavior_spec` (`spec_agt_02_scheduled_background_secretary_routines_api_and_mcp`) / unit tests |
 | `SPEC-AGT-03` | ローカルフォルダ・文書整理秘書（ドライラン確認＋1クリック承認＋上書き回避＋安全 Undo ロールバック） | 100% Safe Rust モジュール（`src/folder_organizer.rs`）でユーザー明示指定フォルダ配下の通常ファイルをカテゴリ別または月別（`YYYY-MM`）へ無削除・上書き回避連番付きで分類計画（ドライラン）を作成し、作業黒板と吹き出しで 1 クリック承認を得た後にのみ安全移動して `~/.nanikaai/agent_undo.json`（最大 20 バッチ・同一内容書込スキップ付き原子保存）へ記録、いつでも 1 クリック Undo で完全復元＆空フォルダ清掃を行うこと。システム領域・ホーム直下・シンボリックリンク・`.ssh`/`.aws`/`.nanikaai`/`.env`/秘密鍵を完全遮断し、`/organize`（17 種目）・`GET/POST /api/organize`・MCP `nanikaai_folder_organizer`（24 ツール目）・`nanikaai://organizer/history`（16 リソース目）を提供すること | システム領域/`.ssh`/`.env`/鍵遮断、ドライラン非破壊確認、既存同名ファイル無上書き（`(1)` 連番回避）、`agent_undo.json` 原子保存、1 クリック Undo 復元＆空フォルダ削除、`/organize` コマンド、HTTP `GET/POST /api/organize` および MCP 24 ツール・16 リソース全件が PASS すること | `behavior_spec` (`spec_agt_03_local_folder_organizer_dry_run_approval_and_undo_api_and_mcp`) / unit tests |
 | `SPEC-AGT-04` | 外部ローカル MCP クライアントハブ（127.0.0.1 限定ホワイトリストツールブリッジ＋黒板承認ゲート） | 100% Safe Rust モジュール（`src/mcp_client.rs`）でループバック限定（`127.0.0.1`/`localhost`/`[::1]`、外部・非公開 LAN・クラウドメタデータ・`file://`・埋込資格情報を厳格遮断）の外部ローカル MCP サーバー（最大 8 件・`~/.nanikaai/mcp_hub.json` 同一内容書込スキップ付き原子保存）を登録・探索（`initialize`＋`tools/list`）し、Deny-by-Default ホワイトリスト（最大 64 ツール/サーバー）に明示許可されたツールのみ呼び出すこと。読取専用ツールは 2.5 秒タイムアウト・16 KiB 上限で即時実行し応答を機密マスク＆`<untrusted_data source="external_mcp">` で隔離、書込・外部・不明ツールは作業黒板 Sentinel 承認ゲート（`action_key = "mcp_hub_call"`）で一時停止して 1 クリック承認後にのみ実行し、引数内シークレット/機密パスを事前遮断する。吹き出しハブ・右クリック/トレイメニュー・`/mcp`（18 種目）・`GET/POST /api/mcp-hub`・MCP `nanikaai_mcp_hub`（25 ツール目）・`nanikaai://mcp-hub`（17 リソース目）を提供すること | SSRF/非ループバック URL 全件 `400` 遮断、探索時自動許可ゼロ（Deny-by-Default）、未許可ツール `400` 遮断、読取専用即時実行＋シークレットマスク＆`<untrusted_data>` 隔離、引数機密パス/鍵 `400` 遮断、書込ツールの黒板承認待機（未承認時呼出 `0` 回）→ 1 クリック承認実行、`/mcp` コマンド、HTTP `GET/POST /api/mcp-hub` および MCP 25 ツール・17 リソース全件が PASS すること | `behavior_spec` (`spec_agt_04_external_local_mcp_client_hub_whitelist_and_approval_gate`) / unit tests |
+| `SPEC-AGT-05` | 黒板ミッション履歴ページャー（直近 20 件永続化）＆完了レポート 1 クリック再閲覧・コピー | `src/agent_secretary.rs` の作業黒板ウィンドウにて完了・中止・失敗した AI 秘書ミッション（最大 20 件）を機密マスク済み＆同一内容書込スキップ付き原子保存（`~/.nanikaai/agent_missions.json`）で永続化し、黒板ヘッダーの `[◀]` `pos/N` `[▶]` ページャーから過去ミッションの進捗・ステップ結果を切替閲覧および `[📋 MD]` で 1 クリック Markdown コピー（履歴バッジ `[履歴·完了]` 表示・`520px` 最小幅含む非重畳レイアウト）できること。`/do history`、HTTP `GET/POST /api/agent`（`history`・`select_history`・`step_history`・`clear_history`）、および MCP `nanikaai_agent_mission`・`nanikaai://agent/missions` から履歴参照・切替・範囲外 `400` 拒否が動作すること | 20 件上限永続化・再読込復元・機密トークン自動マスク・同一内容書込スキップ、`[◀]`/`[▶]` ページャー描画＆最小幅 `520px` 非重畳ヒット判定、過去ミッションの Markdown 出力、`/do history`、HTTP `/api/agent`（正常 `200`・範囲外 `400`）および MCP `nanikaai_agent_mission`・`nanikaai://agent/missions` が全件 PASS すること | `behavior_spec` (`spec_agt_05_chalkboard_mission_history_persistence_pager_api_and_mcp`) / unit tests |
 
 ---
 

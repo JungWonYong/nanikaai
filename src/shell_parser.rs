@@ -185,6 +185,10 @@ impl RgbaBitmap {
                     continue;
                 }
                 let da = d_slice[o + 3] as u32;
+                if da == 0 {
+                    d_slice[o..o + 4].copy_from_slice(&s_slice[o..o + 4]);
+                    continue;
+                }
                 let sr = s_slice[o] as u32;
                 let sg = s_slice[o + 1] as u32;
                 let sb = s_slice[o + 2] as u32;
@@ -193,13 +197,23 @@ impl RgbaBitmap {
                 let db = d_slice[o + 2] as u32;
 
                 let inv_sa = 255 - sa;
-                let out_a = sa + (da * inv_sa + 127) / 255;
+                if da == 255 {
+                    let rx = sr * sa + dr * inv_sa + 128;
+                    let gx = sg * sa + dg * inv_sa + 128;
+                    let bx = sb * sa + db * inv_sa + 128;
+                    d_slice[o] = ((rx + (rx >> 8)) >> 8) as u8;
+                    d_slice[o + 1] = ((gx + (gx >> 8)) >> 8) as u8;
+                    d_slice[o + 2] = ((bx + (bx >> 8)) >> 8) as u8;
+                    continue;
+                }
+                let da_inv = (da * inv_sa + 127) / 255;
+                let out_a = sa + da_inv;
                 if out_a == 0 {
                     d_slice[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
                 } else {
-                    let r_num = sr * sa + (dr * da * inv_sa + 127) / 255;
-                    let g_num = sg * sa + (dg * da * inv_sa + 127) / 255;
-                    let b_num = sb * sa + (db * da * inv_sa + 127) / 255;
+                    let r_num = sr * sa + dr * da_inv;
+                    let g_num = sg * sa + dg * da_inv;
+                    let b_num = sb * sa + db * da_inv;
                     d_slice[o] = (r_num / out_a).min(255) as u8;
                     d_slice[o + 1] = (g_num / out_a).min(255) as u8;
                     d_slice[o + 2] = (b_num / out_a).min(255) as u8;
@@ -290,11 +304,11 @@ impl RgbaBitmap {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        let stride = (self.width as usize) * 4;
+        let row_start = (x0 as usize) * 4;
+        let row_end = (x1 as usize) * 4;
         if a == 255 {
             let px = [r, g, b, 255];
-            let stride = (self.width as usize) * 4;
-            let row_start = (x0 as usize) * 4;
-            let row_end = (x1 as usize) * 4;
             for py in y0..y1 {
                 let off = (py as usize) * stride;
                 for chunk in self.data[off + row_start..off + row_end].chunks_exact_mut(4) {
@@ -303,9 +317,35 @@ impl RgbaBitmap {
             }
             return;
         }
+        let sa = a as u32;
+        let inv_sa = 255 - sa;
+        let sr = r as u32 * sa;
+        let sg = g as u32 * sa;
+        let sb = b as u32 * sa;
+        let raw_px = [r, g, b, a];
         for py in y0..y1 {
-            for px in x0..x1 {
-                self.blend_pixel(px as i32, py as i32, r, g, b, a);
+            let off = (py as usize) * stride;
+            for chunk in self.data[off + row_start..off + row_end].chunks_exact_mut(4) {
+                let da = chunk[3] as u32;
+                if da == 0 {
+                    chunk.copy_from_slice(&raw_px);
+                } else if da == 255 {
+                    let rx = sr + chunk[0] as u32 * inv_sa + 128;
+                    let gx = sg + chunk[1] as u32 * inv_sa + 128;
+                    let bx = sb + chunk[2] as u32 * inv_sa + 128;
+                    chunk[0] = ((rx + (rx >> 8)) >> 8) as u8;
+                    chunk[1] = ((gx + (gx >> 8)) >> 8) as u8;
+                    chunk[2] = ((bx + (bx >> 8)) >> 8) as u8;
+                } else {
+                    let da_inv = (da * inv_sa + 127) / 255;
+                    let out_a = sa + da_inv;
+                    if out_a > 0 {
+                        chunk[0] = ((sr + chunk[0] as u32 * da_inv) / out_a).min(255) as u8;
+                        chunk[1] = ((sg + chunk[1] as u32 * da_inv) / out_a).min(255) as u8;
+                        chunk[2] = ((sb + chunk[2] as u32 * da_inv) / out_a).min(255) as u8;
+                        chunk[3] = out_a.min(255) as u8;
+                    }
+                }
             }
         }
     }

@@ -962,9 +962,39 @@ pub fn execute_agent_action_with_dir(
             let snap = crate::agent_secretary::clear_always_allowed_policy(req.action_key.as_deref());
             (snap, false)
         }
+        "history" => {
+            let snap = crate::agent_secretary::current_agent_snapshot();
+            let mut val = crate::agent_secretary::agent_snapshot_json(&snap);
+            let script_opt = if req.speak {
+                let script = crate::agent_secretary::build_mission_history_balloon_script(lang);
+                if let Some(m) = val.as_object_mut() {
+                    m.insert("script".to_string(), json!(script));
+                }
+                Some(script)
+            } else {
+                None
+            };
+            if let Some(m) = val.as_object_mut() {
+                m.insert("action".to_string(), json!("history"));
+            }
+            return Ok((val, script_opt));
+        }
+        "select_history" => {
+            let snap = crate::agent_secretary::select_mission_history(req.history_index)?;
+            (snap, false)
+        }
+        "step_history" => {
+            let delta = req.delta.unwrap_or(1);
+            let snap = crate::agent_secretary::step_mission_history(delta);
+            (snap, false)
+        }
+        "clear_history" => {
+            let snap = crate::agent_secretary::clear_mission_history();
+            (snap, false)
+        }
         other => {
             return Err(format!(
-                "Invalid agent action '{other}' (expected status|preset|start|update_step|request_approval|approve|approve_always|reject|cancel|clear_policy|open_board|close_board|toggle_board|engineer_mode)"
+                "Invalid agent action '{other}' (expected status|preset|start|update_step|request_approval|approve|approve_always|reject|cancel|clear_policy|history|select_history|step_history|clear_history|open_board|close_board|toggle_board|engineer_mode)"
             ));
         }
     };
@@ -1349,6 +1379,13 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
                     action: "open_board".to_string(),
                     lang: req.lang.clone(),
                     speak: req.speak,
+                    ..Default::default()
+                }
+            } else if matches!(first_tok.as_str(), "history" | "hist" | "log" | "이력" | "履歴") {
+                AgentActionReq {
+                    action: "history".to_string(),
+                    lang: req.lang.clone(),
+                    speak: true,
                     ..Default::default()
                 }
             } else if matches!(first_tok.as_str(), "approve" | "allow" | "ok" | "허용" | "許可") {
@@ -1855,6 +1892,10 @@ pub struct AgentActionReq {
     pub clipboard_text: Option<String>,
     #[serde(default)]
     pub allow_always: bool,
+    #[serde(default)]
+    pub history_index: Option<usize>,
+    #[serde(default)]
+    pub delta: Option<isize>,
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]

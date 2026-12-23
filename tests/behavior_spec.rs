@@ -8700,3 +8700,262 @@ fn spec_agt_04_external_local_mcp_client_hub_whitelist_and_approval_gate() {
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_cfg);
 }
+
+#[test]
+fn spec_agt_05_chalkboard_mission_history_persistence_pager_api_and_mcp() {
+    use nanikaai::agent_secretary::{
+        build_mission_history_balloon_script, clear_mission_history, current_agent_snapshot,
+        export_mission_markdown, list_mission_history_summaries, load_mission_history_from,
+        render_chalkboard_into, run_secretary_preset, save_mission_history_to,
+        select_mission_history, set_agent_storage_dir, start_custom_mission, step_mission_history,
+        update_mission_step, ChalkboardClickAction, SecretaryPreset, StepPermission, StepStatus,
+        CHALKBOARD_LOGICAL_H, CHALKBOARD_LOGICAL_W, CHALKBOARD_MIN_H, CHALKBOARD_MIN_W,
+        MAX_MISSION_HISTORY,
+    };
+    use nanikaai::gui::TextRenderer;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::shell_parser::RgbaBitmap;
+    use nanikaai::sstp_server::{
+        execute_agent_action_with_dir, start_dual_server, AgentActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+
+    let _guard = nanikaai::agent_secretary::acquire_test_lock();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanikaai_spec_agt_05_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    set_agent_storage_dir(tmp_dir.clone());
+    let _ = clear_mission_history();
+
+    // 1. Run 22 missions -> persisted capped at MAX_MISSION_HISTORY (20) with secrets masked
+    let fake_secret = ["sk", "-proj-999988887777666655554444"].concat();
+    for i in 1..=22 {
+        let title = if i == 21 {
+            format!("Audit #{i} token {fake_secret}")
+        } else {
+            format!("Mission Report #{i}")
+        };
+        let _ = start_custom_mission(
+            &title,
+            &[format!("Step A-{i}")],
+            StepPermission::ReadOnly,
+            None,
+            UiLang::Ko,
+        );
+        let _ = update_mission_step(1, StepStatus::Done, Some(&format!("Result {i}")));
+    }
+    let persisted = load_mission_history_from(&tmp_dir);
+    assert_eq!(persisted.len(), MAX_MISSION_HISTORY);
+    assert_eq!(persisted[0].title, "Mission Report #22");
+    assert!(
+        persisted[1].title.contains("[REDACTED]") && !persisted[1].title.contains(&fake_secret),
+        "secret token must be redacted in persisted mission history"
+    );
+    // Identical write skip
+    assert!(
+        !save_mission_history_to(&tmp_dir, &persisted).expect("identical skip"),
+        "identical agent_missions.json must skip disk write"
+    );
+
+    // 2. Step pager older -> newer -> back to live & Markdown export of archived report
+    let s_older = step_mission_history(1);
+    assert!(s_older.viewing_history);
+    assert_eq!(s_older.history_index, Some(1));
+    assert_eq!(s_older.history_pos, 2);
+    assert_eq!(s_older.history_total, MAX_MISSION_HISTORY);
+    let md_hist = export_mission_markdown(&s_older, UiLang::Ko);
+    assert!(md_hist.contains("Audit #21"));
+    assert!(!md_hist.contains(&fake_secret));
+
+    // Render Chalkboard at default (680x500) and minimum (520x400) sizes & verify pager hit rects
+    let mut tr = TextRenderer::new();
+    let mut bmp = RgbaBitmap::new_transparent(16, 16);
+    let hit_def = render_chalkboard_into(
+        &mut bmp,
+        &s_older,
+        &mut tr,
+        CHALKBOARD_LOGICAL_W,
+        CHALKBOARD_LOGICAL_H,
+        1.0,
+        UiLang::Ko,
+        false,
+    );
+    let prev_r = hit_def.hist_prev.expect("hist_prev rect present");
+    let next_r = hit_def.hist_next.expect("hist_next rect present");
+    let live_r = hit_def.hist_live.expect("hist_live rect present");
+    assert_eq!(
+        hit_def.hit_test((prev_r.x + 5.0) as f64, (prev_r.y + 5.0) as f64),
+        ChalkboardClickAction::HistoryPrev
+    );
+    assert_eq!(
+        hit_def.hit_test((next_r.x + 5.0) as f64, (next_r.y + 5.0) as f64),
+        ChalkboardClickAction::HistoryNext
+    );
+    assert_eq!(
+        hit_def.hit_test((live_r.x + 5.0) as f64, (live_r.y + 5.0) as f64),
+        ChalkboardClickAction::HistoryLive
+    );
+    assert!(next_r.x + next_r.w < hit_def.md_copy.x);
+
+    let hit_min = render_chalkboard_into(
+        &mut bmp,
+        &s_older,
+        &mut tr,
+        CHALKBOARD_MIN_W,
+        CHALKBOARD_MIN_H,
+        1.0,
+        UiLang::Ko,
+        false,
+    );
+    let min_next = hit_min.hist_next.expect("min hist_next rect");
+    assert!(min_next.x + min_next.w < hit_min.md_copy.x);
+
+    // Step back to Live
+    let s_live = step_mission_history(-1);
+    assert!(!s_live.viewing_history);
+    assert_eq!(s_live.mission.title, "Mission Report #22");
+
+    // Balloon history script has zero blank lines between \q choices
+    let hist_script = build_mission_history_balloon_script(UiLang::Ko);
+    assert!(hist_script.contains("칠판 미션 히스토리"));
+    assert!(hist_script.contains("__agent_hist_0__"));
+    assert!(!hist_script.contains("]\\n\\q["));
+
+    // 3. Reload from disk into runtime & verify HTTP /api/agent + MCP + /do history
+    let _ = run_secretary_preset(
+        SecretaryPreset::KnowledgeAudit,
+        &tmp_dir,
+        None,
+        &[],
+        UiLang::Ko,
+    );
+    assert_eq!(list_mission_history_summaries().len(), MAX_MISSION_HISTORY);
+
+    struct AgentHistBackend {
+        dir: std::path::PathBuf,
+    }
+    impl ServerBackend for AgentHistBackend {
+        fn get_health(&self) -> Value {
+            json!({"ok": true})
+        }
+        fn get_skins(&self) -> Value {
+            json!({"ok": true, "shells": []})
+        }
+        fn get_providers(&self) -> Value {
+            json!({"ok": true, "providers": []})
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_agent(&self) -> Value {
+            nanikaai::agent_secretary::agent_snapshot_json(&current_agent_snapshot())
+        }
+        fn on_agent_action(&self, req: AgentActionReq) -> Result<Value, String> {
+            execute_agent_action_with_dir(&self.dir, &[], UiLang::Ko, req).map(|(v, _)| v)
+        }
+    }
+
+    let mut handle = start_dual_server(
+        Arc::new(AgentHistBackend {
+            dir: tmp_dir.clone(),
+        }),
+        0,
+        0,
+    )
+    .expect("start dual server for SPEC-AGT-05");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // HTTP POST /api/agent select_history valid + out-of-range 400
+    let ok_sel: Value = client
+        .post(format!("{base}/api/agent"))
+        .json(&json!({ "action": "select_history", "history_index": 1, "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(ok_sel["ok"], true);
+    assert_eq!(ok_sel["viewing_history"], true);
+    assert_eq!(ok_sel["history_index"], 1);
+    assert_eq!(ok_sel["history_count"], MAX_MISSION_HISTORY);
+
+    let bad_sel = client
+        .post(format!("{base}/api/agent"))
+        .json(&json!({ "action": "select_history", "history_index": 999 }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_sel.status().as_u16(), 400);
+
+    // MCP nanikaai_agent_mission step_history + nanikaai://agent/missions resource
+    let mcp_step: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1601,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_agent_mission",
+                "arguments": { "action": "step_history", "delta": -1, "lang": "ko" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_step["result"]["isError"], false);
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1602,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://agent/missions" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_text = mcp_res["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(res_text.contains("\"history_count\": 20"));
+
+    // Slash command /do history
+    let slash_hist: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/do history", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(slash_hist["ok"], true);
+    assert_eq!(slash_hist["command"], "do");
+
+    let _ = select_mission_history(None);
+    let _ = clear_mission_history();
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

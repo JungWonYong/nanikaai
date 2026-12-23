@@ -796,6 +796,10 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                             "reject",
                             "cancel",
                             "clear_policy",
+                            "history",
+                            "select_history",
+                            "step_history",
+                            "clear_history",
                             "open_board",
                             "close_board",
                             "toggle_board",
@@ -851,6 +855,14 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                     "allow_always": {
                         "type": "boolean",
                         "description": "Persist always-allow policy when action='approve'."
+                    },
+                    "history_index": {
+                        "type": "integer",
+                        "description": "0-based archived mission index for action='select_history' (omit to return to Live mission)."
+                    },
+                    "delta": {
+                        "type": "integer",
+                        "description": "History step delta for action='step_history' (+1 = older, -1 = newer/Live)."
                     },
                     "lang": {
                         "type": "string",
@@ -2131,6 +2143,14 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                     .get("allow_always")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                history_index: args
+                    .get("history_index")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+                delta: args
+                    .get("delta")
+                    .and_then(Value::as_i64)
+                    .map(|v| v as isize),
                 lang: args.get("lang").and_then(Value::as_str).map(String::from),
                 speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
             };

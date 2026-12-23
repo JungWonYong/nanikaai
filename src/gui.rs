@@ -7764,6 +7764,12 @@ impl AppRuntime {
                     "engineer" | "helmet" | "skin" | "안전모" | "엔지니어" | "ヘルメット"
                 ) {
                     self.execute_menu_command_inner(None, MenuCommand::ToggleEngineerMode);
+                } else if matches!(low.as_str(), "history" | "hist" | "log" | "이력" | "履歴") {
+                    let script =
+                        crate::agent_secretary::build_mission_history_balloon_script(lang);
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
                 } else if matches!(low.as_str(), "approve" | "allow" | "ok" | "허용" | "許可") {
                     self.resolve_agent_approval_gui("approve_once");
                 } else if matches!(low.as_str(), "always" | "항상" | "常に") {
@@ -11331,6 +11337,9 @@ impl AppRuntime {
                         act,
                         crate::agent_secretary::ChalkboardClickAction::Close
                             | crate::agent_secretary::ChalkboardClickAction::CopyMarkdown
+                            | crate::agent_secretary::ChalkboardClickAction::HistoryPrev
+                            | crate::agent_secretary::ChalkboardClickAction::HistoryNext
+                            | crate::agent_secretary::ChalkboardClickAction::HistoryLive
                             | crate::agent_secretary::ChalkboardClickAction::ApproveOnce
                             | crate::agent_secretary::ChalkboardClickAction::ApproveAlways
                             | crate::agent_secretary::ChalkboardClickAction::Reject
@@ -11943,6 +11952,16 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.open_chalkboard_window();
+                        } else if let Some(idx_str) = cid
+                            .strip_prefix("__agent_hist_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            if let Ok(idx) = idx_str.parse::<usize>() {
+                                let _ = crate::agent_secretary::select_mission_history(Some(idx));
+                                self.open_chalkboard_window();
+                            }
                         } else if cid == "__routine_hub__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -12550,6 +12569,7 @@ impl AppRuntime {
                 if state == ElementState::Pressed {
                     let mut should_close = false;
                     let mut copied_md = false;
+                    let mut need_redraw = false;
                     let mut approval_cmd: Option<&'static str> = None;
                     let mut preset_cmd: Option<crate::agent_secretary::SecretaryPreset> = None;
                     let ui_lang = self.effective_ui_lang();
@@ -12570,6 +12590,18 @@ impl AppRuntime {
                                     cw.md_copied_until =
                                         Some(Instant::now() + Duration::from_secs(2));
                                     copied_md = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::HistoryPrev => {
+                                    let _ = crate::agent_secretary::step_mission_history(1);
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::HistoryNext => {
+                                    let _ = crate::agent_secretary::step_mission_history(-1);
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::HistoryLive => {
+                                    let _ = crate::agent_secretary::select_mission_history(None);
+                                    need_redraw = true;
                                 }
                                 crate::agent_secretary::ChalkboardClickAction::ApproveOnce => {
                                     approval_cmd = Some("approve_once");
@@ -12633,7 +12665,7 @@ impl AppRuntime {
                         self.resolve_agent_approval_gui(cmd);
                     } else if let Some(preset) = preset_cmd {
                         self.run_agent_preset_gui(preset);
-                    } else if copied_md {
+                    } else if copied_md || need_redraw {
                         self.redraw_chalkboard_window();
                     }
                 } else if state == ElementState::Released {
@@ -13549,6 +13581,29 @@ impl AppRuntime {
                 );
                 let _ = cb_bmp.save_png(&proof_dir.join("proof-chalkboard-ko.png"));
 
+                // Also capture SPEC-AGT-05 Chalkboard Mission History Pager proof (2/2 archived view)
+                let _ = crate::agent_secretary::run_secretary_preset(
+                    crate::agent_secretary::SecretaryPreset::KnowledgeAudit,
+                    &self.config_store.config_dir,
+                    None,
+                    &[],
+                    crate::i18n::UiLang::Ko,
+                );
+                let hist_agent_snap = crate::agent_secretary::step_mission_history(1);
+                let mut cb_hist_bmp = RgbaBitmap::new_transparent(16, 16);
+                let _ = crate::agent_secretary::render_chalkboard_into(
+                    &mut cb_hist_bmp,
+                    &hist_agent_snap,
+                    &mut self.text_renderer,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+                    2.0,
+                    crate::i18n::UiLang::Ko,
+                    false,
+                );
+                let _ = cb_hist_bmp.save_png(&proof_dir.join("proof-chalkboard-history-ko.png"));
+                let _ = crate::agent_secretary::select_mission_history(None);
+
                 let agent_balloon_script = crate::agent_secretary::build_mission_report_script(
                     &demo_agent_snap,
                     crate::i18n::UiLang::Ko,
@@ -13654,6 +13709,11 @@ impl AppRuntime {
                     engineer_mode_auto: true,
                     recent_audit: Vec::new(),
                     always_allowed: Vec::new(),
+                    history_count: 0,
+                    history_index: None,
+                    viewing_history: false,
+                    history_pos: 0,
+                    history_total: 0,
                 };
                 let mut mcp_cb_bmp = RgbaBitmap::new_transparent(16, 16);
                 let _ = crate::agent_secretary::render_chalkboard_into(
