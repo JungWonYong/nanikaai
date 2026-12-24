@@ -277,11 +277,12 @@ impl RgbaBitmap {
         let sa = a as u32;
         let inv_sa = 255 - sa;
         if da == 255 {
-            self.data[didx] = ((r as u32 * sa + self.data[didx] as u32 * inv_sa + 127) / 255) as u8;
-            self.data[didx + 1] =
-                ((g as u32 * sa + self.data[didx + 1] as u32 * inv_sa + 127) / 255) as u8;
-            self.data[didx + 2] =
-                ((b as u32 * sa + self.data[didx + 2] as u32 * inv_sa + 127) / 255) as u8;
+            let rx = r as u32 * sa + self.data[didx] as u32 * inv_sa + 128;
+            let gx = g as u32 * sa + self.data[didx + 1] as u32 * inv_sa + 128;
+            let bx = b as u32 * sa + self.data[didx + 2] as u32 * inv_sa + 128;
+            self.data[didx] = ((rx + (rx >> 8)) >> 8) as u8;
+            self.data[didx + 1] = ((gx + (gx >> 8)) >> 8) as u8;
+            self.data[didx + 2] = ((bx + (bx >> 8)) >> 8) as u8;
             return;
         }
         let out_a = sa + (da * inv_sa + 127) / 255;
@@ -361,20 +362,6 @@ impl RgbaBitmap {
         self.data[didx + 3] = a;
     }
 
-    /// Evaluates the signed distance to an axis-aligned rounded rectangle.
-    fn sdf_rounded_rect(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> f32 {
-        let hx_full = ((x1 - x0) * 0.5).max(0.5);
-        let hy_full = ((y1 - y0) * 0.5).max(0.5);
-        let r = radius.clamp(0.0, hx_full.min(hy_full));
-        let cx = (x0 + x1) * 0.5;
-        let cy = (y0 + y1) * 0.5;
-        let qx = (px - cx).abs() - (hx_full - r);
-        let qy = (py - cy).abs() - (hy_full - r);
-        let out_dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-        let in_dist = qx.max(qy).min(0.0);
-        out_dist + in_dist - r
-    }
-
     fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
         let u = t.clamp(0.0, 1.0);
         let mix = |ca: u8, cb: u8| -> u8 {
@@ -402,23 +389,50 @@ impl RgbaBitmap {
         inner_hi_alpha: u8,
     ) {
         let (x0, y0, x1, y1) = rect;
-        let pad = shadow_blur.max(2.0) + shadow_off_y.abs() + 2.0;
+        let has_shadow = shadow_blur > 0.1 && shadow_rgba[3] > 0;
+        let pad = if has_shadow {
+            shadow_blur.max(2.0) + shadow_off_y.abs() + 2.0
+        } else {
+            1.0
+        };
         let min_x = ((x0 - pad).floor() as i32).max(0);
         let min_y = ((y0 - pad).floor() as i32).max(0);
         let max_x = ((x1 + pad).ceil() as i32).min(self.width as i32);
         let max_y = ((y1 + pad).ceil() as i32).min(self.height as i32);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
         let inv_w = 1.0 / (x1 - x0).max(1.0);
         let inv_h = 1.0 / (y1 - y0).max(1.0);
         let bw = border_w.max(0.0);
-        let r_clamped = radius.clamp(0.0, ((x1 - x0) * 0.5).max(0.5).min(((y1 - y0) * 0.5).max(0.5)));
+        let hx_full = ((x1 - x0) * 0.5).max(0.5);
+        let hy_full = ((y1 - y0) * 0.5).max(0.5);
+        let r_clamped = radius.clamp(0.0, hx_full.min(hy_full));
+        let cx_box = (x0 + x1) * 0.5;
+        let cy_box = (y0 + y1) * 0.5;
+        let hx_in = hx_full - r_clamped;
+        let hy_in = hy_full - r_clamped;
         let margin = bw + if inner_hi_alpha > 0 { 2.6 } else { 0.6 };
         let corner_margin = r_clamped.max(margin);
-        let has_shadow = shadow_blur > 0.1 && shadow_rgba[3] > 0;
+        let flat_fill = top_rgba == bot_rgba;
+        let flat_border = border_l_rgba == border_r_rgba;
 
         for py in min_y..max_y {
             let cy = py as f32 + 0.5;
             let ty = ((cy - y0) * inv_h).clamp(0.0, 1.0);
-            let fill_c = Self::lerp_rgba(top_rgba, bot_rgba, ty);
+            let fill_c = if flat_fill {
+                top_rgba
+            } else {
+                Self::lerp_rgba(top_rgba, bot_rgba, ty)
+            };
+            let qy = (cy - cy_box).abs() - hy_in;
+            let qy_pos_sq = if qy > 0.0 { qy * qy } else { 0.0 };
+            let (qy_sh, qy_sh_pos_sq) = if has_shadow {
+                let q = (cy - shadow_off_y - cy_box).abs() - hy_in;
+                (q, if q > 0.0 { q * q } else { 0.0 })
+            } else {
+                (0.0, 0.0)
+            };
 
             // Compute bit-exact interior scanline [span_x0..span_x1] where sd <= -margin:
             // card_cov == 1.0, shadow skipped, specular rim skipped, border_cov == 0.0.
@@ -453,19 +467,20 @@ impl RgbaBitmap {
                     continue;
                 }
                 let cx = px as f32 + 0.5;
-                let sd = Self::sdf_rounded_rect(cx, cy, x0, y0, x1, y1, radius);
+                let qx = (cx - cx_box).abs() - hx_in;
+                let sd = if qx > 0.0 && qy > 0.0 {
+                    (qx * qx + qy_pos_sq).sqrt() - r_clamped
+                } else {
+                    qx.max(qy) - r_clamped
+                };
                 let card_cov = (0.5 - sd).clamp(0.0, 1.0);
 
                 if has_shadow && card_cov < 1.0 {
-                    let sd_sh = Self::sdf_rounded_rect(
-                        cx,
-                        cy - shadow_off_y,
-                        x0,
-                        y0,
-                        x1,
-                        y1,
-                        radius,
-                    );
+                    let sd_sh = if qx > 0.0 && qy_sh > 0.0 {
+                        (qx * qx + qy_sh_pos_sq).sqrt() - r_clamped
+                    } else {
+                        qx.max(qy_sh) - r_clamped
+                    };
                     if sd_sh < shadow_blur {
                         let t = (1.0 - (sd_sh.max(0.0) / shadow_blur)).clamp(0.0, 1.0);
                         let sa = ((t * t * (shadow_rgba[3] as f32) * (1.0 - card_cov)).round())
@@ -499,8 +514,12 @@ impl RgbaBitmap {
                     let inside_cov = (0.5 - inner_sd).clamp(0.0, 1.0);
                     let border_cov = (card_cov - inside_cov).clamp(0.0, 1.0);
                     if border_cov > 0.0 {
-                        let tx = ((cx - x0) * inv_w).clamp(0.0, 1.0);
-                        let bc = Self::lerp_rgba(border_l_rgba, border_r_rgba, tx * 0.72 + ty * 0.28);
+                        let bc = if flat_border {
+                            border_l_rgba
+                        } else {
+                            let tx = ((cx - x0) * inv_w).clamp(0.0, 1.0);
+                            Self::lerp_rgba(border_l_rgba, border_r_rgba, tx * 0.72 + ty * 0.28)
+                        };
                         let ba = ((bc[3] as f32) * border_cov).round().clamp(0.0, 255.0) as u8;
                         if ba > 0 {
                             self.blend_pixel(px, py, bc[0], bc[1], bc[2], ba);

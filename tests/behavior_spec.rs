@@ -8959,3 +8959,230 @@ fn spec_agt_05_chalkboard_mission_history_persistence_pager_api_and_mcp() {
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn spec_ui_09_settings_panel_modified_highlights_and_per_tab_reset() {
+    use nanikaai::config_store::{
+        compute_settings_diff_counts, parse_settings_tab_id, ConfigPatch, ConfigStore,
+    };
+    use nanikaai::gui::{settings_snapshot_from_store, TextRenderer};
+    use nanikaai::i18n::UiLang;
+    use nanikaai::settings_panel::{
+        SettingsAction, SettingsHitKind, SettingsPanelData, SettingsPanelModel,
+        SETTINGS_LOGICAL_H, SETTINGS_LOGICAL_W,
+    };
+    use nanikaai::sstp_server::{
+        start_dual_server, validate_settings_patch, ServerBackend, SettingsPatchReq,
+    };
+    use serde_json::{json, Value};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanikaai_spec_ui_09_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let store = ConfigStore::new(Some(tmp_dir.clone()));
+
+    // 1. Default config starts with 0 modified settings across all 4 tabs
+    let d0 = compute_settings_diff_counts(&store.get());
+    assert_eq!(d0.total, 0);
+    assert_eq!(parse_settings_tab_id("appearance"), Some(0));
+    assert_eq!(parse_settings_tab_id("os"), Some(1));
+    assert_eq!(parse_settings_tab_id("voice"), Some(2));
+    assert_eq!(parse_settings_tab_id("ai"), Some(3));
+    assert_eq!(parse_settings_tab_id("invalid_tab"), None);
+
+    // 2. Modify 1 setting in each of the 4 tabs -> counts reflect (1, 1, 1, 1, total=4)
+    let _ = store.update(ConfigPatch {
+        skin_opacity: Some(0.65),
+        ui_language: Some("ko".to_string()),
+        voice_speed: Some(1.20),
+        auto_talk_interval_sec: Some(60),
+        ..Default::default()
+    });
+    let d1 = compute_settings_diff_counts(&store.get());
+    assert_eq!(d1.appearance, 1);
+    assert_eq!(d1.os, 1);
+    assert_eq!(d1.voice, 1);
+    assert_eq!(d1.ai, 1);
+    assert_eq!(d1.total, 4);
+
+    // 3. Reset ONLY Tab 0 (Appearance) -> skin_opacity returns to 1.0 while OS/Voice/AI remain customized
+    let after_t0 = store.reset_tab_to_defaults(0);
+    assert!((after_t0.skin_opacity - 1.0).abs() < 0.005);
+    assert_eq!(after_t0.ui_language, "ko");
+    assert!((after_t0.voice_speed - 1.20).abs() < 0.005);
+    assert_eq!(after_t0.auto_talk_interval_sec, 60);
+    let d2 = compute_settings_diff_counts(&after_t0);
+    assert_eq!(d2.appearance, 0);
+    assert_eq!(d2.os, 1);
+    assert_eq!(d2.voice, 1);
+    assert_eq!(d2.ai, 1);
+    assert_eq!(d2.total, 3);
+
+    // 4. SettingsPanelModel renders modified tab badges, row highlights, and split footer buttons (btn_reset_tab + btn_reset_defaults)
+    let mut model = SettingsPanelModel::new();
+    let mut tr = TextRenderer::new();
+    let mut data = SettingsPanelData {
+        cfg: store.get(),
+        config_path_display: "~/.nanikaai/config.json".to_string(),
+        active_shell_name: "neo_default".to_string(),
+        active_balloon_name: "clean_default".to_string(),
+        provider_label: "Ollama".to_string(),
+        tts_engine_label: "AivisSpeech".to_string(),
+        sakura_voice_label: "Default".to_string(),
+        kero_voice_label: "Default".to_string(),
+        kero_archetype_label: "Auto".to_string(),
+        kindle_tts_engine_label: "Auto".to_string(),
+        kindle_voice_label: "Auto".to_string(),
+        recommended_local_ai_hint: "gemma4:e4b".to_string(),
+        local_ai_setup_busy: false,
+        interests_summary: String::new(),
+        ui_lang: UiLang::Ko,
+        ui_language_label: "한국어".to_string(),
+        characters_hidden: false,
+        pomodoro_preset_label: "25/5".to_string(),
+        pomodoro_button_label: "Start".to_string(),
+        focus_summary_label: "0m".to_string(),
+        power_save_label: "Auto".to_string(),
+        installed_aivm_models: Vec::new(),
+        aivm_busy_label: None,
+        calendar_status_summary: "Off".to_string(),
+        calendar_briefing_label: "Off".to_string(),
+        calendar_travel_label: "15m".to_string(),
+    };
+    model.select_tab(1);
+    let bmp = model.render(&data, &mut tr, 1.0);
+    assert_eq!(bmp.width, SETTINGS_LOGICAL_W);
+    assert_eq!(bmp.height, SETTINGS_LOGICAL_H);
+    assert!(bmp.count_opaque_pixels() > 50_000);
+    let tab_btn = model
+        .hit_targets
+        .iter()
+        .find(|t| t.key == "btn_reset_tab")
+        .expect("btn_reset_tab must exist");
+    let all_btn = model
+        .hit_targets
+        .iter()
+        .find(|t| t.key == "btn_reset_defaults")
+        .expect("btn_reset_defaults must exist");
+    assert!(tab_btn.rect.2 < all_btn.rect.0, "footer reset buttons must not overlap");
+    assert!(matches!(
+        tab_btn.kind,
+        SettingsHitKind::Action(SettingsAction::ResetTab(1))
+    ));
+    data.cfg.skin_opacity = 0.65;
+    model.select_tab(0);
+    let _ = model.render(&data, &mut tr, 1.0);
+    let tab0_btn = model
+        .hit_targets
+        .iter()
+        .find(|t| t.key == "btn_reset_tab")
+        .expect("btn_reset_tab on tab 0");
+    assert!(matches!(
+        tab0_btn.kind,
+        SettingsHitKind::Action(SettingsAction::ResetTab(0))
+    ));
+
+    // 5. HTTP GET/POST /api/settings exposes modified_counts and validates/applies reset_tab
+    let bad_req = SettingsPatchReq {
+        reset_tab: Some("nonexistent".to_string()),
+        ..Default::default()
+    };
+    assert!(validate_settings_patch(&bad_req).is_err());
+
+    struct SettingsTabBackend {
+        store: ConfigStore,
+    }
+    impl ServerBackend for SettingsTabBackend {
+        fn get_health(&self) -> Value {
+            json!({"ok": true})
+        }
+        fn get_skins(&self) -> Value {
+            json!({"ok": true, "shells": []})
+        }
+        fn get_providers(&self) -> Value {
+            json!({"ok": true, "providers": []})
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_settings(&self) -> Value {
+            settings_snapshot_from_store(&self.store)
+        }
+        fn on_update_settings(&self, req: SettingsPatchReq) -> Result<Value, String> {
+            if let Some(ref tab_raw) = req.reset_tab {
+                if let Some(idx) = parse_settings_tab_id(tab_raw) {
+                    self.store.reset_tab_to_defaults(idx);
+                }
+            }
+            Ok(settings_snapshot_from_store(&self.store))
+        }
+    }
+
+    let mut handle = start_dual_server(
+        Arc::new(SettingsTabBackend {
+            store: ConfigStore::new(Some(tmp_dir.clone())),
+        }),
+        0,
+        0,
+    )
+    .expect("start dual server for SPEC-UI-09");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    let got: Value = client
+        .get(format!("{base}/api/settings"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(got["ok"], true);
+    assert_eq!(got["modified_counts"]["total"], 3);
+    assert_eq!(got["modified_counts"]["os"], 1);
+
+    let bad_http = client
+        .post(format!("{base}/api/settings"))
+        .json(&json!({ "reset_tab": "bogus" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_http.status().as_u16(), 400);
+
+    let ok_http: Value = client
+        .post(format!("{base}/api/settings"))
+        .json(&json!({ "reset_tab": "voice" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(ok_http["ok"], true);
+    assert_eq!(ok_http["modified_counts"]["voice"], 0);
+    assert_eq!(ok_http["modified_counts"]["os"], 1);
+    assert_eq!(ok_http["modified_counts"]["ai"], 1);
+    assert_eq!(ok_http["modified_counts"]["total"], 2);
+
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

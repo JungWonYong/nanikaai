@@ -163,6 +163,7 @@ pub enum SettingsAction {
     OpenConfigFolder,
     ClearHistory,
     ResetPositions,
+    ResetTab(usize),
     ResetDefaults,
 }
 
@@ -224,6 +225,7 @@ pub struct SettingsPanelModel {
     pub header_drag_rect: (f64, f64, f64, f64),
     pub vp_rect: (f64, f64, f64, f64),
     scratch_vp_bmp: RgbaBitmap,
+    modified_keys: Vec<&'static str>,
 }
 
 impl Default for SettingsPanelModel {
@@ -248,6 +250,7 @@ impl SettingsPanelModel {
                 height: 0,
                 data: Vec::new(),
             },
+            modified_keys: Vec::with_capacity(48),
         }
     }
 
@@ -467,6 +470,10 @@ impl SettingsPanelModel {
             110,
         );
 
+        // Compute modified setting keys & per-tab counts vs defaults (zero-alloc reuse)
+        let diff = crate::config_store::compute_settings_diff_counts(&data.cfg);
+        self.populate_modified_keys(&data.cfg);
+
         // Tab bar (y=54..84)
         let tab_specs: [(&'static str, &'static str, usize); 4] = [
             ("tab_0", s.tab_appearance, 0),
@@ -482,11 +489,16 @@ impl SettingsPanelModel {
             let y1 = 83.0;
             let is_active = self.active_tab == *idx;
             let is_hov = self.hovered_key.as_deref() == Some(*key);
+            let tab_mod = diff.for_tab(*idx);
             let (fill_a, fill_b, brd, txt_rgb) = if is_active {
                 (
                     [56, 118, 232, 240],
                     [37, 86, 198, 240],
-                    [147, 197, 253, 210],
+                    if tab_mod > 0 {
+                        [251, 191, 36, 225]
+                    } else {
+                        [147, 197, 253, 210]
+                    },
                     (255, 255, 255),
                 )
             } else if is_hov {
@@ -500,7 +512,11 @@ impl SettingsPanelModel {
                 (
                     [23, 35, 64, 210],
                     [18, 28, 52, 210],
-                    [72, 108, 175, 110],
+                    if tab_mod > 0 {
+                        [217, 152, 34, 155]
+                    } else {
+                        [72, 108, 175, 110]
+                    },
                     (176, 200, 238),
                 )
             };
@@ -522,19 +538,58 @@ impl SettingsPanelModel {
                 [0, 0, 0, 0],
                 0,
             );
-            let txt_w = text_renderer.measure_inline_width(label, 11.8 * scale) / scale;
-            let tx = x0 as f32 + (((x1 - x0) as f32 - txt_w) * 0.5).max(6.0);
+            let badge_w = if tab_mod > 0 { 22.0_f32 } else { 0.0_f32 };
+            let avail_w = (x1 - x0) as f32 - badge_w;
+            let txt_w = text_renderer.measure_inline_width(label, 11.4 * scale) / scale;
+            let tx = x0 as f32 + ((avail_w - txt_w) * 0.5).max(5.0);
             text_renderer.draw_inline_text(
                 canvas,
                 label,
                 (tx * scale).round() as i32,
                 ((y0 as f32 + 7.5) * scale).round() as i32,
                 ((x0 as f32 + 4.0) * scale).round() as i32,
-                ((x1 as f32 - 4.0) * scale).round() as i32,
-                11.8 * scale,
+                ((x1 as f32 - 4.0 - badge_w) * scale).round() as i32,
+                11.4 * scale,
                 15.5 * scale,
                 txt_rgb,
             );
+            if tab_mod > 0 {
+                let bx1 = x1 as f32 - 5.0;
+                let bx0 = bx1 - 18.0;
+                let by0 = y0 as f32 + 6.5;
+                let by1 = y1 as f32 - 6.5;
+                canvas.draw_aa_rounded_box(
+                    (bx0 * scale, by0 * scale, bx1 * scale, by1 * scale),
+                    7.0 * scale,
+                    [245, 158, 11, 240],
+                    [217, 119, 6, 240],
+                    0.6 * scale,
+                    [254, 243, 199, 200],
+                    [254, 243, 199, 200],
+                    0.0,
+                    0.0,
+                    [0, 0, 0, 0],
+                    0,
+                );
+                let cnt_txt = if tab_mod > 9 {
+                    "9+".to_string()
+                } else {
+                    tab_mod.to_string()
+                };
+                let cw = text_renderer.measure_inline_width(&cnt_txt, 9.6 * scale) / scale;
+                let cx = bx0 + ((18.0 - cw) * 0.5).max(2.0);
+                text_renderer.draw_inline_text(
+                    canvas,
+                    &cnt_txt,
+                    (cx * scale).round() as i32,
+                    ((by0 + 2.0) * scale).round() as i32,
+                    (bx0 * scale).round() as i32,
+                    (bx1 * scale).round() as i32,
+                    9.6 * scale,
+                    12.5 * scale,
+                    (20, 24, 38),
+                );
+            }
             self.hit_targets.push(SettingsHitTarget {
                 key: (*key).to_string(),
                 rect: (x0, y0, x1, y1),
@@ -1755,19 +1810,97 @@ impl SettingsPanelModel {
             195,
             110,
         );
+        let footer_text = if diff.total > 0 {
+            match data.ui_lang {
+                UiLang::Ko => format!("● 변경 {}건 · 자동 저장됨", diff.total),
+                UiLang::Ja => format!("● 変更 {}件 · 自動保存済", diff.total),
+                UiLang::En => format!("● {} modified · Auto-Saved", diff.total),
+            }
+        } else {
+            s.footer_autosave.to_string()
+        };
+        let footer_col = if diff.total > 0 {
+            (253, 211, 77)
+        } else {
+            (147, 197, 253)
+        };
         text_renderer.draw_inline_text(
             canvas,
-            s.footer_autosave,
+            &footer_text,
             (18.0 * scale).round() as i32,
             (440.0 * scale).round() as i32,
             (16.0 * scale).round() as i32,
-            (334.0 * scale).round() as i32,
-            10.8 * scale,
+            (242.0 * scale).round() as i32,
+            10.5 * scale,
             14.5 * scale,
-            (147, 197, 253),
+            footer_col,
         );
 
-        let rst_rect = (342.0, 433.0, 522.0, 461.0);
+        // Per-tab safe reset button [↺ 이 탭 복원]
+        let active_tab_mod = diff.for_tab(self.active_tab);
+        let tab_rst_rect = (248.0, 433.0, 376.0, 461.0);
+        let tab_rst_hov = self.hovered_key.as_deref() == Some("btn_reset_tab");
+        let (tr_a, tr_b, tr_brd, tr_txt) = if tab_rst_hov {
+            (
+                [180, 114, 24, 235],
+                [146, 86, 16, 235],
+                [253, 224, 71, 220],
+                (255, 250, 235),
+            )
+        } else if active_tab_mod > 0 {
+            (
+                [66, 52, 28, 230],
+                [50, 38, 20, 230],
+                [245, 158, 11, 195],
+                (254, 235, 168),
+            )
+        } else {
+            (
+                [26, 38, 66, 215],
+                [20, 30, 54, 215],
+                [76, 110, 175, 130],
+                (176, 198, 232),
+            )
+        };
+        canvas.draw_aa_rounded_box(
+            (
+                tab_rst_rect.0 as f32 * scale,
+                tab_rst_rect.1 as f32 * scale,
+                tab_rst_rect.2 as f32 * scale,
+                tab_rst_rect.3 as f32 * scale,
+            ),
+            8.0 * scale,
+            tr_a,
+            tr_b,
+            1.0 * scale,
+            tr_brd,
+            tr_brd,
+            0.0,
+            0.0,
+            [0, 0, 0, 0],
+            0,
+        );
+        let tab_rst_lbl = s.btn_reset_tab;
+        let trw = text_renderer.measure_inline_width(tab_rst_lbl, 10.6 * scale) / scale;
+        let trx = tab_rst_rect.0 as f32 + (((tab_rst_rect.2 - tab_rst_rect.0) as f32 - trw) * 0.5).max(5.0);
+        text_renderer.draw_inline_text(
+            canvas,
+            tab_rst_lbl,
+            (trx * scale).round() as i32,
+            ((tab_rst_rect.1 as f32 + 7.8) * scale).round() as i32,
+            ((tab_rst_rect.0 as f32 + 4.0) * scale).round() as i32,
+            ((tab_rst_rect.2 as f32 - 4.0) * scale).round() as i32,
+            10.6 * scale,
+            14.5 * scale,
+            tr_txt,
+        );
+        self.hit_targets.push(SettingsHitTarget {
+            key: "btn_reset_tab".to_string(),
+            rect: tab_rst_rect,
+            kind: SettingsHitKind::Action(SettingsAction::ResetTab(self.active_tab)),
+        });
+
+        let rst_rect = (384.0, 433.0, 524.0, 461.0);
         let rst_hov = self.hovered_key.as_deref() == Some("btn_reset_defaults");
         let (r_a, r_b, r_brd) = if rst_hov {
             ([62, 92, 165, 235], [44, 68, 128, 235], [147, 197, 253, 210])
@@ -1793,16 +1926,16 @@ impl SettingsPanelModel {
             0,
         );
         let rst_lbl = s.btn_reset_defaults;
-        let rw = text_renderer.measure_inline_width(rst_lbl, 11.2 * scale) / scale;
-        let rx = rst_rect.0 as f32 + (((rst_rect.2 - rst_rect.0) as f32 - rw) * 0.5).max(6.0);
+        let rw = text_renderer.measure_inline_width(rst_lbl, 10.6 * scale) / scale;
+        let rx = rst_rect.0 as f32 + (((rst_rect.2 - rst_rect.0) as f32 - rw) * 0.5).max(5.0);
         text_renderer.draw_inline_text(
             canvas,
             rst_lbl,
             (rx * scale).round() as i32,
-            ((rst_rect.1 as f32 + 7.5) * scale).round() as i32,
+            ((rst_rect.1 as f32 + 7.8) * scale).round() as i32,
             ((rst_rect.0 as f32 + 4.0) * scale).round() as i32,
             ((rst_rect.2 as f32 - 4.0) * scale).round() as i32,
-            11.2 * scale,
+            10.6 * scale,
             14.5 * scale,
             (236, 244, 255),
         );
@@ -1811,6 +1944,83 @@ impl SettingsPanelModel {
             rect: rst_rect,
             kind: SettingsHitKind::Action(SettingsAction::ResetDefaults),
         });
+    }
+
+    fn populate_modified_keys(&mut self, cfg: &AgentConfig) {
+        self.modified_keys.clear();
+        let d = crate::config_store::default_agent_config();
+        let fdiff = |a: f32, b: f32| (a - b).abs() > 0.005;
+        let mut push_if = |cond: bool, k: &'static str| {
+            if cond {
+                self.modified_keys.push(k);
+            }
+        };
+        push_if(fdiff(cfg.skin_opacity, d.skin_opacity), "slider_skin_opacity");
+        push_if(fdiff(cfg.balloon_opacity, d.balloon_opacity), "slider_balloon_opacity");
+        push_if(fdiff(cfg.character_scale, d.character_scale), "slider_character_scale");
+        push_if(cfg.opaque_on_hover != d.opaque_on_hover, "tog_opaque_hover");
+        push_if(cfg.live2d_motion != d.live2d_motion, "tog_live2d");
+        push_if(cfg.eye_tracking != d.eye_tracking, "tog_eye_track");
+        push_if(cfg.show_kero != d.show_kero, "tog_kero");
+        push_if(cfg.active_shell_id != d.active_shell_id, "cyc_shell");
+        push_if(cfg.active_balloon_id != d.active_balloon_id, "cyc_balloon");
+
+        push_if(cfg.ui_language != d.ui_language, "cyc_ui_lang");
+        push_if(cfg.always_on_top != d.always_on_top, "tog_aot");
+        push_if(cfg.click_through_mode != d.click_through_mode, "tog_click_through");
+        push_if(cfg.lock_position != d.lock_position, "tog_lock_pos");
+        push_if(cfg.snap_to_bottom != d.snap_to_bottom, "tog_snap_bottom");
+        push_if(cfg.hourly_chime != d.hourly_chime, "tog_chime");
+        push_if(cfg.quiet_mode != d.quiet_mode, "tog_quiet_mode");
+        push_if(cfg.auto_hide_on_fullscreen != d.auto_hide_on_fullscreen, "tog_auto_hide_fs");
+        push_if(cfg.pomodoro_preset_idx != d.pomodoro_preset_idx, "cyc_pomodoro_preset");
+        push_if(cfg.auto_start_at_login != d.auto_start_at_login, "tog_autostart");
+        push_if(cfg.power_save_mode != d.power_save_mode, "cyc_power_save");
+        push_if(cfg.low_battery_alert != d.low_battery_alert, "tog_low_batt_alert");
+        push_if(cfg.calendar_enabled != d.calendar_enabled, "tog_cal_enabled");
+        push_if(cfg.calendar_use_os_native != d.calendar_use_os_native, "tog_cal_os_native");
+        push_if(cfg.calendar_briefing_interval_mins != d.calendar_briefing_interval_mins, "cyc_cal_briefing");
+        push_if(cfg.calendar_default_travel_mins != d.calendar_default_travel_mins, "cyc_cal_travel");
+        push_if(cfg.macos_accept_first_mouse != d.macos_accept_first_mouse, "tog_mac_first_mouse");
+        push_if(cfg.macos_window_shadow != d.macos_window_shadow, "tog_mac_shadow");
+        push_if(cfg.macos_show_in_dock != d.macos_show_in_dock, "tog_mac_dock");
+        push_if(cfg.windows_skip_taskbar != d.windows_skip_taskbar, "tog_win_skip_taskbar");
+        push_if(cfg.windows_undecorated_shadow != d.windows_undecorated_shadow, "tog_win_shadow");
+        push_if(cfg.linux_prefer_x11 != d.linux_prefer_x11, "tog_lin_x11");
+        push_if(cfg.linux_respect_workarea != d.linux_respect_workarea, "tog_lin_workarea");
+
+        push_if(cfg.voice_tts != d.voice_tts, "tog_voice_tts");
+        push_if(cfg.tts_engine != d.tts_engine, "cyc_tts_engine");
+        push_if(cfg.kindle_tts_engine != d.kindle_tts_engine, "cyc_kindle_tts_engine");
+        push_if(fdiff(cfg.voice_speed, d.voice_speed), "slider_voice_speed");
+        push_if(fdiff(cfg.voice_intonation, d.voice_intonation), "slider_voice_inton");
+
+        push_if(cfg.provider != d.provider, "cyc_provider");
+        push_if(cfg.auto_talk_interval_sec != d.auto_talk_interval_sec, "sld_autotalk");
+        push_if(fdiff(cfg.interest_news_weight, d.interest_news_weight), "sld_interest_weight");
+        push_if(cfg.enable_tools != d.enable_tools, "tog_tools");
+        push_if(cfg.enable_clipboard_tool != d.enable_clipboard_tool, "tog_clip");
+        push_if(cfg.router_model != d.router_model, "cyc_router_model");
+        push_if(cfg.coding_model != d.coding_model, "cyc_coding_model");
+        push_if(cfg.reasoning_model != d.reasoning_model, "cyc_reasoning_model");
+        push_if(cfg.cloud_fallback != d.cloud_fallback, "cyc_cloud_fallback");
+    }
+
+    fn is_row_modified(&self, key: &str) -> bool {
+        self.modified_keys.iter().any(|&k| k == key)
+    }
+
+    fn draw_modified_accent(bmp: &mut RgbaBitmap, vy: f32, card_h: f32, scale: f32) {
+        bmp.fill_rect_alpha(
+            (3.0 * scale).round() as i32,
+            ((vy + 5.0) * scale).round() as i32,
+            (3.0 * scale).round().max(2.0) as i32,
+            ((card_h - 10.0) * scale).round().max(4.0) as i32,
+            251,
+            191,
+            36,
+            235,
+        );
     }
 
     fn measure_content_height(&self, data: &SettingsPanelData) -> f32 {
@@ -1895,8 +2105,11 @@ impl SettingsPanelModel {
         if vy + card_h > 0.0 && vy < vp_h {
             let hov = self.hovered_key.as_deref() == Some(key)
                 || self.dragging_slider.is_some_and(|(k, _, _)| k == kind);
+            let is_mod = self.is_row_modified(key);
             let brd = if hov {
                 [110, 175, 250, 195]
+            } else if is_mod {
+                [245, 158, 11, 160]
             } else {
                 [70, 110, 185, 115]
             };
@@ -1918,6 +2131,9 @@ impl SettingsPanelModel {
                 [0, 0, 0, 0],
                 0,
             );
+            if is_mod {
+                Self::draw_modified_accent(bmp, vy, card_h, scale);
+            }
             tr.draw_inline_text(
                 bmp,
                 title,
@@ -2062,8 +2278,11 @@ impl SettingsPanelModel {
         let vp_h = (bmp.height as f32) / scale;
         if vy + card_h > 0.0 && vy < vp_h {
             let hov = self.hovered_key.as_deref() == Some(key);
+            let is_mod = self.is_row_modified(key);
             let (fill_a, fill_b, brd) = if hov {
                 ([34, 52, 92, 232], [26, 40, 74, 232], [116, 178, 250, 200])
+            } else if is_mod {
+                ([24, 35, 64, 225], [18, 28, 52, 232], [245, 158, 11, 160])
             } else {
                 ([24, 35, 64, 225], [18, 28, 52, 232], [70, 110, 185, 110])
             };
@@ -2085,6 +2304,9 @@ impl SettingsPanelModel {
                 [0, 0, 0, 0],
                 0,
             );
+            if is_mod {
+                Self::draw_modified_accent(bmp, vy, card_h, scale);
+            }
             let sw_x1 = right_edge - 10.0;
             let sw_x0 = sw_x1 - 44.0;
             let sw_y0 = vy + 7.0;
@@ -2154,6 +2376,12 @@ impl SettingsPanelModel {
         let vy = y - self.scroll_px;
         let vp_h = (bmp.height as f32) / scale;
         if vy + card_h > 0.0 && vy < vp_h {
+            let is_mod = self.is_row_modified(key);
+            let cyc_brd = if is_mod {
+                [245, 158, 11, 160]
+            } else {
+                [70, 110, 185, 110]
+            };
             bmp.draw_aa_rounded_box(
                 (
                     2.0 * scale,
@@ -2165,13 +2393,16 @@ impl SettingsPanelModel {
                 [24, 35, 64, 225],
                 [18, 28, 52, 232],
                 1.0 * scale,
-                [70, 110, 185, 110],
-                [70, 110, 185, 110],
+                cyc_brd,
+                cyc_brd,
                 0.0,
                 0.0,
                 [0, 0, 0, 0],
                 0,
             );
+            if is_mod {
+                Self::draw_modified_accent(bmp, vy, card_h, scale);
+            }
             let prev_rect = (176.0_f32, vy + 5.0, 202.0_f32, vy + card_h - 5.0);
             let next_rect = (right_edge - 34.0, vy + 5.0, right_edge - 8.0, vy + card_h - 5.0);
             let val_x0 = prev_rect.2 + 6.0;

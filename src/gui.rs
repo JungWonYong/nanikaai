@@ -5873,6 +5873,7 @@ impl AppRuntime {
             "auto_talk_interval_sec": cfg.auto_talk_interval_sec,
             "interest_news_weight": cfg.interest_news_weight,
             "interests": store.active_interests(),
+            "modified_counts": crate::config_store::compute_settings_diff_counts(&cfg),
         });
         if let Some(map) = out.as_object_mut() {
             map.insert(
@@ -8566,6 +8567,18 @@ impl AppRuntime {
             }
             SettingsAction::ResetPositions => {
                 self.reset_character_positions();
+            }
+            SettingsAction::ResetTab(tab_idx) => {
+                let reset_cfg = self.config_store.reset_tab_to_defaults(tab_idx);
+                if tab_idx == 1 {
+                    self.pomodoro.set_preset(reset_cfg.pomodoro_preset_idx);
+                    self.apply_visibility_state();
+                    self.redraw_communicate_if_visible();
+                } else if tab_idx == 0 {
+                    self.apply_visibility_state();
+                } else if tab_idx == 3 {
+                    self.auto_talk_last = Instant::now();
+                }
             }
             SettingsAction::ResetDefaults => {
                 let reset_cfg = self.config_store.reset_convenience_and_appearance_defaults();
@@ -14182,9 +14195,24 @@ impl AppRuntime {
                         "UI 言語切替 (cyc_ui_lang_next) 不一致: expected={expected_lang}, got={got_lang}"
                     ));
                 }
-                if let Some(file_name) = proof_name {
+                if let Some(ref file_name) = proof_name {
                     if let Some(ref sw) = self.settings {
                         sw.last_render_bmp.save_png(&proof_dir.join(file_name))?;
+                    }
+                    if expected_lang == "ko" && std::env::var_os("NANIKAAI_SMOKE_PROOF_DIR").is_some() {
+                        if let Some(pt_tab0) = self.settings.as_ref().and_then(|sw| sw.model.target_center("tab_0")) {
+                            self.handle_pointer_move(settings_id, pt_tab0);
+                            self.handle_mouse_button(event_loop, settings_id, MouseButton::Left, ElementState::Pressed);
+                            self.handle_mouse_button(event_loop, settings_id, MouseButton::Left, ElementState::Released);
+                            if let Some(ref sw) = self.settings {
+                                let _ = sw.last_render_bmp.save_png(&proof_dir.join("proof-settings-appearance-ko-modified.png"));
+                            }
+                            if let Some(pt_tab1_back) = self.settings.as_ref().and_then(|sw| sw.model.target_center("tab_1")) {
+                                self.handle_pointer_move(settings_id, pt_tab1_back);
+                                self.handle_mouse_button(event_loop, settings_id, MouseButton::Left, ElementState::Pressed);
+                                self.handle_mouse_button(event_loop, settings_id, MouseButton::Left, ElementState::Released);
+                            }
+                        }
                     }
                 }
             }
@@ -15517,6 +15545,10 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
                 }
                 if req.reset_defaults {
                     self.config_store.reset_convenience_and_appearance_defaults();
+                } else if let Some(ref tab_raw) = req.reset_tab {
+                    if let Some(tab_idx) = crate::config_store::parse_settings_tab_id(tab_raw) {
+                        self.config_store.reset_tab_to_defaults(tab_idx);
+                    }
                 }
                 if req.clear_interests {
                     self.config_store.clear_interests();

@@ -2257,6 +2257,8 @@ pub struct SettingsPatchReq {
     pub cloud_fallback: Option<String>,
     #[serde(default)]
     pub reset_defaults: bool,
+    #[serde(default)]
+    pub reset_tab: Option<String>,
 }
 
 pub fn validate_settings_patch(req: &SettingsPatchReq) -> Result<(), String> {
@@ -2287,6 +2289,13 @@ pub fn validate_settings_patch(req: &SettingsPatchReq) -> Result<(), String> {
             return Err(
                 "Invalid interest_news_weight: must be finite and within 0.0..=0.80".to_string(),
             );
+        }
+    }
+    if let Some(ref tab_raw) = req.reset_tab {
+        if crate::config_store::parse_settings_tab_id(tab_raw).is_none() {
+            return Err(format!(
+                "Invalid reset_tab '{tab_raw}': expected appearance|os|voice|ai (or 0..3)"
+            ));
         }
     }
     if let Some(ref lang) = req.ui_language {

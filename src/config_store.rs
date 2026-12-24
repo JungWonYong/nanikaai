@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_PERSONA: &str = concat!(
     "あなたはデスクトップマスコット「伺か（MATERIA）」の『さくら（\\0）』と相棒『うにゅう（\\1）』の2人組AIエージェントです。\n",
@@ -1201,6 +1201,79 @@ impl ConfigStore {
         guard.clone()
     }
 
+    /// Resets ONLY the settings belonging to the specified Settings Panel tab (0=Appearance, 1=OS/Accessories, 2=Voice, 3=AI).
+    pub fn reset_tab_to_defaults(&self, tab_idx: usize) -> AgentConfig {
+        let mut guard = self.inner.lock().expect("config mutex poisoned");
+        let defs = AgentConfig::default();
+        match tab_idx {
+            0 => {
+                guard.skin_opacity = defs.skin_opacity;
+                guard.balloon_opacity = defs.balloon_opacity;
+                guard.character_scale = defs.character_scale;
+                guard.opaque_on_hover = defs.opaque_on_hover;
+                guard.live2d_motion = defs.live2d_motion;
+                guard.eye_tracking = defs.eye_tracking;
+                guard.show_kero = defs.show_kero;
+                guard.active_shell_id = defs.active_shell_id;
+                guard.active_balloon_id = defs.active_balloon_id;
+            }
+            1 => {
+                guard.ui_language = defs.ui_language;
+                guard.always_on_top = defs.always_on_top;
+                guard.click_through_mode = defs.click_through_mode;
+                guard.lock_position = defs.lock_position;
+                guard.snap_to_bottom = defs.snap_to_bottom;
+                guard.hourly_chime = defs.hourly_chime;
+                guard.quiet_mode = defs.quiet_mode;
+                guard.auto_hide_on_fullscreen = defs.auto_hide_on_fullscreen;
+                guard.pomodoro_preset_idx = defs.pomodoro_preset_idx;
+                guard.auto_start_at_login = defs.auto_start_at_login;
+                guard.power_save_mode = defs.power_save_mode;
+                guard.low_battery_alert = defs.low_battery_alert;
+                guard.morning_briefing_enabled = defs.morning_briefing_enabled;
+                guard.morning_briefing_hour = defs.morning_briefing_hour;
+                guard.ambient_sound_preset = defs.ambient_sound_preset;
+                guard.ambient_sound_volume = defs.ambient_sound_volume;
+                guard.ambient_sync_pomodoro = defs.ambient_sync_pomodoro;
+                guard.wellness_enabled = defs.wellness_enabled;
+                guard.wellness_interval_min = defs.wellness_interval_min;
+                guard.calendar_enabled = defs.calendar_enabled;
+                guard.calendar_use_os_native = defs.calendar_use_os_native;
+                guard.calendar_briefing_interval_mins = defs.calendar_briefing_interval_mins;
+                guard.calendar_default_travel_mins = defs.calendar_default_travel_mins;
+                guard.macos_accept_first_mouse = defs.macos_accept_first_mouse;
+                guard.macos_window_shadow = defs.macos_window_shadow;
+                guard.macos_show_in_dock = defs.macos_show_in_dock;
+                guard.windows_skip_taskbar = defs.windows_skip_taskbar;
+                guard.windows_undecorated_shadow = defs.windows_undecorated_shadow;
+                guard.linux_prefer_x11 = defs.linux_prefer_x11;
+                guard.linux_respect_workarea = defs.linux_respect_workarea;
+            }
+            2 => {
+                guard.voice_tts = defs.voice_tts;
+                guard.tts_engine = defs.tts_engine;
+                guard.kindle_tts_engine = defs.kindle_tts_engine;
+                guard.voice_speed = defs.voice_speed;
+                guard.voice_intonation = defs.voice_intonation;
+            }
+            3 => {
+                guard.provider = defs.provider;
+                guard.model = defs.model;
+                guard.router_model = defs.router_model;
+                guard.coding_model = defs.coding_model;
+                guard.reasoning_model = defs.reasoning_model;
+                guard.cloud_fallback = defs.cloud_fallback;
+                guard.enable_tools = defs.enable_tools;
+                guard.enable_clipboard_tool = defs.enable_clipboard_tool;
+                guard.auto_talk_interval_sec = defs.auto_talk_interval_sec;
+                guard.interest_news_weight = defs.interest_news_weight;
+            }
+            _ => {}
+        }
+        Self::save_to_path(&self.file_path, &guard);
+        guard.clone()
+    }
+
     pub fn active_memories(&self) -> Vec<MemoryItem> {
         let guard = self.inner.lock().expect("config mutex poisoned");
         Self::memories_slice(&guard, &guard.active_shell_id).to_vec()
@@ -1566,6 +1639,135 @@ impl ConfigStore {
             .filter(|m| m.title.to_lowercase().contains(&q) || m.content.to_lowercase().contains(&q))
             .cloned()
             .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsDiffCounts {
+    pub appearance: usize,
+    pub os: usize,
+    pub voice: usize,
+    pub ai: usize,
+    pub total: usize,
+}
+
+impl SettingsDiffCounts {
+    pub fn for_tab(self, tab_idx: usize) -> usize {
+        match tab_idx {
+            0 => self.appearance,
+            1 => self.os,
+            2 => self.voice,
+            3 => self.ai,
+            _ => 0,
+        }
+    }
+}
+
+pub fn parse_settings_tab_id(raw: &str) -> Option<usize> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "appearance" | "display" | "skin" | "외형" | "外観" => Some(0),
+        "1" | "os" | "behavior" | "accessories" | "동작" | "動作" => Some(1),
+        "2" | "voice" | "tts" | "audio" | "음성" | "音声" => Some(2),
+        "3" | "ai" | "llm" | "model" | "chat" => Some(3),
+        _ => None,
+    }
+}
+
+/// Returns a cached singleton reference to `AgentConfig::default()`, avoiding repeated
+/// heap allocations (`String`/`Vec`) during per-frame settings diff checks.
+pub fn default_agent_config() -> &'static AgentConfig {
+    static DEFAULT_CFG: OnceLock<AgentConfig> = OnceLock::new();
+    DEFAULT_CFG.get_or_init(AgentConfig::default)
+}
+
+/// Computes per-tab count of user settings that currently differ from `AgentConfig::default()`.
+pub fn compute_settings_diff_counts(cfg: &AgentConfig) -> SettingsDiffCounts {
+    let d = default_agent_config();
+    let fdiff = |a: f32, b: f32| (a - b).abs() > 0.005;
+    let appearance = [
+        fdiff(cfg.skin_opacity, d.skin_opacity),
+        fdiff(cfg.balloon_opacity, d.balloon_opacity),
+        fdiff(cfg.character_scale, d.character_scale),
+        cfg.opaque_on_hover != d.opaque_on_hover,
+        cfg.live2d_motion != d.live2d_motion,
+        cfg.eye_tracking != d.eye_tracking,
+        cfg.show_kero != d.show_kero,
+        cfg.active_shell_id != d.active_shell_id,
+        cfg.active_balloon_id != d.active_balloon_id,
+    ]
+    .into_iter()
+    .filter(|&b| b)
+    .count();
+
+    let os = [
+        cfg.ui_language != d.ui_language,
+        cfg.always_on_top != d.always_on_top,
+        cfg.click_through_mode != d.click_through_mode,
+        cfg.lock_position != d.lock_position,
+        cfg.snap_to_bottom != d.snap_to_bottom,
+        cfg.hourly_chime != d.hourly_chime,
+        cfg.quiet_mode != d.quiet_mode,
+        cfg.auto_hide_on_fullscreen != d.auto_hide_on_fullscreen,
+        cfg.pomodoro_preset_idx != d.pomodoro_preset_idx,
+        cfg.auto_start_at_login != d.auto_start_at_login,
+        cfg.power_save_mode != d.power_save_mode,
+        cfg.low_battery_alert != d.low_battery_alert,
+        cfg.morning_briefing_enabled != d.morning_briefing_enabled,
+        cfg.morning_briefing_hour != d.morning_briefing_hour,
+        cfg.ambient_sound_preset != d.ambient_sound_preset,
+        fdiff(cfg.ambient_sound_volume, d.ambient_sound_volume),
+        cfg.ambient_sync_pomodoro != d.ambient_sync_pomodoro,
+        cfg.wellness_enabled != d.wellness_enabled,
+        cfg.wellness_interval_min != d.wellness_interval_min,
+        cfg.calendar_enabled != d.calendar_enabled,
+        cfg.calendar_use_os_native != d.calendar_use_os_native,
+        cfg.calendar_briefing_interval_mins != d.calendar_briefing_interval_mins,
+        cfg.calendar_default_travel_mins != d.calendar_default_travel_mins,
+        cfg.macos_accept_first_mouse != d.macos_accept_first_mouse,
+        cfg.macos_window_shadow != d.macos_window_shadow,
+        cfg.macos_show_in_dock != d.macos_show_in_dock,
+        cfg.windows_skip_taskbar != d.windows_skip_taskbar,
+        cfg.windows_undecorated_shadow != d.windows_undecorated_shadow,
+        cfg.linux_prefer_x11 != d.linux_prefer_x11,
+        cfg.linux_respect_workarea != d.linux_respect_workarea,
+    ]
+    .into_iter()
+    .filter(|&b| b)
+    .count();
+
+    let voice = [
+        cfg.voice_tts != d.voice_tts,
+        cfg.tts_engine != d.tts_engine,
+        cfg.kindle_tts_engine != d.kindle_tts_engine,
+        fdiff(cfg.voice_speed, d.voice_speed),
+        fdiff(cfg.voice_intonation, d.voice_intonation),
+    ]
+    .into_iter()
+    .filter(|&b| b)
+    .count();
+
+    let ai = [
+        cfg.provider != d.provider,
+        cfg.model != d.model,
+        cfg.router_model != d.router_model,
+        cfg.coding_model != d.coding_model,
+        cfg.reasoning_model != d.reasoning_model,
+        cfg.cloud_fallback != d.cloud_fallback,
+        cfg.enable_tools != d.enable_tools,
+        cfg.enable_clipboard_tool != d.enable_clipboard_tool,
+        cfg.auto_talk_interval_sec != d.auto_talk_interval_sec,
+        fdiff(cfg.interest_news_weight, d.interest_news_weight),
+    ]
+    .into_iter()
+    .filter(|&b| b)
+    .count();
+
+    SettingsDiffCounts {
+        appearance,
+        os,
+        voice,
+        ai,
+        total: appearance + os + voice + ai,
     }
 }
 
