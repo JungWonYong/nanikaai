@@ -2618,13 +2618,13 @@ fn run_local_vlm_kindle_ocr_image_with_model(
     direction: KindlePageDirection,
     vlm_model: &str,
 ) -> Result<String, String> {
-    let resized = if img.width() > 1600 || img.height() > 1600 {
+    let rgb = if img.width() > 1600 || img.height() > 1600 {
         img.resize(1600, 1600, image::imageops::FilterType::Lanczos3)
+            .into_rgb8()
     } else {
-        img.clone()
+        img.to_rgb8()
     };
     let mut jpg_buf = Vec::new();
-    let rgb = resized.to_rgb8();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_buf, 92);
     encoder
         .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)

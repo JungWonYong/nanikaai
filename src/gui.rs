@@ -3263,6 +3263,7 @@ enum MenuCommand {
     SwitchBalloon(String),
     SwitchProvider(String, String),
     SetupLocalAi,
+    ShowHwAdvisor,
     ToggleKero,
     ToggleAlwaysOnTop,
     ToggleLive2dMotion,
@@ -5246,6 +5247,39 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_model_advisor(&self) -> Value {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let hw = crate::hw_advisor::detect_hardware_profile();
+        let rep = crate::hw_advisor::evaluate_models(&hw, &cfg.model, &[], lang);
+        serde_json::to_value(&rep).unwrap_or_else(|_| json!({}))
+    }
+
+    fn on_model_advisor_action(
+        &self,
+        req: crate::sstp_server::ModelAdvisorActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let act = req.action.trim().to_ascii_lowercase();
+        let (val, patch_opt, script_opt) =
+            crate::sstp_server::execute_model_advisor_action_offline(&cfg.model, lang, req)?;
+        if let Some(patch) = patch_opt {
+            self.config_store.update(patch);
+        }
+        if speak || act == "hub" {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6080,7 +6114,7 @@ impl AppRuntime {
             kero_archetype_label,
             kindle_tts_engine_label,
             kindle_voice_label,
-            recommended_local_ai_hint: crate::companion_extras::recommended_local_ai_summary(),
+            recommended_local_ai_hint: crate::hw_advisor::recommended_settings_summary(ui_lang),
             local_ai_setup_busy: crate::companion_extras::is_local_ai_setup_running(),
             interests_summary,
             ui_lang,
@@ -6539,6 +6573,95 @@ impl AppRuntime {
         let _ = self
             .proxy
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn show_hw_advisor_in_balloon(&mut self) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let lang = self.effective_ui_lang();
+        let hw = crate::hw_advisor::detect_hardware_profile();
+        let cur_model = self.config_store.get().model;
+        let rep = crate::hw_advisor::evaluate_models(&hw, &cur_model, &[], lang);
+        let script = crate::hw_advisor::build_hw_advisor_hub_script(&rep, lang);
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn apply_hw_advisor_preset_gui(&mut self) {
+        let lang = self.effective_ui_lang();
+        let hw = crate::hw_advisor::detect_hardware_profile();
+        let cur_model = self.config_store.get().model;
+        let rep = crate::hw_advisor::evaluate_models(&hw, &cur_model, &[], lang);
+        let p = &rep.preset;
+        self.config_store.update(ConfigPatch {
+            provider: Some("ollama".to_string()),
+            model: Some(p.daily_model.clone()),
+            router_model: Some(p.router_model.clone()),
+            coding_model: Some(p.coding_model.clone()),
+            reasoning_model: Some(p.reasoning_model.clone()),
+            ..Default::default()
+        });
+        self.redraw_settings_panel();
+        self.rebuild_tray_menu();
+        let msg = match lang {
+            crate::i18n::UiLang::Ja => format!(
+                "\\0\\s[5]\\_qPCスペックに最適な推奨モデル構成を適用したよ！\\n日常: {} / 推論: {}\\_q\\e",
+                p.daily_model,
+                if p.reasoning_model.is_empty() { "自動" } else { p.reasoning_model.as_str() }
+            ),
+            crate::i18n::UiLang::Ko => format!(
+                "\\0\\s[5]\\_qPC 사양에 맞는 추천 로컬 모델 프리셋을 적용했어요!\\n일상: {} / 추론: {}\\_q\\e",
+                p.daily_model,
+                if p.reasoning_model.is_empty() { "자동" } else { p.reasoning_model.as_str() }
+            ),
+            crate::i18n::UiLang::En => format!(
+                "\\0\\s[5]\\_qApplied recommended local model preset for this PC!\\nDaily: {} / Reasoning: {}\\_q\\e",
+                p.daily_model,
+                if p.reasoning_model.is_empty() { "Auto" } else { p.reasoning_model.as_str() }
+            ),
+        };
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+    }
+
+    fn apply_hw_advisor_model_gui(&mut self, model: &str) {
+        let lang = self.effective_ui_lang();
+        match crate::hw_advisor::validate_advisor_model_apply(model) {
+            Ok(valid) => {
+                self.config_store.update(ConfigPatch {
+                    provider: Some("ollama".to_string()),
+                    model: Some(valid.clone()),
+                    ..Default::default()
+                });
+                self.redraw_settings_panel();
+                self.rebuild_tray_menu();
+                let msg = match lang {
+                    crate::i18n::UiLang::Ja => format!(
+                        "\\0\\s[5]\\_qローカル AI モデルを「{valid}」へ切り替えたよ！\\_q\\e"
+                    ),
+                    crate::i18n::UiLang::Ko => format!(
+                        "\\0\\s[5]\\_q로컬 AI 모델을 「{valid}」(으)로 전환했어요!\\_q\\e"
+                    ),
+                    crate::i18n::UiLang::En => format!(
+                        "\\0\\s[5]\\_qSwitched local AI model to \"{valid}\"!\\_q\\e"
+                    ),
+                };
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+            }
+            Err(err) => {
+                let safe = crate::morning_briefing::escape_sakura_plain(&err);
+                let msg = format!("\\0\\s[0]\\_q⚠ {safe}\\_q\\e");
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+            }
+        }
     }
 
     fn discover_all_mcp_servers_gui(&mut self) {
@@ -8003,6 +8126,21 @@ impl AppRuntime {
                     });
                 }
             }
+            "models" => {
+                let mut parts = parsed.args.split_whitespace();
+                let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+                if sub == "preset" || sub == "auto" {
+                    self.apply_hw_advisor_preset_gui();
+                } else if sub == "apply" || sub == "set" || sub == "use" {
+                    if let Some(target) = parts.next() {
+                        self.apply_hw_advisor_model_gui(target);
+                    } else {
+                        self.show_hw_advisor_in_balloon();
+                    }
+                } else {
+                    self.show_hw_advisor_in_balloon();
+                }
+            }
             _ => self.show_slash_palette_in_balloon(),
         }
         true
@@ -8526,6 +8664,10 @@ impl AppRuntime {
                 self.start_one_click_local_ai_setup();
                 return;
             }
+            SettingsAction::OpenHwAdvisor => {
+                self.show_hw_advisor_in_balloon();
+                return;
+            }
             SettingsAction::ToggleEnableTools => {
                 self.config_store.update(ConfigPatch {
                     enable_tools: Some(!cur.enable_tools),
@@ -9001,6 +9143,10 @@ impl AppRuntime {
             rows.push(MenuRow {
                 label: ui_s.menu_setup_local_ai.to_string(),
                 cmd: MenuCommand::SetupLocalAi,
+            });
+            rows.push(MenuRow {
+                label: ui_s.menu_hw_advisor.to_string(),
+                cmd: MenuCommand::ShowHwAdvisor,
             });
             for p in provider_catalog() {
                 let mark = if cfg.provider == p.id { "✓" } else { " " };
@@ -9480,6 +9626,11 @@ impl AppRuntime {
             &prov_sub,
             ui_s.menu_setup_local_ai.trim_start(),
             MenuCommand::SetupLocalAi,
+        );
+        add_item(
+            &prov_sub,
+            ui_s.menu_hw_advisor.trim_start(),
+            MenuCommand::ShowHwAdvisor,
         );
         let _ = prov_sub.append(&PredefinedMenuItem::separator());
         for p in provider_catalog() {
@@ -10117,6 +10268,9 @@ impl AppRuntime {
             }
             MenuCommand::SetupLocalAi => {
                 self.start_one_click_local_ai_setup();
+            }
+            MenuCommand::ShowHwAdvisor => {
+                self.show_hw_advisor_in_balloon();
             }
             MenuCommand::ToggleKero => {
                 let cur = self.config_store.get().show_kero;
@@ -12078,6 +12232,23 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.cancel_mcp_hub_call_gui();
+                        } else if cid == "__hw_apply_preset__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.apply_hw_advisor_preset_gui();
+                        } else if let Some(target_model) = cid.strip_prefix("__hw_set_model__:") {
+                            let target_owned = target_model.to_string();
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.apply_hw_advisor_model_gui(&target_owned);
+                        } else if cid == "__open_settings_ai__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.open_settings_panel();
+                            if let Some(ref mut sw) = self.settings {
+                                sw.model.select_tab(3);
+                            }
+                            self.redraw_settings_panel();
                         } else if let Some(cmd_name) = cid
                             .strip_prefix("__slash_cmd_")
                             .and_then(|s| s.strip_suffix("__"))
@@ -13671,6 +13842,54 @@ impl AppRuntime {
                         .save_png(&proof_dir.join("proof-mcp-hub-ko.png"));
                 }
 
+                let hw_prof = crate::hw_advisor::detect_hardware_profile();
+                let hw_rep = crate::hw_advisor::evaluate_models(
+                    &hw_prof,
+                    &self.config_store.get().model,
+                    &[],
+                    crate::i18n::UiLang::Ko,
+                );
+                let hw_hub_script = crate::hw_advisor::build_hw_advisor_hub_script(
+                    &hw_rep,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&hw_hub_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-hw-advisor-hub-ko.png"));
+                }
+
+                // Also capture 8GB lightweight-PC adaptive recommendation proof
+                let hw_8gb = crate::hw_advisor::HardwareProfile::from_specs(
+                    8.0,
+                    4.5,
+                    8,
+                    "macos",
+                    "aarch64",
+                    true,
+                );
+                let hw_rep_8gb = crate::hw_advisor::evaluate_models(
+                    &hw_8gb,
+                    "gemma4:e2b",
+                    &[],
+                    crate::i18n::UiLang::Ko,
+                );
+                let hw_hub_8gb_script = crate::hw_advisor::build_hw_advisor_hub_script(
+                    &hw_rep_8gb,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&hw_hub_8gb_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-hw-advisor-hub-8gb-ko.png"));
+                }
+
                 // Purely in-memory Chalkboard preview showing a staged MCP Hub Sentinel approval card
                 let demo_mcp_cb_snap = crate::agent_secretary::AgentBoardSnapshot {
                     mission: crate::agent_secretary::AgentMission {
@@ -15122,7 +15341,7 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
             let assets = resolve_assets_dir();
             let icon_rgba = image::open(assets.join("icon.png"))
                 .ok()
-                .map(|img| img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3).to_rgba8())
+                .map(|img| img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3).into_rgba8())
                 .and_then(|rgba| TrayIconImage::from_rgba(rgba.into_raw(), 32, 32).ok())
                 .unwrap_or_else(|| {
                     let fallback = RgbaBitmap::from_solid(16, 16, 110, 145, 225, 255);

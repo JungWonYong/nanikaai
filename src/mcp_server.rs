@@ -1085,6 +1085,47 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_model_advisor",
+            "description": "Diagnose local PC hardware fit (RAM, CPU cores, OS/arch) offline and score or apply approved local Ollama models (gemma4/llama3/devstral/gpt-oss/functiongemma; forbidden models blocked).",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "hub", "apply", "preset"],
+                        "description": "Advisor action (default: 'status')."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Approved Ollama model ID to apply when action is 'apply'."
+                    },
+                    "ram_gb": {
+                        "type": "number",
+                        "description": "Optional simulated system RAM in GB (1-1024) for offline sizing preview."
+                    },
+                    "cpu_cores": {
+                        "type": "integer",
+                        "description": "Optional simulated logical CPU cores (1-256)."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, opens the interactive Hardware Fit Advisor Hub in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1196,6 +1237,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://mcp-hub",
             "name": "External Local MCP Client Hub",
             "description": "Registered loopback-only local MCP servers, Deny-by-Default tool whitelists, staged Chalkboard approval call, and secret-redacted recent call audit log.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://models/advisor",
+            "name": "Local AI Hardware Fit & Model Advisor",
+            "description": "Offline hardware profile (RAM, CPU cores, tier) and scored compatibility report for approved local Ollama models.",
             "mimeType": "application/json"
         }),
     ]
@@ -2272,6 +2319,31 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_model_advisor" => {
+            let req = crate::sstp_server::ModelAdvisorActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                model: args.get("model").and_then(Value::as_str).map(String::from),
+                ram_gb: args.get("ram_gb").and_then(Value::as_f64),
+                cpu_cores: args
+                    .get("cpu_cores")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_model_advisor_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -2326,6 +2398,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://routines" => backend.get_routines(),
         "nanikaai://organizer/history" => backend.get_organizer(),
         "nanikaai://mcp-hub" => backend.get_mcp_hub(),
+        "nanikaai://models/advisor" => backend.get_model_advisor(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

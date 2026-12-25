@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 25);
-    assert_eq!(disc["resource_count"], 17);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 26);
+    assert_eq!(disc["resource_count"], 18);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 17);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 18);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 18);
+    assert_eq!(SLASH_COMMANDS.len(), 19);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 18);
+    assert_eq!(cat["count"], 19);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -9182,6 +9182,258 @@ fn spec_ui_09_settings_panel_modified_highlights_and_per_tab_reset() {
     assert_eq!(ok_http["modified_counts"]["os"], 1);
     assert_eq!(ok_http["modified_counts"]["ai"], 1);
     assert_eq!(ok_http["modified_counts"]["total"], 2);
+
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn spec_ai_09_hardware_fit_model_advisor_ui_slash_api_and_mcp() {
+    use nanikaai::agent_engine::assert_allowed_model;
+    use nanikaai::config_store::{ConfigPatch, ConfigStore};
+    use nanikaai::hw_advisor::{
+        build_hw_advisor_hub_script, evaluate_models, validate_advisor_model_apply, FitTier,
+        HardwareProfile, LOCAL_MODEL_CATALOG,
+    };
+    use nanikaai::gui::TextRenderer;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::settings_panel::{
+        SettingsAction, SettingsHitKind, SettingsPanelData, SettingsPanelModel,
+    };
+    use nanikaai::slash_commands::{autocomplete_slash_input, parse_slash_command};
+    use nanikaai::sstp_server::{
+        execute_model_advisor_action_offline, start_dual_server, ModelAdvisorActionReq,
+        ServerBackend,
+    };
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    // 1. All catalog entries must pass strict model policy guard
+    assert!(LOCAL_MODEL_CATALOG.len() >= 8);
+    for entry in LOCAL_MODEL_CATALOG {
+        assert!(assert_allowed_model(entry.id).is_ok());
+    }
+
+    // 2. Deterministic hardware fit scoring across 8GB / 16GB / 48GB profiles
+    let hw8 = HardwareProfile::from_specs(8.0, 4.0, 8, "macos", "aarch64", true);
+    let rep8 = evaluate_models(&hw8, "gemma4:e2b", &[], UiLang::Ko);
+    assert_eq!(rep8.hardware.tier, "lightweight");
+    assert_eq!(rep8.preset.daily_model, "gemma4:e2b");
+    assert!(rep8.preset.reasoning_model.is_empty());
+    assert_eq!(
+        rep8.models.iter().find(|m| m.id == "gemma4:31b").unwrap().fit,
+        FitTier::TooLarge
+    );
+
+    let hw48 = HardwareProfile::from_specs(48.0, 32.0, 14, "macos", "aarch64", true);
+    let rep48 = evaluate_models(&hw48, "gemma4:e4b", &["gemma4:31b".into()], UiLang::Ko);
+    assert_eq!(rep48.hardware.tier, "workstation");
+    assert_eq!(rep48.preset.daily_model, "gemma4:e4b");
+    assert_eq!(rep48.preset.coding_model, "devstral-small-2");
+    assert_eq!(rep48.preset.reasoning_model, "gemma4:31b");
+    assert_eq!(rep48.preset.router_model, "functiongemma:latest");
+    assert!(rep48.fitting_count >= 6);
+
+    // 3. Balloon hub script (no \n between consecutive \q[...] buttons)
+    let hub = build_hw_advisor_hub_script(&rep48, UiLang::Ko);
+    assert!(hub.contains("__hw_apply_preset__"));
+    assert!(hub.contains("__hw_set_model__:gemma4:e4b"));
+    assert!(hub.contains("__hw_set_model__:gemma4:31b"));
+    assert!(!hub.contains("]\\n\\q["));
+
+    // 4. Forbidden & malformed model guard
+    assert!(validate_advisor_model_apply("gemma4:e4b").is_ok());
+    assert!(validate_advisor_model_apply("").is_err());
+    assert!(validate_advisor_model_apply("qwen2.5:14b").is_err());
+    assert!(validate_advisor_model_apply("deepseek-r1:8b").is_err());
+
+    // 5. Slash command /models parsing & Tab completion
+    let parsed = parse_slash_command("/모델 preset").expect("parse /모델");
+    assert!(parsed.known);
+    assert_eq!(parsed.command, "models");
+    assert_eq!(parsed.args, "preset");
+    assert_eq!(autocomplete_slash_input("/mod"), Some("/models ".to_string()));
+
+    // 6. Settings Panel Tab 3 renders btn_hw_advisor cleanly
+    let tmp_dir = fresh_temp_dir("nanikaai_spec_ai_09");
+    let store = ConfigStore::new(Some(tmp_dir.clone()));
+    store.update(ConfigPatch {
+        api_key: Some("secret-preserve-me".to_string()),
+        ..Default::default()
+    });
+    let mut model = SettingsPanelModel::new();
+    model.select_tab(3);
+    let mut tr = TextRenderer::new();
+    let data = SettingsPanelData {
+        cfg: store.get(),
+        config_path_display: "~/.nanikaai/config.json".into(),
+        active_shell_name: "neo_default".into(),
+        active_balloon_name: "clean_default".into(),
+        provider_label: "Ollama".into(),
+        tts_engine_label: "Auto".into(),
+        sakura_voice_label: "Auto".into(),
+        kero_voice_label: "Auto".into(),
+        kero_archetype_label: "Auto".into(),
+        kindle_tts_engine_label: "Inherit".into(),
+        kindle_voice_label: "Auto".into(),
+        recommended_local_ai_hint: rep48.summary_line.clone(),
+        local_ai_setup_busy: false,
+        interests_summary: "None".into(),
+        ui_lang: UiLang::Ko,
+        ui_language_label: "한국어".into(),
+        characters_hidden: false,
+        pomodoro_preset_label: "25/5".into(),
+        pomodoro_button_label: "Start".into(),
+        focus_summary_label: "0".into(),
+        power_save_label: "Auto".into(),
+        installed_aivm_models: Vec::new(),
+        aivm_busy_label: None,
+        calendar_status_summary: "Off".into(),
+        calendar_briefing_label: "30m".into(),
+        calendar_travel_label: "20m".into(),
+    };
+    let bmp = model.render(&data, &mut tr, 1.0);
+    assert!(bmp.count_opaque_pixels() > 50_000);
+    let hw_btn = model
+        .hit_targets
+        .iter()
+        .find(|t| t.key == "btn_hw_advisor")
+        .expect("btn_hw_advisor hit target missing on Tab 3");
+    assert!(matches!(
+        hw_btn.kind,
+        SettingsHitKind::Action(SettingsAction::OpenHwAdvisor)
+    ));
+
+    // 7. HTTP /api/models/advisor + /api/commands (/models) + MCP tool & resource
+    struct AdvisorBackend {
+        store: ConfigStore,
+    }
+    impl ServerBackend for AdvisorBackend {
+        fn get_health(&self) -> Value {
+            json!({"ok": true})
+        }
+        fn get_skins(&self) -> Value {
+            json!({"ok": true, "shells": []})
+        }
+        fn get_providers(&self) -> Value {
+            json!({"ok": true, "providers": []})
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_settings(&self) -> Value {
+            json!({ "model": self.store.get().model })
+        }
+        fn on_model_advisor_action(&self, req: ModelAdvisorActionReq) -> Result<Value, String> {
+            let cur = self.store.get().model;
+            let (val, patch_opt, _) = execute_model_advisor_action_offline(&cur, UiLang::Ko, req)?;
+            if let Some(patch) = patch_opt {
+                self.store.update(patch);
+            }
+            Ok(val)
+        }
+    }
+
+    let backend = Arc::new(AdvisorBackend {
+        store: ConfigStore::new(Some(tmp_dir.clone())),
+    });
+    let mut handle = start_dual_server(backend.clone(), 0, 0).expect("start server SPEC-AI-09");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/models/advisor
+    let got: Value = client
+        .get(format!("{base}/api/models/advisor"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(got["ok"], true);
+    assert!(got["models"].as_array().unwrap().len() >= 8);
+
+    // POST /api/models/advisor reject forbidden model (400)
+    let bad = client
+        .post(format!("{base}/api/models/advisor"))
+        .json(&json!({ "action": "apply", "model": "qwen2.5:7b" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad.status().as_u16(), 400);
+
+    // POST /api/models/advisor preset with simulated 48GB preserves api_key
+    let preset_ok: Value = client
+        .post(format!("{base}/api/models/advisor"))
+        .json(&json!({ "action": "preset", "ram_gb": 48.0, "cpu_cores": 14, "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(preset_ok["ok"], true);
+    assert_eq!(preset_ok["applied_preset"]["daily_model"], "gemma4:e4b");
+    assert_eq!(preset_ok["applied_preset"]["reasoning_model"], "gemma4:31b");
+    let after_cfg = backend.store.get();
+    assert_eq!(after_cfg.model, "gemma4:e4b");
+    assert_eq!(after_cfg.reasoning_model, "gemma4:31b");
+    assert_eq!(after_cfg.api_key, "secret-preserve-me");
+
+    // MCP nanikaai_model_advisor tool & nanikaai://models/advisor resource
+    let mcp_call: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_model_advisor",
+                "arguments": { "action": "status", "ram_gb": 16.0, "lang": "en" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(mcp_call["result"]["isError"], false);
+    assert_eq!(
+        mcp_call["result"]["structuredContent"]["report"]["hardware"]["tier"],
+        "standard"
+    );
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 92,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://models/advisor" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(mcp_res["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("gemma4:e4b"));
 
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_dir);

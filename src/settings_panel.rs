@@ -154,6 +154,7 @@ pub enum SettingsAction {
     CycleReasoningModel(i32),
     CycleCloudFallback(i32),
     SetupLocalAi,
+    OpenHwAdvisor,
     ToggleEnableTools,
     ToggleEnableClipboard,
     CycleAutoTalkInterval(i32),
@@ -1541,6 +1542,17 @@ impl SettingsPanelModel {
                     s.lbl_best_free_ai,
                     &data.recommended_local_ai_hint,
                 );
+                cur_y = self.draw_action_button_row(
+                    &mut vp_bmp,
+                    text_renderer,
+                    scale,
+                    cur_y,
+                    right_edge,
+                    "btn_hw_advisor",
+                    s.btn_hw_advisor,
+                    SettingsAction::OpenHwAdvisor,
+                    &mut viewport_hits,
+                );
                 cur_y += 6.0;
                 cur_y = self.draw_section_header(
                     &mut vp_bmp,
@@ -2051,7 +2063,7 @@ impl SettingsPanelModel {
                 };
                 24.0 + 40.0 + 5.0 * 42.0 + 2.0 * 52.0 + 28.0 + busy_h + installed_rows * 40.0 + uninst_h + 16.0
             }
-            _ => 786.0,
+            _ => 826.0,
         }
     }
 

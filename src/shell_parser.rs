@@ -73,9 +73,11 @@ impl RgbaBitmap {
     pub fn from_solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> Self {
         let w = width.max(1);
         let h = height.max(1);
-        let mut data = Vec::with_capacity((w as usize) * (h as usize) * 4);
-        for _ in 0..(w as usize * h as usize) {
-            data.extend_from_slice(&[r, g, b, a]);
+        let px_count = (w as usize) * (h as usize);
+        let mut data = vec![0u8; px_count * 4];
+        let color = [r, g, b, a];
+        for px in data.chunks_exact_mut(4) {
+            px.copy_from_slice(&color);
         }
         Self {
             width: w,
@@ -97,25 +99,49 @@ impl RgbaBitmap {
     }
 
     pub fn opaque_bbox(&self) -> Option<(i32, i32, i32, i32)> {
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-        let w = self.width as i32;
-        let h = self.height as i32;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || self.data.len() < w * h * 4 {
+            return None;
+        }
+        let stride = w * 4;
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
         for y in 0..h {
+            let row = &self.data[y * stride..(y + 1) * stride];
+            let mut left = None;
             for x in 0..w {
-                let idx = ((y as u32 * self.width + x as u32) * 4 + 3) as usize;
-                if self.data[idx] > 20 {
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x + 1);
-                    max_y = max_y.max(y + 1);
+                if row[x * 4 + 3] > 20 {
+                    left = Some(x);
+                    break;
                 }
+            }
+            let Some(lx) = left else {
+                continue;
+            };
+            if y < min_y {
+                min_y = y;
+            }
+            max_y = y + 1;
+            if lx < min_x {
+                min_x = lx;
+            }
+            // Only scan right edge if it can expand max_x beyond what we already know.
+            let right_stop = max_x.max(lx + 1);
+            for x in (right_stop..w).rev() {
+                if row[x * 4 + 3] > 20 {
+                    max_x = x + 1;
+                    break;
+                }
+            }
+            if max_x < lx + 1 {
+                max_x = lx + 1;
             }
         }
         if min_x < max_x && min_y < max_y {
-            Some((min_x, min_y, max_x, max_y))
+            Some((min_x as i32, min_y as i32, max_x as i32, max_y as i32))
         } else {
             None
         }
@@ -623,7 +649,7 @@ impl RgbaBitmap {
         }
     }
 
-    /// Draws an anti-aliased radially shaded circle.
+    /// Draws an anti-aliased radially shaded circle with exact scanline chord bounds.
     pub fn draw_aa_circle(
         &mut self,
         cx: f32,
@@ -638,17 +664,20 @@ impl RgbaBitmap {
         let max_r = radius + 0.5;
         let max_r_sq = max_r * max_r;
         let inv_r = 1.0 / radius;
-        let min_x = ((cx - radius - 1.5).floor() as i32).max(0);
-        let max_x = ((cx + radius + 1.5).ceil() as i32).min(self.width as i32);
-        let min_y = ((cy - radius - 1.5).floor() as i32).max(0);
-        let max_y = ((cy + radius + 1.5).ceil() as i32).min(self.height as i32);
+        let flat_col = inner_rgba == outer_rgba;
+        let min_y = ((cy - max_r).floor() as i32).max(0);
+        let max_y = ((cy + max_r).ceil() as i32).min(self.height as i32);
+        let w_i32 = self.width as i32;
         for py in min_y..max_y {
             let dy = (py as f32 + 0.5) - cy;
             let dy_sq = dy * dy;
             if dy_sq >= max_r_sq {
                 continue;
             }
-            for px in min_x..max_x {
+            let dx_span = (max_r_sq - dy_sq).sqrt();
+            let row_min_x = ((cx - dx_span).floor() as i32).max(0);
+            let row_max_x = ((cx + dx_span).ceil() as i32).min(w_i32);
+            for px in row_min_x..row_max_x {
                 let dx = (px as f32 + 0.5) - cx;
                 let d_sq = dx * dx + dy_sq;
                 if d_sq >= max_r_sq {
@@ -659,7 +688,11 @@ impl RgbaBitmap {
                 if cov <= 0.0 {
                     continue;
                 }
-                let col = Self::lerp_rgba(inner_rgba, outer_rgba, (d * inv_r).clamp(0.0, 1.0));
+                let col = if flat_col {
+                    inner_rgba
+                } else {
+                    Self::lerp_rgba(inner_rgba, outer_rgba, (d * inv_r).clamp(0.0, 1.0))
+                };
                 let a = ((col[3] as f32) * cov).round().clamp(0.0, 255.0) as u8;
                 if a > 0 {
                     self.blend_pixel(px, py, col[0], col[1], col[2], a);
@@ -865,7 +898,7 @@ pub fn load_ukagaka_rgba_opts(
     let raw_im = open_image_guessed(png_path)?;
     let has_native_alpha = raw_im.color().has_alpha();
     let (w, h) = raw_im.dimensions();
-    let mut data = raw_im.to_rgba8().into_raw();
+    let mut data = raw_im.into_rgba8().into_raw();
 
     if raw_asis {
         return Some(RgbaBitmap { width: w, height: h, data });
@@ -874,7 +907,7 @@ pub fn load_ukagaka_rgba_opts(
     if let Some(pna) = find_companion_pna(png_path, pna_path) {
         if let Some(pna_im) = open_image_guessed(&pna) {
             if pna_im.dimensions() == (w, h) {
-                let gray = pna_im.to_luma8();
+                let gray = pna_im.into_luma8();
                 for (i, alpha_px) in gray.as_raw().iter().enumerate() {
                     data[i * 4 + 3] = *alpha_px;
                 }
@@ -1303,13 +1336,17 @@ impl ShellManifest {
                 let is_replace = elem.method == "replace";
                 match canvas.as_mut() {
                     None => {
-                        let mut c = RgbaBitmap::new_transparent(need_w, need_h);
-                        if is_replace {
-                            c.replace_rect(&layer, ox as i32, oy as i32);
+                        if ox == 0 && oy == 0 {
+                            canvas = Some(layer);
                         } else {
-                            c.alpha_composite(&layer, ox as i32, oy as i32);
+                            let mut c = RgbaBitmap::new_transparent(need_w, need_h);
+                            if is_replace {
+                                c.replace_rect(&layer, ox as i32, oy as i32);
+                            } else {
+                                c.alpha_composite(&layer, ox as i32, oy as i32);
+                            }
+                            canvas = Some(c);
                         }
-                        canvas = Some(c);
                     }
                     Some(c) => {
                         if need_w > c.width || need_h > c.height {

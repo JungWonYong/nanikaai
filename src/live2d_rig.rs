@@ -239,6 +239,7 @@ struct ResolvedDynamicPatch {
 pub struct LoadedPartLayer {
     pub spec: PartLayerSpec,
     pub parent_idx: Option<usize>,
+    pub resolved_tex_path: PathBuf,
     pub base_bitmap: Option<RgbaBitmap>,
     pub current_bitmap: RgbaBitmap,
     patch: Option<ResolvedDynamicPatch>,
@@ -269,7 +270,8 @@ pub struct LoadedCharacterRig {
     pub sidecar_dir: PathBuf,
     pub canvas_size: [u32; 2],
     pub uv_rig: Option<UvRigTuning>,
-    pub surface_overrides: HashMap<i32, RgbaBitmap>,
+    pub surface_overrides: HashMap<i32, PathBuf>,
+    surface_override_cache: HashMap<PathBuf, RgbaBitmap>,
     pub parts: Vec<LoadedPartLayer>,
     pub active_surface_id: i32,
     scratch_locals: Vec<Mat2D>,
@@ -285,16 +287,15 @@ impl LoadedPartLayer {
         self.patch.is_none()
     }
 
-    /// Ensures `current_bitmap.data` is loaded in RAM (decoding lazily from `sidecar_dir` if released).
-    pub fn ensure_cpu_bitmap(&mut self, sidecar_dir: &Path) -> Result<(), String> {
+    /// Ensures `current_bitmap.data` is loaded in RAM (decoding lazily from validated path if released).
+    pub fn ensure_cpu_bitmap(&mut self, _sidecar_dir: &Path) -> Result<(), String> {
         let expected_len = (self.current_bitmap.width as usize)
             .saturating_mul(self.current_bitmap.height as usize)
             .saturating_mul(4);
         if !self.current_bitmap.data.is_empty() && self.current_bitmap.data.len() == expected_len {
             return Ok(());
         }
-        let tex_path = validate_safe_rel_asset_path(sidecar_dir, &self.spec.texture)?;
-        self.current_bitmap = load_rgba_file(&tex_path)?;
+        self.current_bitmap = load_rgba_file(&self.resolved_tex_path)?;
         Ok(())
     }
 
@@ -390,7 +391,7 @@ fn load_rgba_file(path: &Path) -> Result<RgbaBitmap, String> {
         .map_err(|e| format!("Image format guess failed {:?}: {e}", path))?
         .decode()
         .map_err(|e| format!("Image decode failed {:?}: {e}", path))?;
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     if w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM || w == 0 || h == 0 {
         return Err(format!(
@@ -577,6 +578,7 @@ fn load_character_rig_inner(
         layers.push(LoadedPartLayer {
             spec: p,
             parent_idx: parent_indices[idx],
+            resolved_tex_path: tex_path,
             base_bitmap,
             current_bitmap,
             patch,
@@ -587,6 +589,8 @@ fn load_character_rig_inner(
         });
     }
 
+    // Eagerly validate every override path (SPEC-L2D-02) while deferring PNG decode until activated
+    // and deduplicating shared target PNGs across multiple surface IDs.
     let mut surface_overrides = HashMap::new();
     for (sid_str, rel_path) in &spec.surface_overrides {
         let sid = sid_str
@@ -594,7 +598,7 @@ fn load_character_rig_inner(
             .parse::<i32>()
             .map_err(|_| format!("Invalid surface_overrides key '{sid_str}' in sidecar"))?;
         let abs = validate_safe_rel_asset_path(sidecar_dir, rel_path)?;
-        surface_overrides.insert(sid, load_rgba_file(&abs)?);
+        surface_overrides.insert(sid, abs);
     }
 
     let n_layers = layers.len();
@@ -603,6 +607,7 @@ fn load_character_rig_inner(
         canvas_size: [cw, ch],
         uv_rig: spec.uv_rig,
         surface_overrides,
+        surface_override_cache: HashMap::new(),
         parts: layers,
         active_surface_id: if scope == Scope::Kero { 10 } else { 0 },
         scratch_locals: vec![Mat2D::identity(); n_layers],
@@ -736,27 +741,34 @@ impl LoadedCharacterRig {
         fallback_composited: &RgbaBitmap,
     ) -> Vec<usize> {
         self.active_surface_id = surface_id;
-        if let Some(clean_base) = self.surface_overrides.get(&surface_id) {
-            let mut ov_iter = overlays.into_iter().peekable();
-            if ov_iter.peek().is_none() {
-                Self::sync_parts_from_composited(&mut self.parts, clean_base)
-            } else {
-                self.scratch_comp.width = clean_base.width;
-                self.scratch_comp.height = clean_base.height;
-                self.scratch_comp.data.clear();
-                self.scratch_comp.data.extend_from_slice(&clean_base.data);
-                for (ox, oy, replace, ov) in ov_iter {
-                    if replace {
-                        self.scratch_comp.replace_rect(ov, ox, oy);
-                    } else {
-                        self.scratch_comp.alpha_composite(ov, ox, oy);
-                    }
+        let override_path = self.surface_overrides.get(&surface_id).cloned();
+        if let Some(ref abs_path) = override_path {
+            if !self.surface_override_cache.contains_key(abs_path) {
+                if let Ok(loaded) = load_rgba_file(abs_path) {
+                    self.surface_override_cache.insert(abs_path.clone(), loaded);
                 }
-                Self::sync_parts_from_composited(&mut self.parts, &self.scratch_comp)
             }
-        } else {
-            Self::sync_parts_from_composited(&mut self.parts, fallback_composited)
+            if let Some(clean_base) = self.surface_override_cache.get(abs_path) {
+                let mut ov_iter = overlays.into_iter().peekable();
+                if ov_iter.peek().is_none() {
+                    return Self::sync_parts_from_composited(&mut self.parts, clean_base);
+                } else {
+                    self.scratch_comp.width = clean_base.width;
+                    self.scratch_comp.height = clean_base.height;
+                    self.scratch_comp.data.clear();
+                    self.scratch_comp.data.extend_from_slice(&clean_base.data);
+                    for (ox, oy, replace, ov) in ov_iter {
+                        if replace {
+                            self.scratch_comp.replace_rect(ov, ox, oy);
+                        } else {
+                            self.scratch_comp.alpha_composite(ov, ox, oy);
+                        }
+                    }
+                    return Self::sync_parts_from_composited(&mut self.parts, &self.scratch_comp);
+                }
+            }
         }
+        Self::sync_parts_from_composited(&mut self.parts, fallback_composited)
     }
 
     /// Updates dynamic sub-rectangles (`dynamic_patch`) from the current 2D `composited` surface bitmap.
@@ -1301,10 +1313,13 @@ impl LoadedCharacterRig {
 
     /// Reference pure-Rust software renderer producing exact premultiplied-alpha then unpremultiplied RGBA
     /// matching the GPU `PART_SHADER_WGSL` math (`rendered` at rest or under current pose `uniform`s).
+    /// Uses `u16` fixed-point premultiplied accumulation (50% less transient RAM) + exact screen-space AABB culling.
     pub fn render_cpu_rgba(&self) -> RgbaBitmap {
         let w = self.canvas_size[0];
         let h = self.canvas_size[1];
-        let mut pm_acc = vec![0.0_f32; (w as usize) * (h as usize) * 4];
+        let mut pm_acc = vec![0u16; (w as usize) * (h as usize) * 4];
+        let mut dirty_y_min = h;
+        let mut dirty_y_max = 0u32;
 
         for part in &self.parts {
             if part.uniform.meta[0] < 0.5 {
@@ -1317,16 +1332,14 @@ impl LoadedCharacterRig {
             let owned_fallback;
             let bmp = if !part.current_bitmap.data.is_empty() {
                 &part.current_bitmap
-            } else if let Ok(path) = validate_safe_rel_asset_path(&self.sidecar_dir, &part.spec.texture) {
-                match load_rgba_file(&path) {
+            } else {
+                match load_rgba_file(&part.resolved_tex_path) {
                     Ok(loaded) => {
                         owned_fallback = loaded;
                         &owned_fallback
                     }
                     Err(_) => continue,
                 }
-            } else {
-                continue;
             };
             let bw = bmp.width as f32;
             let bh = bmp.height as f32;
@@ -1345,33 +1358,97 @@ impl LoadedCharacterRig {
             let max_sx = (bx1 as f32 + 1.0).min(bw);
             let min_sy = (by0 as f32 - 1.0).max(0.0);
             let max_sy = (by1 as f32 + 1.0).min(bh);
-            let inv_255 = 1.0_f32 / 255.0;
 
-            for oy in 0..h {
+            // Compute exact conservative screen-space AABB via forward matrix of the opaque rect + bend margin.
+            let (ox_start, ox_end, oy_start, oy_end) = {
+                let inv_mat = Mat2D {
+                    a: ia,
+                    b: ib,
+                    c: ic,
+                    d: id,
+                    e: ie,
+                    f: if_,
+                };
+                if let Some(fwd) = inv_mat.inverse() {
+                    let inv_sx = if scale_x > 1e-6 { 1.0 / scale_x } else { 1.0 };
+                    let inv_sy = if scale_y > 1e-6 { 1.0 / scale_y } else { 1.0 };
+                    let ux0 = min_sx * inv_sx + bdx.min(0.0);
+                    let ux1 = max_sx * inv_sx + bdx.max(0.0);
+                    let uy0 = min_sy * inv_sy;
+                    let uy1 = max_sy * inv_sy;
+                    let corners = [
+                        fwd.map_point(ux0, uy0),
+                        fwd.map_point(ux1, uy0),
+                        fwd.map_point(ux0, uy1),
+                        fwd.map_point(ux1, uy1),
+                    ];
+                    let mut fx_min = f32::INFINITY;
+                    let mut fx_max = f32::NEG_INFINITY;
+                    let mut fy_min = f32::INFINITY;
+                    let mut fy_max = f32::NEG_INFINITY;
+                    for (cx, cy) in corners {
+                        fx_min = fx_min.min(cx);
+                        fx_max = fx_max.max(cx);
+                        fy_min = fy_min.min(cy);
+                        fy_max = fy_max.max(cy);
+                    }
+                    let xs = (fx_min - 1.5).floor().max(0.0) as u32;
+                    let xe = ((fx_max + 1.5).ceil().max(0.0) as u32).min(w);
+                    let ys = (fy_min - 1.5).floor().max(0.0) as u32;
+                    let ye = ((fy_max + 1.5).ceil().max(0.0) as u32).min(h);
+                    (xs, xe, ys, ye)
+                } else {
+                    (0, w, 0, h)
+                }
+            };
+            if ox_start >= ox_end || oy_start >= oy_end {
+                continue;
+            }
+            dirty_y_min = dirty_y_min.min(oy_start);
+            dirty_y_max = dirty_y_max.max(oy_end);
+
+            let inv_255 = 1.0_f32 / 255.0;
+            let inv_bspan = 1.0_f32 / bspan.max(1.0);
+            let dsy_dx = id * scale_y;
+            let dsx_dx = ia * scale_x;
+            let bmp_w = bmp.width;
+            let bx_lim = bmp_w as i32 - 1;
+            let by_lim = bmp.height as i32 - 1;
+            let fx_start = ox_start as f32 + 0.5;
+
+            for oy in oy_start..oy_end {
                 let fy = oy as f32 + 0.5;
-                let rel = (((fy - wpy) * bdir) / bspan.max(1.0)).clamp(0.0, 1.0);
+                let rel = (((fy - wpy) * bdir) * inv_bspan).clamp(0.0, 1.0);
                 let bend = bdx * rel * rel;
-                for ox in 0..w {
-                    let fx = ox as f32 + 0.5;
-                    let sy = (id * fx + ie * fy + if_) * scale_y;
-                    if sy < min_sy || sy >= max_sy {
+                let mut sy = (id * fx_start + ie * fy + if_) * scale_y;
+                if dsy_dx == 0.0 && (sy < min_sy || sy >= max_sy) {
+                    continue;
+                }
+                let mut sx = (ia * fx_start + ib * fy + ic - bend) * scale_x;
+                let row_dst = (oy * w) as usize;
+                for ox in ox_start..ox_end {
+                    let cur_sy = sy;
+                    let cur_sx = sx;
+                    sy += dsy_dx;
+                    sx += dsx_dx;
+                    if cur_sy < min_sy || cur_sy >= max_sy || cur_sx < min_sx || cur_sx >= max_sx {
                         continue;
                     }
-                    let sx = (ia * fx + ib * fy + ic - bend) * scale_x;
-                    if sx < min_sx || sx >= max_sx {
-                        continue;
-                    }
-                    let px = sx - 0.5;
-                    let py = sy - 0.5;
-                    let x0 = (px.floor() as i32).clamp(0, bmp.width as i32 - 1) as u32;
-                    let y0 = (py.floor() as i32).clamp(0, bmp.height as i32 - 1) as u32;
-                    let x1 = (x0 + 1).min(bmp.width - 1);
+                    let px = cur_sx - 0.5;
+                    let py = cur_sy - 0.5;
+                    let fpx = px.floor();
+                    let fpy = py.floor();
+                    let x0 = (fpx as i32).clamp(0, bx_lim) as u32;
+                    let y0 = (fpy as i32).clamp(0, by_lim) as u32;
+                    let x1 = (x0 + 1).min(bmp_w - 1);
                     let y1 = (y0 + 1).min(bmp.height - 1);
 
-                    let i00 = ((y0 * bmp.width + x0) * 4) as usize;
-                    let i10 = ((y0 * bmp.width + x1) * 4) as usize;
-                    let i01 = ((y1 * bmp.width + x0) * 4) as usize;
-                    let i11 = ((y1 * bmp.width + x1) * 4) as usize;
+                    let row0 = (y0 * bmp_w) as usize;
+                    let row1 = (y1 * bmp_w) as usize;
+                    let i00 = (row0 + x0 as usize) * 4;
+                    let i10 = (row0 + x1 as usize) * 4;
+                    let i01 = (row1 + x0 as usize) * 4;
+                    let i11 = (row1 + x1 as usize) * 4;
                     let a00 = bmp.data[i00 + 3];
                     let a10 = bmp.data[i10 + 3];
                     let a01 = bmp.data[i01 + 3];
@@ -1380,51 +1457,70 @@ impl LoadedCharacterRig {
                         continue;
                     }
 
-                    let fr_x = px - px.floor();
-                    let fr_y = py - py.floor();
-                    let sample_pm = |idx: usize, ab: u8| -> [f32; 4] {
-                        let a = ab as f32 * inv_255;
-                        let s = a * inv_255;
-                        [
-                            bmp.data[idx] as f32 * s,
-                            bmp.data[idx + 1] as f32 * s,
-                            bmp.data[idx + 2] as f32 * s,
-                            a,
-                        ]
-                    };
-                    let p00 = sample_pm(i00, a00);
-                    let p10 = sample_pm(i10, a10);
-                    let p01 = sample_pm(i01, a01);
-                    let p11 = sample_pm(i11, a11);
-                    let mut src_pm = [0.0_f32; 4];
-                    for c in 0..4 {
-                        let top = p00[c] + (p10[c] - p00[c]) * fr_x;
-                        let bot = p01[c] + (p11[c] - p01[c]) * fr_x;
-                        src_pm[c] = (top + (bot - top) * fr_y) * part_alpha;
-                    }
-                    if src_pm[3] <= 0.0005 {
+                    let fr_x = px - fpx;
+                    let fr_y = py - fpy;
+                    let w00 = (1.0 - fr_x) * (1.0 - fr_y);
+                    let w10 = fr_x * (1.0 - fr_y);
+                    let w01 = (1.0 - fr_x) * fr_y;
+                    let w11 = fr_x * fr_y;
+
+                    let f00 = a00 as f32 * inv_255 * w00;
+                    let f10 = a10 as f32 * inv_255 * w10;
+                    let f01 = a01 as f32 * inv_255 * w01;
+                    let f11 = a11 as f32 * inv_255 * w11;
+                    let sa = (f00 + f10 + f01 + f11) * part_alpha;
+                    if sa <= 0.0005 {
                         continue;
                     }
-                    let d_idx = ((oy * w + ox) * 4) as usize;
-                    let inv_a = 1.0 - src_pm[3];
-                    for c in 0..4 {
-                        pm_acc[d_idx + c] = src_pm[c] + pm_acc[d_idx + c] * inv_a;
-                    }
+                    let k = inv_255 * part_alpha * 65535.0;
+                    let sr = (bmp.data[i00] as f32 * f00
+                        + bmp.data[i10] as f32 * f10
+                        + bmp.data[i01] as f32 * f01
+                        + bmp.data[i11] as f32 * f11)
+                        * k;
+                    let sg = (bmp.data[i00 + 1] as f32 * f00
+                        + bmp.data[i10 + 1] as f32 * f10
+                        + bmp.data[i01 + 1] as f32 * f01
+                        + bmp.data[i11 + 1] as f32 * f11)
+                        * k;
+                    let sb = (bmp.data[i00 + 2] as f32 * f00
+                        + bmp.data[i10 + 2] as f32 * f10
+                        + bmp.data[i01 + 2] as f32 * f01
+                        + bmp.data[i11 + 2] as f32 * f11)
+                        * k;
+                    let sa_scaled = sa * 65535.0;
+
+                    let d_idx = (row_dst + ox as usize) * 4;
+                    let inv_a = 1.0 - sa;
+                    pm_acc[d_idx] = (sr + pm_acc[d_idx] as f32 * inv_a).round().clamp(0.0, 65535.0) as u16;
+                    pm_acc[d_idx + 1] =
+                        (sg + pm_acc[d_idx + 1] as f32 * inv_a).round().clamp(0.0, 65535.0) as u16;
+                    pm_acc[d_idx + 2] =
+                        (sb + pm_acc[d_idx + 2] as f32 * inv_a).round().clamp(0.0, 65535.0) as u16;
+                    pm_acc[d_idx + 3] =
+                        (sa_scaled + pm_acc[d_idx + 3] as f32 * inv_a).round().clamp(0.0, 65535.0) as u16;
                 }
             }
         }
 
         let mut out = RgbaBitmap::new_transparent(w, h);
-        for px_idx in 0..((w as usize) * (h as usize)) {
-            let s = px_idx * 4;
-            let a = pm_acc[s + 3].clamp(0.0, 1.0);
-            if a <= 0.001 {
-                continue;
+        if dirty_y_min < dirty_y_max {
+            let start_px = (dirty_y_min * w) as usize;
+            let end_px = (dirty_y_max * w) as usize;
+            let a_to_u8 = 255.0_f32 / 65535.0_f32;
+            for px_idx in start_px..end_px {
+                let s = px_idx * 4;
+                let a_u16 = pm_acc[s + 3];
+                if a_u16 <= 66 {
+                    continue;
+                }
+                let a = a_u16 as f32;
+                let inv_a_255 = 255.0_f32 / a;
+                out.data[s] = (pm_acc[s] as f32 * inv_a_255).round().clamp(0.0, 255.0) as u8;
+                out.data[s + 1] = (pm_acc[s + 1] as f32 * inv_a_255).round().clamp(0.0, 255.0) as u8;
+                out.data[s + 2] = (pm_acc[s + 2] as f32 * inv_a_255).round().clamp(0.0, 255.0) as u8;
+                out.data[s + 3] = (a * a_to_u8).round().clamp(0.0, 255.0) as u8;
             }
-            out.data[s] = ((pm_acc[s] / a) * 255.0).round().clamp(0.0, 255.0) as u8;
-            out.data[s + 1] = ((pm_acc[s + 1] / a) * 255.0).round().clamp(0.0, 255.0) as u8;
-            out.data[s + 2] = ((pm_acc[s + 2] / a) * 255.0).round().clamp(0.0, 255.0) as u8;
-            out.data[s + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
         out
     }

@@ -290,6 +290,142 @@ pub trait ServerBackend: Send + Sync + 'static {
         let dir = crate::config_store::default_user_data_dir();
         execute_mcp_hub_action_with_dir(&dir, crate::i18n::UiLang::En, req).map(|(val, _)| val)
     }
+    fn get_model_advisor(&self) -> Value {
+        let hw = crate::hw_advisor::detect_hardware_profile();
+        let cur_model = self
+            .get_settings()
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto")
+            .to_string();
+        let rep = crate::hw_advisor::evaluate_models(&hw, &cur_model, &[], crate::i18n::UiLang::En);
+        serde_json::to_value(&rep).unwrap_or_else(|_| json!({}))
+    }
+    fn on_model_advisor_action(&self, req: ModelAdvisorActionReq) -> Result<Value, String> {
+        let cur_model = self
+            .get_settings()
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto")
+            .to_string();
+        execute_model_advisor_action_offline(&cur_model, crate::i18n::UiLang::En, req)
+            .map(|(val, _, _)| val)
+    }
+}
+
+pub fn execute_model_advisor_action_offline(
+    current_model: &str,
+    default_lang: crate::i18n::UiLang,
+    req: ModelAdvisorActionReq,
+) -> Result<(Value, Option<crate::config_store::ConfigPatch>, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+
+    let mut hw = crate::hw_advisor::detect_hardware_profile();
+    if let Some(ram) = req.ram_gb {
+        if !ram.is_finite() || !(1.0..=1024.0).contains(&ram) {
+            return Err("Invalid ram_gb: must be finite and within 1.0..=1024.0".to_string());
+        }
+        hw = crate::hw_advisor::HardwareProfile::from_specs(
+            ram,
+            (ram * 0.65).max(1.0),
+            req.cpu_cores.unwrap_or(hw.cpu_cores),
+            &hw.os,
+            &hw.arch,
+            hw.unified_memory,
+        );
+    } else if let Some(cores) = req.cpu_cores {
+        if cores == 0 || cores > 256 {
+            return Err("Invalid cpu_cores: must be within 1..=256".to_string());
+        }
+        hw.cpu_cores = cores;
+    }
+
+    let act = req.action.trim().to_ascii_lowercase();
+    let eff = if act.is_empty() { "status" } else { act.as_str() };
+
+    match eff {
+        "status" | "hub" => {
+            let report = crate::hw_advisor::evaluate_models(&hw, current_model, &[], lang);
+            let script = if eff == "hub" || req.speak {
+                Some(crate::hw_advisor::build_hw_advisor_hub_script(&report, lang))
+            } else {
+                None
+            };
+            Ok((
+                json!({
+                    "action": eff,
+                    "report": report,
+                }),
+                None,
+                script,
+            ))
+        }
+        "apply" => {
+            let raw_model = req
+                .model
+                .as_deref()
+                .ok_or_else(|| "Missing 'model' for apply action.".to_string())?;
+            let valid_model = crate::hw_advisor::validate_advisor_model_apply(raw_model)?;
+            let patch = crate::config_store::ConfigPatch {
+                provider: Some("ollama".to_string()),
+                model: Some(valid_model.clone()),
+                ..Default::default()
+            };
+            let report = crate::hw_advisor::evaluate_models(&hw, &valid_model, &[], lang);
+            let script = if req.speak {
+                Some(crate::hw_advisor::build_hw_advisor_hub_script(&report, lang))
+            } else {
+                None
+            };
+            Ok((
+                json!({
+                    "action": "apply",
+                    "applied_model": valid_model,
+                    "report": report,
+                }),
+                Some(patch),
+                script,
+            ))
+        }
+        "preset" => {
+            let pre_report = crate::hw_advisor::evaluate_models(&hw, current_model, &[], lang);
+            let preset = pre_report.preset.clone();
+            let patch = crate::config_store::ConfigPatch {
+                provider: Some("ollama".to_string()),
+                model: Some(preset.daily_model.clone()),
+                router_model: Some(preset.router_model.clone()),
+                coding_model: Some(preset.coding_model.clone()),
+                reasoning_model: Some(preset.reasoning_model.clone()),
+                ..Default::default()
+            };
+            let report = crate::hw_advisor::evaluate_models(&hw, &preset.daily_model, &[], lang);
+            let script = if req.speak {
+                Some(crate::hw_advisor::build_hw_advisor_hub_script(&report, lang))
+            } else {
+                None
+            };
+            Ok((
+                json!({
+                    "action": "preset",
+                    "applied_preset": preset,
+                    "report": report,
+                }),
+                Some(patch),
+                script,
+            ))
+        }
+        other => Err(format!(
+            "Unsupported model advisor action '{other}'. Use status, hub, apply, or preset."
+        )),
+    }
 }
 
 pub fn execute_mcp_hub_action_with_dir(
@@ -1670,6 +1806,46 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_mcp_hub_action(m_req)?
         }
+        "models" => {
+            let trimmed = parsed.args.trim();
+            let low = trimmed.to_ascii_lowercase();
+            let mut parts = trimmed.split_whitespace();
+            let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+            let m_req = if sub == "preset" || sub == "auto" {
+                ModelAdvisorActionReq {
+                    action: "preset".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if sub == "apply" || sub == "set" || sub == "use" {
+                let target = parts
+                    .next()
+                    .ok_or_else(|| "Usage: /models apply <model_id>".to_string())?;
+                ModelAdvisorActionReq {
+                    action: "apply".to_string(),
+                    model: Some(target.to_string()),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else if low == "status" {
+                ModelAdvisorActionReq {
+                    action: "status".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else {
+                ModelAdvisorActionReq {
+                    action: "hub".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            };
+            backend.on_model_advisor_action(m_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -1944,6 +2120,22 @@ pub struct McpHubActionReq {
     pub force_approval: bool,
     #[serde(default)]
     pub call_id: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct ModelAdvisorActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub ram_gb: Option<f64>,
+    #[serde(default)]
+    pub cpu_cores: Option<usize>,
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]
@@ -3377,6 +3569,40 @@ async fn handle_post_mcp_hub(
     }
 }
 
+async fn handle_get_model_advisor(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_model_advisor())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_model_advisor(
+    State(st): State<AppState>,
+    Json(req): Json<ModelAdvisorActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_model_advisor_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -3712,6 +3938,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/mcp-hub",
                         get(handle_get_mcp_hub).post(handle_post_mcp_hub),
+                    )
+                    .route(
+                        "/api/models/advisor",
+                        get(handle_get_model_advisor).post(handle_post_model_advisor),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

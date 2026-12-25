@@ -755,7 +755,7 @@ pub fn load_image_attachment(path: &Path) -> Result<ImageAttachment, String> {
         img
     };
     let (w, h) = (resized.width(), resized.height());
-    let rgb = resized.to_rgb8();
+    let rgb = resized.into_rgb8();
     let mut buf = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(rgb)
         .write_to(&mut buf, image::ImageFormat::Jpeg)
