@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 26);
-    assert_eq!(disc["resource_count"], 18);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 27);
+    assert_eq!(disc["resource_count"], 19);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 18);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 19);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 19);
+    assert_eq!(SLASH_COMMANDS.len(), 20);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 19);
+    assert_eq!(cat["count"], 20);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -9435,6 +9435,235 @@ fn spec_ai_09_hardware_fit_model_advisor_ui_slash_api_and_mcp() {
         .unwrap_or("")
         .contains("gemma4:e4b"));
 
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn spec_agt_06_sentinel_security_policy_and_audit_inspector_api_mcp() {
+    use nanikaai::agent_secretary::{
+        acquire_test_lock, build_security_policy_balloon_script, clear_always_allowed_policy,
+        clear_audit_log, export_security_audit_markdown, render_chalkboard_into,
+        resolve_pending_approval, run_secretary_preset, set_agent_storage_dir, set_security_view,
+        ChalkboardClickAction, SecretaryPreset, CHALKBOARD_LOGICAL_H, CHALKBOARD_MIN_W,
+    };
+    use nanikaai::gui::TextRenderer;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::shell_parser::RgbaBitmap;
+    use nanikaai::slash_commands::{autocomplete_slash_input, parse_slash_command};
+    use nanikaai::sstp_server::{start_dual_server, ServerBackend};
+    use serde_json::{json, Value};
+
+    let _lock = acquire_test_lock();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanikaai_spec_agt_06_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    set_agent_storage_dir(tmp_dir.clone());
+    let _ = clear_always_allowed_policy(None);
+    let _ = clear_audit_log();
+    let _ = set_security_view(false);
+
+    // 1. Slash command /policy & Korean/Japanese aliases + Tab autocomplete
+    let p_en = parse_slash_command("/policy revoke clipboard_triage_apply").unwrap();
+    assert!(p_en.known);
+    assert_eq!(p_en.command, "policy");
+    let p_ko = parse_slash_command("/보안 board").unwrap();
+    assert!(p_ko.known);
+    assert_eq!(p_ko.command, "policy");
+    let p_ja = parse_slash_command("/監査").unwrap();
+    assert!(p_ja.known);
+    assert_eq!(p_ja.command, "policy");
+    assert_eq!(
+        autocomplete_slash_input("/pol"),
+        Some("/policy ".to_string())
+    );
+
+    // 2. Seed a real Always-Allow policy + secret-masked audit entry via Sentinel gate
+    let syn_tok = ["ghp", "_SentinelSpecTestToken1234567890"].concat();
+    let clip = format!("- Verify token {syn_tok}\n- Update security doc");
+    let staged = run_secretary_preset(
+        SecretaryPreset::ClipboardTriage,
+        &tmp_dir,
+        Some(&clip),
+        &[],
+        UiLang::Ko,
+    );
+    assert!(staged.mission.pending_approval.is_some());
+    let approved = resolve_pending_approval(true, true, Some(&tmp_dir), UiLang::Ko).unwrap();
+    assert!(!approved.always_allowed.is_empty());
+    let policy_key = approved.always_allowed[0].clone();
+
+    // 3. Render Chalkboard Security Inspector at 520px min width with non-overlapping buttons
+    let sec_snap = set_security_view(true);
+    let mut tr = TextRenderer::new();
+    let mut bmp = RgbaBitmap::new_transparent(16, 16);
+    let hit = render_chalkboard_into(
+        &mut bmp,
+        &sec_snap,
+        &mut tr,
+        CHALKBOARD_MIN_W,
+        CHALKBOARD_LOGICAL_H,
+        1.0,
+        UiLang::Ko,
+        false,
+    );
+    assert!(bmp.count_opaque_pixels() > 150_000);
+    assert!(hit.security_toggle.x + hit.security_toggle.w <= hit.md_copy.x);
+    assert!(hit.md_copy.x + hit.md_copy.w <= hit.close.x);
+    assert!(hit.clear_all_policies.is_some());
+    assert_eq!(hit.revoke_policies.len(), 1);
+    let (_, rev_r) = &hit.revoke_policies[0];
+    assert_eq!(
+        hit.hit_test((rev_r.x + 6.0) as f64, (rev_r.y + 6.0) as f64),
+        ChalkboardClickAction::RevokePolicy(0)
+    );
+
+    // 4. Zero-scroll balloon hub & Markdown export never leak raw secret or insert \n between \q tags
+    let hub = build_security_policy_balloon_script(UiLang::Ko);
+    assert!(hub.contains("__agent_open_security__"));
+    assert!(!hub.contains("]\\n\\q["));
+    assert!(!hub.contains(&syn_tok));
+    let md = export_security_audit_markdown(UiLang::Ko);
+    assert!(md.contains(&policy_key));
+    assert!(!md.contains(&syn_tok));
+
+    // 5. HTTP GET/POST /api/agent/security + /api/commands (/policy) + MCP nanikaai_sentinel_security & nanikaai://agent/security
+    struct SecuritySpecBackend;
+    impl ServerBackend for SecuritySpecBackend {
+        fn get_health(&self) -> Value {
+            json!({"ok": true})
+        }
+        fn get_skins(&self) -> Value {
+            json!({"ok": true, "shells": []})
+        }
+        fn get_providers(&self) -> Value {
+            json!({"ok": true, "providers": []})
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_settings(&self) -> Value {
+            json!({"ok": true})
+        }
+        fn on_update_settings(
+            &self,
+            _req: nanikaai::sstp_server::SettingsPatchReq,
+        ) -> Result<Value, String> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    let mut handle = start_dual_server(Arc::new(SecuritySpecBackend), 0, 0)
+        .expect("start dual server for SPEC-AGT-06");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/agent/security
+    let got: Value = client
+        .get(format!("{base}/api/agent/security"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(got["ok"], true);
+    assert_eq!(got["policy_count"], 1);
+    assert!(!got.to_string().contains(&syn_tok));
+
+    // Invalid action & empty revoke key -> 400 Bad Request
+    let bad_act = client
+        .post(format!("{base}/api/agent/security"))
+        .json(&json!({ "action": "bogus_op" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_act.status().as_u16(), 400);
+    let bad_rev = client
+        .post(format!("{base}/api/agent/security"))
+        .json(&json!({ "action": "revoke", "action_key": "  " }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_rev.status().as_u16(), 400);
+
+    // MCP tools/list >= 27 & resources/list >= 19 + nanikaai_sentinel_security & nanikaai://agent/security
+    let mcp_tools: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 101, "method": "tools/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let tools_arr = mcp_tools["result"]["tools"].as_array().unwrap();
+    assert!(tools_arr.len() >= 27);
+    assert!(tools_arr.iter().any(|t| t["name"] == "nanikaai_sentinel_security"));
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://agent/security" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_res["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(res_txt.contains(&policy_key));
+    assert!(!res_txt.contains(&syn_tok));
+
+    // Revoke via POST /api/agent/security
+    let rev_ok: Value = client
+        .post(format!("{base}/api/agent/security"))
+        .json(&json!({ "action": "revoke", "action_key": policy_key, "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(rev_ok["ok"], true);
+    assert_eq!(rev_ok["removed"], true);
+    assert_eq!(rev_ok["policy_count"], 0);
+
+    // Slash /policy export via POST /api/commands
+    let cmd_ok: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/policy export", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(cmd_ok["ok"], true);
+    assert_eq!(cmd_ok["command"], "policy");
+    assert!(cmd_ok["result"]["markdown"]
+        .as_str()
+        .unwrap_or("")
+        .contains("agent_policy.json"));
+
+    let _ = set_security_view(false);
+    let _ = clear_audit_log();
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_dir);
 }

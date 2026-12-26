@@ -1126,6 +1126,47 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_sentinel_security",
+            "description": "Inspect or revoke Sentinel Always-Allow policies (agent_policy.json), view secret-masked audit logs (agent_audit.json), toggle the Chalkboard Security Inspector view, or export a Markdown security report.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "hub", "board", "toggle_board", "close_security", "revoke", "clear_policies", "clear_audit", "export_markdown"],
+                        "description": "Security action (default: 'status')."
+                    },
+                    "action_key": {
+                        "type": "string",
+                        "description": "Policy action_key to revoke when action is 'revoke'."
+                    },
+                    "decision": {
+                        "type": "string",
+                        "description": "Optional decision filter for audit entries (e.g. 'approved', 'rejected', 'revoked', 'started')."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum audit entries to return (1-100, default: 20)."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, shows the compact Sentinel Policy & Audit Hub in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1243,6 +1284,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://models/advisor",
             "name": "Local AI Hardware Fit & Model Advisor",
             "description": "Offline hardware profile (RAM, CPU cores, tier) and scored compatibility report for approved local Ollama models.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://agent/security",
+            "name": "Sentinel Always-Allow Policies & Secret-Masked Audit Log",
+            "description": "Active Sentinel Always-Allow rules (agent_policy.json), secret-redacted audit entries (agent_audit.json), and redaction statistics.",
             "mimeType": "application/json"
         }),
     ]
@@ -2344,6 +2391,37 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_sentinel_security" => {
+            let req = crate::sstp_server::AgentSecurityActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                action_key: args
+                    .get("action_key")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                decision: args
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                limit: args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_agent_security_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -2399,6 +2477,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://organizer/history" => backend.get_organizer(),
         "nanikaai://mcp-hub" => backend.get_mcp_hub(),
         "nanikaai://models/advisor" => backend.get_model_advisor(),
+        "nanikaai://agent/security" => backend.get_agent_security(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

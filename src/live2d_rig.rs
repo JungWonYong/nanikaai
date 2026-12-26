@@ -227,9 +227,14 @@ impl PartSpring1D {
 struct ResolvedDynamicPatch {
     rect_px: [u32; 4],
     mode: PatchMode,
+    /// ROI-cropped (`rect_px`) base pixels, only populated for `MaskedCopy` (saves ~3MB/part).
+    base_roi: Option<RgbaBitmap>,
+    /// ROI-cropped (`rect_px`) alpha mask.
     mask_alpha: Option<Vec<u8>>,
     mask_size: (u32, u32),
+    /// ROI-cropped (`rect_px`) reference bitmap for `DiffOverlay`.
     ref_bitmap: Option<RgbaBitmap>,
+    /// ROI-cropped (`rect_px`) exclusion alpha mask.
     exclude_alpha: Option<Vec<u8>>,
     exclude_size: (u32, u32),
     threshold: u8,
@@ -405,8 +410,55 @@ fn load_rgba_file(path: &Path) -> Result<RgbaBitmap, String> {
     })
 }
 
-fn extract_alpha_channel(bmp: &RgbaBitmap) -> Vec<u8> {
-    bmp.data.chunks_exact(4).map(|px| px[3]).collect()
+/// Crops only the alpha channel inside `rect_px = [x0, y0, x1, y1]` (zero-padded outside `bmp`).
+fn crop_alpha_roi(bmp: &RgbaBitmap, rect: [u32; 4], default_outside: u8) -> (Vec<u8>, (u32, u32)) {
+    let [rx0, ry0, rx1, ry1] = rect;
+    let rw = rx1.saturating_sub(rx0);
+    let rh = ry1.saturating_sub(ry0);
+    if rw == 0 || rh == 0 {
+        return (Vec::new(), (0, 0));
+    }
+    let mut out = vec![default_outside; (rw as usize) * (rh as usize)];
+    let copy_w = rx1.min(bmp.width).saturating_sub(rx0) as usize;
+    let copy_h = ry1.min(bmp.height).saturating_sub(ry0) as usize;
+    let src_stride = (bmp.width as usize) * 4;
+    let dst_stride = rw as usize;
+    for dy in 0..copy_h {
+        let sy = (ry0 as usize) + dy;
+        let src_row = &bmp.data[sy * src_stride + (rx0 as usize) * 4..sy * src_stride + ((rx0 as usize) + copy_w) * 4];
+        let dst_row = &mut out[dy * dst_stride..dy * dst_stride + copy_w];
+        for (dx, px) in src_row.chunks_exact(4).enumerate() {
+            dst_row[dx] = px[3];
+        }
+    }
+    (out, (rw, rh))
+}
+
+/// Crops RGBA pixels inside `rect_px = [x0, y0, x1, y1]` into a compact ROI bitmap.
+fn crop_rgba_roi(bmp: &RgbaBitmap, rect: [u32; 4]) -> RgbaBitmap {
+    let [rx0, ry0, rx1, ry1] = rect;
+    let rw = rx1.saturating_sub(rx0);
+    let rh = ry1.saturating_sub(ry0);
+    if rw == 0 || rh == 0 {
+        return RgbaBitmap { width: 0, height: 0, data: Vec::new() };
+    }
+    let mut out = vec![0u8; (rw as usize) * (rh as usize) * 4];
+    let copy_w = rx1.min(bmp.width).saturating_sub(rx0) as usize;
+    let copy_h = ry1.min(bmp.height).saturating_sub(ry0) as usize;
+    let src_stride = (bmp.width as usize) * 4;
+    let dst_stride = (rw as usize) * 4;
+    let copy_bytes = copy_w * 4;
+    for dy in 0..copy_h {
+        let sy = (ry0 as usize) + dy;
+        let s0 = sy * src_stride + (rx0 as usize) * 4;
+        let d0 = dy * dst_stride;
+        out[d0..d0 + copy_bytes].copy_from_slice(&bmp.data[s0..s0 + copy_bytes]);
+    }
+    RgbaBitmap {
+        width: rw,
+        height: rh,
+        data: out,
+    }
 }
 
 pub fn load_sidecar_manifest_from_dir(sidecar_dir: &Path) -> Result<SidecarLive2dManifest, String> {
@@ -507,52 +559,55 @@ fn load_character_rig_inner(
     let mut layers = Vec::with_capacity(ordered.len());
     for (idx, p) in ordered.into_iter().enumerate() {
         let tex_path = validate_safe_rel_asset_path(sidecar_dir, &p.texture)?;
-        let (current_bitmap, base_bitmap) = if p.dynamic_patch.is_some() {
-            let bmp = load_rgba_file(&tex_path)?;
-            let base = bmp.clone();
-            (bmp, Some(base))
+        let current_bitmap = if p.dynamic_patch.is_some() {
+            load_rgba_file(&tex_path)?
         } else if lazy_static_parts {
-            (
-                RgbaBitmap {
-                    width: cw,
-                    height: ch,
-                    data: Vec::new(),
-                },
-                None,
-            )
+            RgbaBitmap {
+                width: cw,
+                height: ch,
+                data: Vec::new(),
+            }
         } else {
-            (load_rgba_file(&tex_path)?, None)
+            load_rgba_file(&tex_path)?
         };
+        let base_bitmap: Option<RgbaBitmap> = None;
 
         let patch = if let Some(ref dp) = p.dynamic_patch {
             if dp.rect_px[0] >= dp.rect_px[2] || dp.rect_px[1] >= dp.rect_px[3] {
                 return Err(format!("Invalid dynamic_patch rect_px for '{}'", p.id));
             }
+            let base_roi = if matches!(dp.mode, PatchMode::MaskedCopy) {
+                Some(crop_rgba_roi(&current_bitmap, dp.rect_px))
+            } else {
+                None
+            };
             let (mask_alpha, mask_size) = if let Some(ref mp) = dp.mask_texture {
                 let mp_abs = validate_safe_rel_asset_path(sidecar_dir, mp)?;
                 let bmp = load_rgba_file(&mp_abs)?;
-                let sz = (bmp.width, bmp.height);
-                (Some(extract_alpha_channel(&bmp)), sz)
+                let (roi_a, sz) = crop_alpha_roi(&bmp, dp.rect_px, 255);
+                (Some(roi_a), sz)
             } else {
                 (None, (0, 0))
             };
             let ref_bitmap = if let Some(ref rp) = dp.ref_texture {
                 let rp_abs = validate_safe_rel_asset_path(sidecar_dir, rp)?;
-                Some(load_rgba_file(&rp_abs)?)
+                let bmp = load_rgba_file(&rp_abs)?;
+                Some(crop_rgba_roi(&bmp, dp.rect_px))
             } else {
                 None
             };
             let (exclude_alpha, exclude_size) = if let Some(ref ep) = dp.exclude_mask_texture {
                 let ep_abs = validate_safe_rel_asset_path(sidecar_dir, ep)?;
                 let bmp = load_rgba_file(&ep_abs)?;
-                let sz = (bmp.width, bmp.height);
-                (Some(extract_alpha_channel(&bmp)), sz)
+                let (roi_a, sz) = crop_alpha_roi(&bmp, dp.rect_px, 0);
+                (Some(roi_a), sz)
             } else {
                 (None, (0, 0))
             };
             Some(ResolvedDynamicPatch {
                 rect_px: dp.rect_px,
                 mode: dp.mode,
+                base_roi,
                 mask_alpha,
                 mask_size,
                 ref_bitmap,
@@ -779,11 +834,9 @@ impl LoadedCharacterRig {
 
     fn sync_parts_from_composited(parts: &mut [LoadedPartLayer], composited: &RgbaBitmap) -> Vec<usize> {
         let mut dirty_indices = Vec::new();
+        let comp_stride = (composited.width as usize) * 4;
         for (idx, part) in parts.iter_mut().enumerate() {
             let Some(ref dp) = part.patch else {
-                continue;
-            };
-            let Some(ref base) = part.base_bitmap else {
                 continue;
             };
             let dst = &mut part.current_bitmap;
@@ -795,26 +848,37 @@ impl LoadedCharacterRig {
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
+            let dst_stride = (dst.width as usize) * 4;
             let mut changed = false;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let b_idx = ((y * dst.width + x) * 4) as usize;
-                    let c_idx = ((y * composited.width + x) * 4) as usize;
-                    let new_px: [u8; 4] = match dp.mode {
-                        PatchMode::MaskedCopy => {
+            match dp.mode {
+                PatchMode::MaskedCopy => {
+                    let Some(ref base_roi) = dp.base_roi else {
+                        continue;
+                    };
+                    let base_w = base_roi.width as usize;
+                    let (mw, mh) = dp.mask_size;
+                    for y in y0..y1 {
+                        let dy = (y - ry0) as usize;
+                        let dst_row = (y as usize) * dst_stride;
+                        let comp_row = (y as usize) * comp_stride;
+                        let base_row = dy * base_w * 4;
+                        let mask_row = dy * (mw as usize);
+                        for x in x0..x1 {
+                            let dx = (x - rx0) as usize;
                             let m_alpha = dp
                                 .mask_alpha
                                 .as_ref()
                                 .and_then(|ma| {
-                                    let (mw, mh) = dp.mask_size;
-                                    if x < mw && y < mh {
-                                        ma.get((y * mw + x) as usize).copied()
+                                    if (dx as u32) < mw && (dy as u32) < mh {
+                                        ma.get(mask_row + dx).copied()
                                     } else {
                                         None
                                     }
                                 })
                                 .unwrap_or(255);
-                            if m_alpha > 127 {
+                            let b_idx = dst_row + (x as usize) * 4;
+                            let new_px = if m_alpha > 127 {
+                                let c_idx = comp_row + (x as usize) * 4;
                                 [
                                     composited.data[c_idx],
                                     composited.data[c_idx + 1],
@@ -822,22 +886,38 @@ impl LoadedCharacterRig {
                                     composited.data[c_idx + 3],
                                 ]
                             } else {
+                                let br_idx = base_row + dx * 4;
                                 [
-                                    base.data[b_idx],
-                                    base.data[b_idx + 1],
-                                    base.data[b_idx + 2],
-                                    base.data[b_idx + 3],
+                                    base_roi.data[br_idx],
+                                    base_roi.data[br_idx + 1],
+                                    base_roi.data[br_idx + 2],
+                                    base_roi.data[br_idx + 3],
                                 ]
+                            };
+                            if dst.data[b_idx..b_idx + 4] != new_px {
+                                dst.data[b_idx..b_idx + 4].copy_from_slice(&new_px);
+                                changed = true;
                             }
                         }
-                        PatchMode::AlphaMask => {
+                    }
+                }
+                PatchMode::AlphaMask => {
+                    let (mw, mh) = dp.mask_size;
+                    let (ew, eh) = dp.exclude_size;
+                    for y in y0..y1 {
+                        let dy = (y - ry0) as usize;
+                        let dst_row = (y as usize) * dst_stride;
+                        let comp_row = (y as usize) * comp_stride;
+                        let mask_row = dy * (mw as usize);
+                        let excl_row = dy * (ew as usize);
+                        for x in x0..x1 {
+                            let dx = (x - rx0) as usize;
                             let m_alpha = dp
                                 .mask_alpha
                                 .as_ref()
                                 .and_then(|ma| {
-                                    let (mw, mh) = dp.mask_size;
-                                    if x < mw && y < mh {
-                                        ma.get((y * mw + x) as usize).copied()
+                                    if (dx as u32) < mw && (dy as u32) < mh {
+                                        ma.get(mask_row + dx).copied()
                                     } else {
                                         None
                                     }
@@ -847,19 +927,19 @@ impl LoadedCharacterRig {
                                 .exclude_alpha
                                 .as_ref()
                                 .and_then(|ea| {
-                                    let (ew, eh) = dp.exclude_size;
-                                    if x < ew && y < eh {
-                                        ea.get((y * ew + x) as usize).copied()
+                                    if (dx as u32) < ew && (dy as u32) < eh {
+                                        ea.get(excl_row + dx).copied()
                                     } else {
                                         None
                                     }
                                 })
                                 .unwrap_or(0) as u32;
+                            let c_idx = comp_row + (x as usize) * 4;
                             let comp_a = composited.data[c_idx + 3] as u32;
                             let out_a = ((comp_a * m_alpha * (255 - e_alpha) + 32_512)
                                 / (255 * 255))
                                 .min(255) as u8;
-                            if out_a > 0 {
+                            let new_px = if out_a > 0 {
                                 [
                                     composited.data[c_idx],
                                     composited.data[c_idx + 1],
@@ -868,28 +948,49 @@ impl LoadedCharacterRig {
                                 ]
                             } else {
                                 [0, 0, 0, 0]
+                            };
+                            let b_idx = dst_row + (x as usize) * 4;
+                            if dst.data[b_idx..b_idx + 4] != new_px {
+                                dst.data[b_idx..b_idx + 4].copy_from_slice(&new_px);
+                                changed = true;
                             }
                         }
-                        PatchMode::DiffOverlay => {
+                    }
+                }
+                PatchMode::DiffOverlay => {
+                    let (ew, eh) = dp.exclude_size;
+                    let thr = dp.threshold;
+                    for y in y0..y1 {
+                        let dy = (y - ry0) as usize;
+                        let dst_row = (y as usize) * dst_stride;
+                        let comp_row = (y as usize) * comp_stride;
+                        let excl_row = dy * (ew as usize);
+                        let ref_row = dp
+                            .ref_bitmap
+                            .as_ref()
+                            .map(|rb| dy * (rb.width as usize) * 4)
+                            .unwrap_or(0);
+                        for x in x0..x1 {
+                            let dx = (x - rx0) as usize;
                             let excl = dp
                                 .exclude_alpha
                                 .as_ref()
                                 .and_then(|ea| {
-                                    let (ew, eh) = dp.exclude_size;
-                                    if x < ew && y < eh {
-                                        ea.get((y * ew + x) as usize).copied()
+                                    if (dx as u32) < ew && (dy as u32) < eh {
+                                        ea.get(excl_row + dx).copied()
                                     } else {
                                         None
                                     }
                                 })
                                 .unwrap_or(0)
                                 > 127;
-                            if excl {
+                            let c_idx = comp_row + (x as usize) * 4;
+                            let new_px = if excl {
                                 [0, 0, 0, 0]
                             } else {
                                 let diff_exceeds = if let Some(ref ref_bmp) = dp.ref_bitmap {
-                                    if x < ref_bmp.width && y < ref_bmp.height {
-                                        let r_idx = ((y * ref_bmp.width + x) * 4) as usize;
+                                    if (dx as u32) < ref_bmp.width && (dy as u32) < ref_bmp.height {
+                                        let r_idx = ref_row + dx * 4;
                                         let dr = composited.data[c_idx]
                                             .abs_diff(ref_bmp.data[r_idx]);
                                         let dg = composited.data[c_idx + 1]
@@ -898,12 +999,12 @@ impl LoadedCharacterRig {
                                             .abs_diff(ref_bmp.data[r_idx + 2]);
                                         let da = composited.data[c_idx + 3]
                                             .abs_diff(ref_bmp.data[r_idx + 3]);
-                                        dr.max(dg).max(db).max(da) > dp.threshold
+                                        dr.max(dg).max(db).max(da) > thr
                                     } else {
-                                        composited.data[c_idx + 3] > dp.threshold
+                                        composited.data[c_idx + 3] > thr
                                     }
                                 } else {
-                                    composited.data[c_idx + 3] > dp.threshold
+                                    composited.data[c_idx + 3] > thr
                                 };
                                 if diff_exceeds {
                                     [
@@ -915,12 +1016,13 @@ impl LoadedCharacterRig {
                                 } else {
                                     [0, 0, 0, 0]
                                 }
+                            };
+                            let b_idx = dst_row + (x as usize) * 4;
+                            if dst.data[b_idx..b_idx + 4] != new_px {
+                                dst.data[b_idx..b_idx + 4].copy_from_slice(&new_px);
+                                changed = true;
                             }
                         }
-                    };
-                    if dst.data[b_idx..b_idx + 4] != new_px {
-                        dst.data[b_idx..b_idx + 4].copy_from_slice(&new_px);
-                        changed = true;
                     }
                 }
             }

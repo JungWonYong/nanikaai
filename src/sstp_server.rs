@@ -311,6 +311,114 @@ pub trait ServerBackend: Send + Sync + 'static {
         execute_model_advisor_action_offline(&cur_model, crate::i18n::UiLang::En, req)
             .map(|(val, _, _)| val)
     }
+    fn get_agent_security(&self) -> Value {
+        crate::agent_secretary::security_status_json(20, None, crate::i18n::UiLang::En)
+    }
+    fn on_agent_security_action(&self, req: AgentSecurityActionReq) -> Result<Value, String> {
+        execute_agent_security_action_offline(crate::i18n::UiLang::En, req)
+            .map(|(val, _, _)| val)
+    }
+}
+
+pub fn execute_agent_security_action_offline(
+    default_lang: crate::i18n::UiLang,
+    req: AgentSecurityActionReq,
+) -> Result<(Value, bool, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+
+    let lim = req.limit.unwrap_or(20).clamp(1, crate::agent_secretary::MAX_AUDIT_ENTRIES);
+    let act = req.action.trim().to_ascii_lowercase();
+    let eff = if act.is_empty() { "status" } else { act.as_str() };
+
+    let mut open_security_board = false;
+    let mut script: Option<String> = None;
+    let mut extra_markdown: Option<String> = None;
+    let mut removed_flag: Option<bool> = None;
+
+    match eff {
+        "status" | "list" | "audit" => {
+            if req.speak {
+                script = Some(crate::agent_secretary::build_security_policy_balloon_script(lang));
+            }
+        }
+        "hub" => {
+            script = Some(crate::agent_secretary::build_security_policy_balloon_script(lang));
+        }
+        "board" | "open_board" => {
+            let _ = crate::agent_secretary::set_security_view(true);
+            open_security_board = true;
+            if req.speak {
+                script = Some(crate::agent_secretary::build_security_policy_balloon_script(lang));
+            }
+        }
+        "close_security" | "mission_view" => {
+            let _ = crate::agent_secretary::set_security_view(false);
+        }
+        "toggle_board" => {
+            let snap = crate::agent_secretary::toggle_security_view();
+            open_security_board = snap.security_view;
+        }
+        "revoke" => {
+            let key = req
+                .action_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Missing 'action_key' for revoke action".to_string())?;
+            let (_, removed) = crate::agent_secretary::revoke_policy_rule(key)?;
+            removed_flag = Some(removed);
+            if req.speak {
+                script = Some(crate::agent_secretary::build_security_policy_balloon_script(lang));
+            }
+        }
+        "clear_policies" | "clear" => {
+            let _ = crate::agent_secretary::clear_always_allowed_policy(None);
+            if req.speak {
+                script = Some(crate::agent_secretary::build_security_policy_balloon_script(lang));
+            }
+        }
+        "clear_audit" => {
+            let _ = crate::agent_secretary::clear_audit_log();
+            if req.speak {
+                script = Some(crate::agent_secretary::build_security_policy_balloon_script(lang));
+            }
+        }
+        "export_markdown" | "export" => {
+            extra_markdown = Some(crate::agent_secretary::export_security_audit_markdown(lang));
+        }
+        other => {
+            return Err(format!(
+                "Invalid security action '{other}' (expected status|hub|board|toggle_board|close_security|revoke|clear_policies|clear_audit|export_markdown)"
+            ));
+        }
+    }
+
+    let mut val = crate::agent_secretary::security_status_json(
+        lim,
+        req.decision.as_deref(),
+        lang,
+    );
+    if let Some(map) = val.as_object_mut() {
+        map.insert("action".to_string(), json!(eff));
+        if let Some(rm) = removed_flag {
+            map.insert("removed".to_string(), json!(rm));
+        }
+        if let Some(ref md) = extra_markdown {
+            map.insert("markdown".to_string(), json!(md));
+        }
+        if let Some(ref sc) = script {
+            map.insert("balloon_script".to_string(), json!(sc));
+        }
+    }
+    Ok((val, open_security_board, script))
 }
 
 pub fn execute_model_advisor_action_offline(
@@ -1517,6 +1625,17 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
                     speak: req.speak,
                     ..Default::default()
                 }
+            } else if matches!(first_tok.as_str(), "policy" | "audit" | "security" | "정책" | "보안" | "감사" | "ポリシー" | "監査") {
+                return Ok(json!({
+                    "command": "policy",
+                    "args": first_tok,
+                    "result": backend.on_agent_security_action(AgentSecurityActionReq {
+                        action: "hub".to_string(),
+                        lang: req.lang.clone(),
+                        speak: true,
+                        ..Default::default()
+                    })?,
+                }));
             } else if matches!(first_tok.as_str(), "history" | "hist" | "log" | "이력" | "履歴") {
                 AgentActionReq {
                     action: "history".to_string(),
@@ -1846,6 +1965,58 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_model_advisor_action(m_req)?
         }
+        "policy" => {
+            let mut parts = parsed.args.split_whitespace();
+            let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+            let rest: String = parts.collect::<Vec<_>>().join(" ");
+            let sec_req = match sub.as_str() {
+                "board" | "칠판" | "黒板" => AgentSecurityActionReq {
+                    action: "board".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "audit" | "log" | "감사" | "監査" => AgentSecurityActionReq {
+                    action: "audit".to_string(),
+                    decision: if rest.is_empty() { None } else { Some(rest) },
+                    lang: req.lang.clone(),
+                    speak: true,
+                    ..Default::default()
+                },
+                "revoke" | "rm" | "remove" | "해제" | "解除" => AgentSecurityActionReq {
+                    action: "revoke".to_string(),
+                    action_key: if rest.is_empty() { None } else { Some(rest) },
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "clear" | "reset" | "전체해제" | "全解除" => AgentSecurityActionReq {
+                    action: "clear_policies".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "clear_audit" => AgentSecurityActionReq {
+                    action: "clear_audit".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "export" | "md" | "markdown" => AgentSecurityActionReq {
+                    action: "export_markdown".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                _ => AgentSecurityActionReq {
+                    action: "hub".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+            };
+            backend.on_agent_security_action(sec_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -2136,6 +2307,22 @@ pub struct ModelAdvisorActionReq {
     pub ram_gb: Option<f64>,
     #[serde(default)]
     pub cpu_cores: Option<usize>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct AgentSecurityActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub action_key: Option<String>,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
     #[serde(default)]
     pub lang: Option<String>,
     #[serde(default)]
@@ -3603,6 +3790,40 @@ async fn handle_post_model_advisor(
     }
 }
 
+async fn handle_get_agent_security(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_agent_security())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_agent_security(
+    State(st): State<AppState>,
+    Json(req): Json<AgentSecurityActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_agent_security_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -3926,6 +4147,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/agent",
                         get(handle_get_agent).post(handle_post_agent),
+                    )
+                    .route(
+                        "/api/agent/security",
+                        get(handle_get_agent_security).post(handle_post_agent_security),
                     )
                     .route(
                         "/api/routines",

@@ -354,6 +354,12 @@ pub struct AgentBoardSnapshot {
     pub history_pos: usize,
     #[serde(default)]
     pub history_total: usize,
+    #[serde(default)]
+    pub security_view: bool,
+    #[serde(default)]
+    pub audit_total: usize,
+    #[serde(default)]
+    pub redacted_audit_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +388,7 @@ struct AgentRuntime {
     always_allowed: BTreeSet<String>,
     history: Vec<AgentMission>,
     history_cursor: Option<usize>,
+    security_view: bool,
     storage_dir: Option<PathBuf>,
     last_exported_markdown: Option<String>,
     seq: u64,
@@ -432,6 +439,14 @@ impl AgentRuntime {
             _ => (self.mission.clone(), false, None),
         };
         let (history_pos, history_total) = self.effective_history_position();
+        let redacted_audit_count = self
+            .audit
+            .iter()
+            .filter(|a| {
+                a.detail.contains("[REDACTED")
+                    || a.mission_title.contains("[REDACTED")
+            })
+            .count();
         AgentBoardSnapshot {
             mission: active_mission,
             engineer_mode_auto: self.mission.status.is_active(),
@@ -442,6 +457,9 @@ impl AgentRuntime {
             viewing_history,
             history_pos,
             history_total,
+            security_view: self.security_view,
+            audit_total: self.audit.len(),
+            redacted_audit_count,
         }
     }
 
@@ -465,6 +483,7 @@ impl AgentRuntime {
         self.archive_current_if_meaningful();
         self.mission = new_mission;
         self.history_cursor = None;
+        self.security_view = false;
         if matches!(
             self.mission.status,
             MissionStatus::Completed | MissionStatus::Cancelled | MissionStatus::Failed
@@ -888,6 +907,350 @@ pub fn clear_always_allowed_policy(action_key: Option<&str>) -> AgentBoardSnapsh
     };
     notify_agent_changed(false);
     snap
+}
+
+/// Human-friendly localized label and risk tier (`"write_local"` or `"external_call"`) for a Sentinel policy key.
+pub fn describe_policy_action_key(action_key: &str, lang: UiLang) -> (String, &'static str) {
+    match action_key.trim() {
+        "diary_sync" | "morning_prep_commit" => (
+            match lang {
+                UiLang::Ko => "아침 정리 → 태스크 다이어리 자동 반영".to_string(),
+                UiLang::Ja => "朝の整理 → タスクダイアリー自動反映".to_string(),
+                UiLang::En => "Morning Prep → Auto-sync Task Diary".to_string(),
+            },
+            "write_local",
+        ),
+        "clipboard_triage_apply" | "quick_capture_apply" => (
+            match lang {
+                UiLang::Ko => "클립보드 자동 분류 → 다이어리·메모 저장".to_string(),
+                UiLang::Ja => "クリップボード仕分け → ダイアリー・メモ保存".to_string(),
+                UiLang::En => "Clipboard Triage → Save to Diary & Memos".to_string(),
+            },
+            "write_local",
+        ),
+        "daily_wrapup_export" | "wrapup_export" => (
+            match lang {
+                UiLang::Ko => "하루 마감 리포트 → Markdown 내보내기".to_string(),
+                UiLang::Ja => "1日の締めレポート → Markdown出力".to_string(),
+                UiLang::En => "Daily Wrap-up → Export Markdown Report".to_string(),
+            },
+            "write_local",
+        ),
+        "folder_organize_apply" => (
+            match lang {
+                UiLang::Ko => "로컬 폴더 정리 → 파일 이동 적용".to_string(),
+                UiLang::Ja => "ローカルフォルダ整理 → ファイル移動適用".to_string(),
+                UiLang::En => "Folder Organizer → Apply File Moves".to_string(),
+            },
+            "write_local",
+        ),
+        "mcp_hub_call" => (
+            match lang {
+                UiLang::Ko => "외부 로컬 MCP 쓰기 툴 호출".to_string(),
+                UiLang::Ja => "外部ローカルMCP書込ツール呼出".to_string(),
+                UiLang::En => "External Local MCP Write Tool Call".to_string(),
+            },
+            "external_call",
+        ),
+        other => (
+            redact_agent_secrets(&clean_line(other, 48)),
+            "write_local",
+        ),
+    }
+}
+
+/// Enable or disable the Chalkboard's inline Sentinel Policy & Audit Inspector view (`SPEC-AGT-06`).
+pub fn set_security_view(enabled: bool) -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.security_view = enabled;
+        g.snapshot()
+    };
+    notify_agent_changed(enabled);
+    snap
+}
+
+/// Toggle the Chalkboard's inline Sentinel Policy & Audit Inspector view (`SPEC-AGT-06`).
+pub fn toggle_security_view() -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.security_view = !g.security_view;
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Revoke a single Sentinel Always-Allow rule by `action_key` (`SPEC-AGT-06`).
+/// Returns `Ok((snapshot, removed))` or `Err` if `action_key` is empty.
+pub fn revoke_policy_rule(action_key: &str) -> Result<(AgentBoardSnapshot, bool), String> {
+    let key = action_key.trim();
+    if key.is_empty() {
+        return Err("Missing 'action_key' to revoke.".to_string());
+    }
+    let (snap, removed) = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let removed = g.always_allowed.remove(key);
+        if removed {
+            g.save_policy();
+            g.record_audit("policy_revoke", "revoked", key);
+        }
+        (g.snapshot(), removed)
+    };
+    if removed {
+        notify_agent_changed(false);
+    }
+    Ok((snap, removed))
+}
+
+/// Clear all persisted Sentinel audit log entries (`SPEC-AGT-06`).
+pub fn clear_audit_log() -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.audit.clear();
+        if let Some(ref dir) = g.storage_dir {
+            let _ = save_audit_log_to(dir, &g.audit);
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Structured JSON overview of Sentinel Always-Allow policies and secret-masked audit log (`SPEC-AGT-06`).
+pub fn security_status_json(limit: usize, decision_filter: Option<&str>, lang: UiLang) -> Value {
+    let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let lim = limit.clamp(1, MAX_AUDIT_ENTRIES);
+    let filt_norm = decision_filter
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+
+    let policies: Vec<Value> = g
+        .always_allowed
+        .iter()
+        .map(|k| {
+            let (label, risk) = describe_policy_action_key(k, lang);
+            json!({
+                "action_key": k,
+                "label": label,
+                "risk": risk,
+            })
+        })
+        .collect();
+
+    let mut redacted_count = 0usize;
+    let mut entries: Vec<Value> = Vec::new();
+    for a in &g.audit {
+        let has_redacted =
+            a.detail.contains("[REDACTED") || a.mission_title.contains("[REDACTED");
+        if has_redacted {
+            redacted_count += 1;
+        }
+        if let Some(ref flt) = filt_norm {
+            if !a.decision.to_ascii_lowercase().contains(flt) {
+                continue;
+            }
+        }
+        if entries.len() < lim {
+            entries.push(json!({
+                "timestamp": a.timestamp,
+                "mission_title": redact_agent_secrets(&a.mission_title),
+                "action_key": a.action_key,
+                "decision": a.decision,
+                "detail": redact_agent_secrets(&a.detail),
+                "secret_redacted": has_redacted,
+            }));
+        }
+    }
+
+    json!({
+        "ok": true,
+        "security_view": g.security_view,
+        "policy_count": policies.len(),
+        "always_allowed": policies,
+        "audit_total": g.audit.len(),
+        "redacted_count": redacted_count,
+        "filter": filt_norm,
+        "entries": entries,
+    })
+}
+
+/// Export a GFM Markdown Sentinel Security Policy & Audit Log report (100% secret-redacted).
+pub fn export_security_audit_markdown_from_snapshot(
+    snap: &AgentBoardSnapshot,
+    lang: UiLang,
+) -> String {
+    let mut out = String::new();
+    match lang {
+        UiLang::Ko => {
+            out.push_str("# NanikaAi Sentinel 보안 정책 & 감사 로그 리포트\n\n");
+            out.push_str(&format!(
+                "- 활성 상시허가 규칙: **{}건**\n- 누적 감사 기록: **{}건** (시크릿 자동 마스킹 **{}건**)\n\n",
+                snap.always_allowed.len(),
+                snap.audit_total.max(snap.recent_audit.len()),
+                snap.redacted_audit_count
+            ));
+            out.push_str("## 활성 상시허가 정책 (`agent_policy.json`)\n");
+        }
+        UiLang::Ja => {
+            out.push_str("# NanikaAi Sentinel セキュリティ方針＆監査ログレポート\n\n");
+            out.push_str(&format!(
+                "- 有効な常時許可ルール: **{}件**\n- 累積監査ログ: **{}件**（シークレット自動マスク **{}件**）\n\n",
+                snap.always_allowed.len(),
+                snap.audit_total.max(snap.recent_audit.len()),
+                snap.redacted_audit_count
+            ));
+            out.push_str("## 有効な常時許可ポリシー (`agent_policy.json`)\n");
+        }
+        UiLang::En => {
+            out.push_str("# NanikaAi Sentinel Security Policy & Audit Report\n\n");
+            out.push_str(&format!(
+                "- Active Always-Allow Rules: **{}**\n- Total Audit Entries: **{}** (Secret-Masked: **{}**)\n\n",
+                snap.always_allowed.len(),
+                snap.audit_total.max(snap.recent_audit.len()),
+                snap.redacted_audit_count
+            ));
+            out.push_str("## Active Always-Allow Policies (`agent_policy.json`)\n");
+        }
+    }
+    if snap.always_allowed.is_empty() {
+        out.push_str(match lang {
+            UiLang::Ko => "- (없음 — 모든 로컬 쓰기·외부 작업에 1클릭 승인 게이트 적용 중)\n\n",
+            UiLang::Ja => "- （なし — すべての書込・外部操作に1クリック承認ゲート適用中）\n\n",
+            UiLang::En => "- (None — 1-click Sentinel approval required for all write/external actions)\n\n",
+        });
+    } else {
+        for key in &snap.always_allowed {
+            let (desc, risk) = describe_policy_action_key(key, lang);
+            out.push_str(&format!("- `{key}` ({risk}): {desc}\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str(match lang {
+        UiLang::Ko => "## 최근 시크릿 마스킹 감사 로그 (`agent_audit.json`)\n",
+        UiLang::Ja => "## 最近のシークレットマスク監査ログ (`agent_audit.json`)\n",
+        UiLang::En => "## Recent Secret-Masked Audit Log (`agent_audit.json`)\n",
+    });
+    if snap.recent_audit.is_empty() {
+        out.push_str("- (empty)\n");
+    } else {
+        for a in &snap.recent_audit {
+            out.push_str(&format!(
+                "- `{}` [{}] `{}` — {}\n",
+                a.timestamp, a.decision, a.action_key, a.detail
+            ));
+        }
+    }
+    redact_agent_secrets(&out)
+}
+
+pub fn export_security_audit_markdown(lang: UiLang) -> String {
+    let snap = current_agent_snapshot();
+    export_security_audit_markdown_from_snapshot(&snap, lang)
+}
+
+/// Build a zero-scroll compact Sentinel Policy & Audit Hub balloon script (`SPEC-AGT-06`).
+/// Note: NEVER inserts `\n` between `\q[...]` tags so the balloon stays compact without vertical overflow.
+pub fn build_security_policy_balloon_script_from_snapshot(
+    snap: &AgentBoardSnapshot,
+    lang: UiLang,
+) -> String {
+    let esc = |s: &str| morning_briefing::escape_sakura_plain(&redact_agent_secrets(s));
+    let p_cnt = snap.always_allowed.len();
+    let a_cnt = snap.audit_total.max(snap.recent_audit.len());
+    let r_cnt = snap.redacted_audit_count;
+
+    let mut out = match lang {
+        UiLang::Ko => format!(
+            "\\_q\\0\\s[20]🛡 Sentinel 보안 정책 · 감사 로그 허브\\n상시허가 {p_cnt}건 · 감사 {a_cnt}건 (시크릿 마스킹 {r_cnt}건)"
+        ),
+        UiLang::Ja => format!(
+            "\\_q\\0\\s[20]🛡 Sentinel セキュリティ方針・監査ログハブ\\n常時許可 {p_cnt}件・監査 {a_cnt}件（シークレット保護 {r_cnt}件）"
+        ),
+        UiLang::En => format!(
+            "\\_q\\0\\s[20]🛡 Sentinel Policy & Audit Hub\\nAlways-Allow: {p_cnt} · Audit: {a_cnt} (Secret-Masked: {r_cnt})"
+        ),
+    };
+
+    if let Some(first_key) = snap.always_allowed.first() {
+        let preview_keys: Vec<String> = snap
+            .always_allowed
+            .iter()
+            .take(2)
+            .map(|k| esc(&truncate_chars(k, 22)))
+            .collect();
+        let more = if p_cnt > 2 {
+            format!(" +{}", p_cnt - 2)
+        } else {
+            String::new()
+        };
+        let rule_line = match lang {
+            UiLang::Ko => format!("\\n활성 정책: {}{more}", preview_keys.join(", ")),
+            UiLang::Ja => format!("\\n有効方針: {}{more}", preview_keys.join(", ")),
+            UiLang::En => format!("\\nActive rules: {}{more}", preview_keys.join(", ")),
+        };
+        out.push_str(&rule_line);
+        if let Some(last) = snap.recent_audit.first() {
+            let audit_line = format!(
+                "\\n최근: [{}] {} ({})",
+                esc(&last.decision),
+                esc(&truncate_chars(&last.action_key, 18)),
+                esc(&truncate_chars(&last.detail, 24))
+            );
+            let audit_line = match lang {
+                UiLang::Ko => audit_line,
+                UiLang::Ja => format!(
+                    "\\n最新: [{}] {} ({})",
+                    esc(&last.decision),
+                    esc(&truncate_chars(&last.action_key, 18)),
+                    esc(&truncate_chars(&last.detail, 24))
+                ),
+                UiLang::En => format!(
+                    "\\nLatest: [{}] {} ({})",
+                    esc(&last.decision),
+                    esc(&truncate_chars(&last.action_key, 18)),
+                    esc(&truncate_chars(&last.detail, 24))
+                ),
+            };
+            out.push_str(&audit_line);
+        }
+        let short_k = esc(&truncate_chars(first_key, 18));
+        match lang {
+            UiLang::Ko => out.push_str(&format!(
+                "\\q[× {short_k} 해제,__agent_revoke_policy_0__]\\q[🧹 상시허가 전체 해제,__agent_clear_policies__]\\q[🛡 칠판 보안 뷰어 열기,__agent_open_security__]\\_q\\e"
+            )),
+            UiLang::Ja => out.push_str(&format!(
+                "\\q[× {short_k} 解除,__agent_revoke_policy_0__]\\q[🧹 常時許可を全解除,__agent_clear_policies__]\\q[🛡 黒板セキュリティ表示,__agent_open_security__]\\_q\\e"
+            )),
+            UiLang::En => out.push_str(&format!(
+                "\\q[× Revoke {short_k},__agent_revoke_policy_0__]\\q[🧹 Clear All Policies,__agent_clear_policies__]\\q[🛡 Open Security Board,__agent_open_security__]\\_q\\e"
+            )),
+        }
+    } else {
+        let safe_line = match lang {
+            UiLang::Ko => "\\n✓ 활성 상시허가 없음 — 모든 쓰기·외부 작업은 사전 1클릭 승인 보호 중이에요.",
+            UiLang::Ja => "\\n✓ 常時許可なし — すべての書込・外部操作は実行前1クリック承認で保護中です。",
+            UiLang::En => "\\n✓ Zero Always-Allow rules — all write/external actions require 1-click approval.",
+        };
+        out.push_str(safe_line);
+        match lang {
+            UiLang::Ko => out.push_str(
+                "\\q[🛡 칠판 보안·감사 뷰어 열기,__agent_open_security__]\\q[🖍 작업 칠판 열기,__agent_open_board__]\\_q\\e",
+            ),
+            UiLang::Ja => out.push_str(
+                "\\q[🛡 黒板セキュリティ・監査表示,__agent_open_security__]\\q[🖍 作業黒板を開く,__agent_open_board__]\\_q\\e",
+            ),
+            UiLang::En => out.push_str(
+                "\\q[🛡 Open Security Inspector,__agent_open_security__]\\q[🖍 Open Chalkboard,__agent_open_board__]\\_q\\e",
+            ),
+        }
+    }
+    out
+}
+
+pub fn build_security_policy_balloon_script(lang: UiLang) -> String {
+    let snap = current_agent_snapshot();
+    build_security_policy_balloon_script_from_snapshot(&snap, lang)
 }
 
 /// Start a custom multi-step mission on the Chalkboard (used by `/do`, HTTP `/api/agent`, and MCP).
@@ -1904,6 +2267,10 @@ pub fn agent_snapshot_json(snap: &AgentBoardSnapshot) -> Value {
         "viewing_history": snap.viewing_history,
         "history_pos": snap.history_pos,
         "history_total": snap.history_total,
+        "security_view": snap.security_view,
+        "policy_count": snap.always_allowed.len(),
+        "audit_total": snap.audit_total,
+        "redacted_audit_count": snap.redacted_audit_count,
         "history": list_mission_history_summaries(),
         "recent_audit": snap.recent_audit,
         "always_allowed": snap.always_allowed,
@@ -2016,6 +2383,9 @@ impl LogicalRect {
 pub struct ChalkboardHitMap {
     pub close: LogicalRect,
     pub md_copy: LogicalRect,
+    pub security_toggle: LogicalRect,
+    pub clear_all_policies: Option<LogicalRect>,
+    pub revoke_policies: Vec<(String, LogicalRect)>,
     pub hist_prev: Option<LogicalRect>,
     pub hist_next: Option<LogicalRect>,
     pub hist_live: Option<LogicalRect>,
@@ -2031,6 +2401,9 @@ pub struct ChalkboardHitMap {
 pub enum ChalkboardClickAction {
     Close,
     CopyMarkdown,
+    ToggleSecurityView,
+    ClearAllPolicies,
+    RevokePolicy(usize),
     HistoryPrev,
     HistoryNext,
     HistoryLive,
@@ -2050,6 +2423,19 @@ impl ChalkboardHitMap {
         }
         if self.md_copy.contains(lx, ly) {
             return ChalkboardClickAction::CopyMarkdown;
+        }
+        if self.security_toggle.contains(lx, ly) {
+            return ChalkboardClickAction::ToggleSecurityView;
+        }
+        if let Some(r) = self.clear_all_policies {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::ClearAllPolicies;
+            }
+        }
+        for (idx, (_, r)) in self.revoke_policies.iter().enumerate() {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::RevokePolicy(idx);
+            }
         }
         if let Some(r) = self.hist_prev {
             if r.contains(lx, ly) {
@@ -2226,7 +2612,7 @@ pub fn render_chalkboard_into(
         }
     }
 
-    // 4. Header controls: Close [×] + Copy [📋 MD]
+    // 4. Header controls: Close [×] + Copy [📋 MD] + Sentinel Security Toggle ([🛡 N] / [← 작업])
     let close_rect = LogicalRect {
         x: board_x + board_w - 32.0,
         y: board_y + 10.0,
@@ -2234,9 +2620,16 @@ pub fn render_chalkboard_into(
         h: 24.0,
     };
     let md_rect = LogicalRect {
-        x: close_rect.x - 66.0,
+        x: close_rect.x - 60.0,
         y: board_y + 10.0,
-        w: 58.0,
+        w: 54.0,
+        h: 24.0,
+    };
+    let sec_w = if snap.security_view { 60.0 } else { 52.0 };
+    let sec_rect = LogicalRect {
+        x: md_rect.x - 6.0 - sec_w,
+        y: board_y + 10.0,
+        w: sec_w,
         h: 24.0,
     };
     fill_rounded_rect(
@@ -2280,23 +2673,61 @@ pub fn render_chalkboard_into(
         canvas,
         text_renderer,
         if md_copied { "✓ OK" } else { "📋 MD" },
-        sc(md_rect.x + 7.0),
+        sc(md_rect.x + 6.0),
         sc(md_rect.y + 4.5),
         (md_rect.w - 8.0) * s,
-        11.5 * s,
+        11.0 * s,
         [244, 250, 240, 255],
     );
 
-    // 4.5. Header Mission History Pager ([◀] pos/N [▶]) when archived missions exist
+    let sec_bg = if snap.security_view {
+        [52, 116, 148, 240]
+    } else if !snap.always_allowed.is_empty() {
+        [136, 92, 42, 235]
+    } else {
+        [44, 84, 66, 220]
+    };
+    let sec_lbl = if snap.security_view {
+        match lang {
+            UiLang::Ko => "← 작업".to_string(),
+            UiLang::Ja => "← 作業".to_string(),
+            UiLang::En => "← Work".to_string(),
+        }
+    } else {
+        format!("🛡 {}", snap.always_allowed.len())
+    };
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(sec_rect.x),
+        sc(sec_rect.y),
+        sc(sec_rect.w),
+        sc(sec_rect.h),
+        sc(5.0),
+        sec_bg,
+    );
+    draw_chalk_text(
+        canvas,
+        text_renderer,
+        &sec_lbl,
+        sc(sec_rect.x + 6.0),
+        sc(sec_rect.y + 4.5),
+        (sec_rect.w - 8.0) * s,
+        11.0 * s,
+        [252, 248, 236, 255],
+    );
+
+    // 4.5. Header Mission History Pager ([◀] pos/N [▶]) when archived missions exist and not in Security view
     let mut hist_prev_rect: Option<LogicalRect> = None;
     let mut hist_next_rect: Option<LogicalRect> = None;
     let mut hist_live_rect: Option<LogicalRect> = None;
-    let controls_left_x = if snap.history_total > 0 {
-        let btn_w = 22.0;
-        let mid_w = 46.0;
-        let gap = 3.0;
+    let controls_left_x = if !snap.security_view && snap.history_total > 0 {
+        let btn_w = 20.0;
+        let mid_w = 38.0;
+        let gap = 2.0;
         let next_r = LogicalRect {
-            x: md_rect.x - 8.0 - btn_w,
+            x: sec_rect.x - 6.0 - btn_w,
             y: board_y + 10.0,
             w: btn_w,
             h: 24.0,
@@ -2338,10 +2769,10 @@ pub fn render_chalkboard_into(
             canvas,
             text_renderer,
             "◀",
-            sc(prev_r.x + 5.0),
+            sc(prev_r.x + 4.0),
             sc(prev_r.y + 4.5),
             16.0 * s,
-            11.0 * s,
+            10.5 * s,
             [240, 248, 242, 255],
         );
         fill_rounded_rect(
@@ -2368,10 +2799,10 @@ pub fn render_chalkboard_into(
             canvas,
             text_renderer,
             &pos_lbl,
-            sc(mid_r.x + 6.0),
+            sc(mid_r.x + 4.0),
             sc(mid_r.y + 4.5),
-            (mid_r.w - 8.0) * s,
-            11.0 * s,
+            (mid_r.w - 6.0) * s,
+            10.5 * s,
             if snap.viewing_history {
                 [168, 232, 255, 255]
             } else {
@@ -2393,27 +2824,41 @@ pub fn render_chalkboard_into(
             canvas,
             text_renderer,
             "▶",
-            sc(next_r.x + 6.0),
+            sc(next_r.x + 5.0),
             sc(next_r.y + 4.5),
             16.0 * s,
-            11.0 * s,
+            10.5 * s,
             [240, 248, 242, 255],
         );
         prev_r.x
     } else {
-        md_rect.x
+        sec_rect.x
     };
 
     // 5. Chalkboard Header Title & Mission Status Pill
     let inner_x = board_x + 18.0;
     let inner_w = board_w - 36.0;
-    let header_title = match lang {
-        UiLang::Ko => "🖍 AI 비서 작업 칠판",
-        UiLang::Ja => "🖍 AI秘書 作業黒板",
-        UiLang::En => "🖍 AI Secretary Chalkboard",
+    let header_title = if snap.security_view {
+        match lang {
+            UiLang::Ko => "🛡 Sentinel 보안 정책 · 감사 로그",
+            UiLang::Ja => "🛡 Sentinel セキュリティ方針・監査",
+            UiLang::En => "🛡 Sentinel Policy & Audit",
+        }
+    } else {
+        match lang {
+            UiLang::Ko => "🖍 AI 비서 작업 칠판",
+            UiLang::Ja => "🖍 AI秘書 作業黒板",
+            UiLang::En => "🖍 AI Secretary Chalkboard",
+        }
     };
     let mission = &snap.mission;
-    let status_txt = if snap.viewing_history {
+    let status_txt = if snap.security_view {
+        match lang {
+            UiLang::Ko => format!("[상시허가 {}건]", snap.always_allowed.len()),
+            UiLang::Ja => format!("[常時許可 {}件]", snap.always_allowed.len()),
+            UiLang::En => format!("[Rules: {}]", snap.always_allowed.len()),
+        }
+    } else if snap.viewing_history {
         match lang {
             UiLang::Ko => format!("[이력·{}]", mission.status.label(lang)),
             UiLang::Ja => format!("[履歴·{}]", mission.status.label(lang)),
@@ -2422,7 +2867,13 @@ pub fn render_chalkboard_into(
     } else {
         format!("[{}]", mission.status.label(lang))
     };
-    let status_col = if snap.viewing_history {
+    let status_col = if snap.security_view {
+        if snap.always_allowed.is_empty() {
+            [152, 242, 186, 255]
+        } else {
+            [255, 206, 128, 255]
+        }
+    } else if snap.viewing_history {
         [158, 226, 255, 255]
     } else {
         match mission.status {
@@ -2434,8 +2885,8 @@ pub fn render_chalkboard_into(
         }
     };
 
-    let status_w = if snap.viewing_history { 108.0 } else { 88.0 };
-    let status_x = (controls_left_x - status_w - 6.0).max(inner_x + 150.0);
+    let status_w = if snap.security_view || snap.viewing_history { 102.0 } else { 82.0 };
+    let status_x = (controls_left_x - status_w - 6.0).max(inner_x + 148.0);
     draw_chalk_text(
         canvas,
         text_renderer,
@@ -2443,7 +2894,7 @@ pub fn render_chalkboard_into(
         sc(inner_x),
         sc(board_y + 11.0),
         (status_x - inner_x - 6.0).max(120.0) * s,
-        15.5 * s,
+        15.0 * s,
         [255, 238, 156, 255],
     );
     draw_chalk_text(
@@ -2453,7 +2904,7 @@ pub fn render_chalkboard_into(
         sc(status_x),
         sc(board_y + 13.0),
         status_w * s,
-        12.0 * s,
+        11.5 * s,
         status_col,
     );
 
@@ -2469,6 +2920,259 @@ pub fn render_chalkboard_into(
         [224, 238, 228, 135],
     );
 
+    let presets_y = board_y + board_h - 42.0;
+    let mut hit = ChalkboardHitMap {
+        close: close_rect,
+        md_copy: md_rect,
+        security_toggle: sec_rect,
+        clear_all_policies: None,
+        revoke_policies: Vec::new(),
+        hist_prev: hist_prev_rect,
+        hist_next: hist_next_rect,
+        hist_live: hist_live_rect,
+        approve_once: None,
+        approve_always: None,
+        reject: None,
+        presets: [
+            (SecretaryPreset::MorningPrep, LogicalRect::default()),
+            (SecretaryPreset::ClipboardTriage, LogicalRect::default()),
+            (SecretaryPreset::KnowledgeAudit, LogicalRect::default()),
+            (SecretaryPreset::DailyWrapup, LogicalRect::default()),
+        ],
+        resize_grip: LogicalRect {
+            x: lw - 34.0,
+            y: lh - 34.0,
+            w: 28.0,
+            h: 28.0,
+        },
+        header_drag_h: board_y + 42.0,
+    };
+
+    if snap.security_view {
+        // === SPEC-AGT-06: Inline Sentinel Policy & Secret-Masked Audit Inspector ===
+        let sec_hdr_y = board_y + 50.0;
+        let pol_hdr = match lang {
+            UiLang::Ko => format!("🔐 활성 상시허가 정책 ({}건 · agent_policy.json)", snap.always_allowed.len()),
+            UiLang::Ja => format!("🔐 有効な常時許可ポリシー（{}件・agent_policy.json）", snap.always_allowed.len()),
+            UiLang::En => format!("🔐 Active Always-Allow Policies ({} · agent_policy.json)", snap.always_allowed.len()),
+        };
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            &pol_hdr,
+            sc(inner_x),
+            sc(sec_hdr_y + 2.0),
+            (inner_w - 110.0).max(180.0) * s,
+            13.0 * s,
+            [255, 226, 146, 255],
+        );
+
+        if !snap.always_allowed.is_empty() {
+            let clr_w = 96.0;
+            let clr_r = LogicalRect {
+                x: inner_x + inner_w - clr_w,
+                y: sec_hdr_y - 1.0,
+                w: clr_w,
+                h: 24.0,
+            };
+            hit.clear_all_policies = Some(clr_r);
+            let clr_lbl = match lang {
+                UiLang::Ko => "🧹 전체 해제",
+                UiLang::Ja => "🧹 全解除",
+                UiLang::En => "🧹 Clear All",
+            };
+            draw_chalk_button(
+                canvas,
+                text_renderer,
+                clr_r,
+                clr_lbl,
+                [146, 62, 58, 235],
+                [255, 242, 242, 255],
+                s,
+            );
+        }
+
+        let pol_list_y = sec_hdr_y + 30.0;
+        let row_h = 34.0;
+        if snap.always_allowed.is_empty() {
+            fill_rounded_rect(
+                &mut canvas.data,
+                w,
+                h,
+                sc(inner_x - 2.0),
+                sc(pol_list_y),
+                sc(inner_w + 4.0),
+                sc(48.0),
+                sc(7.0),
+                [28, 66, 48, 220],
+            );
+            let safe_msg = match lang {
+                UiLang::Ko => "✓ 저장된 상시허가 규칙이 없습니다. 모든 로컬 쓰기·외부 호출은 실행 전 1클릭 승인 게이트로 보호됩니다.",
+                UiLang::Ja => "✓ 保存された常時許可ルールはありません。すべての書込・外部操作は実行前1クリック承認で保護中です。",
+                UiLang::En => "✓ Zero Always-Allow rules active. All write & external actions require 1-click Sentinel approval.",
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                safe_msg,
+                sc(inner_x + 8.0),
+                sc(pol_list_y + 14.0),
+                (inner_w - 16.0) * s,
+                11.8 * s,
+                [168, 244, 196, 255],
+            );
+        } else {
+            for (idx, key) in snap.always_allowed.iter().take(3).enumerate() {
+                let ry = pol_list_y + idx as f32 * row_h;
+                fill_rounded_rect(
+                    &mut canvas.data,
+                    w,
+                    h,
+                    sc(inner_x - 2.0),
+                    sc(ry),
+                    sc(inner_w + 4.0),
+                    sc(row_h - 5.0),
+                    sc(6.0),
+                    [48, 64, 46, 215],
+                );
+                let (desc, risk) = describe_policy_action_key(key, lang);
+                let risk_badge = if risk == "external_call" { "[EXT]" } else { "[WRITE]" };
+                let row_txt = format!("• {risk_badge} {} — {}", truncate_chars(key, 24), truncate_chars(&desc, 30));
+                let rev_w = 74.0;
+                let rev_r = LogicalRect {
+                    x: inner_x + inner_w - rev_w - 4.0,
+                    y: ry + 3.0,
+                    w: rev_w,
+                    h: 23.0,
+                };
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    &row_txt,
+                    sc(inner_x + 6.0),
+                    sc(ry + 6.0),
+                    (inner_w - rev_w - 18.0).max(160.0) * s,
+                    11.8 * s,
+                    [248, 244, 224, 255],
+                );
+                let rev_lbl = match lang {
+                    UiLang::Ko => "× 해제",
+                    UiLang::Ja => "× 解除",
+                    UiLang::En => "× Revoke",
+                };
+                draw_chalk_button(
+                    canvas,
+                    text_renderer,
+                    rev_r,
+                    rev_lbl,
+                    [156, 72, 58, 235],
+                    [255, 244, 240, 255],
+                    s,
+                );
+                hit.revoke_policies.push((key.clone(), rev_r));
+            }
+        }
+
+        // Divider between Policies and Secret-Masked Audit Log
+        let audit_div_y = pol_list_y + 108.0;
+        draw_chalk_dashed_line(
+            &mut canvas.data,
+            w,
+            h,
+            sc(inner_x),
+            sc(audit_div_y),
+            sc(inner_w),
+            sc(1.5).max(1),
+            [206, 224, 214, 115],
+        );
+
+        let audit_hdr_y = audit_div_y + 8.0;
+        let total_a = snap.audit_total.max(snap.recent_audit.len());
+        let audit_hdr = match lang {
+            UiLang::Ko => format!("📜 최근 시크릿 마스킹 감사 로그 (총 {}건 · 마스킹 {}건)", total_a, snap.redacted_audit_count),
+            UiLang::Ja => format!("📜 最近のシークレット保護監査ログ（計{}件・保護{}件）", total_a, snap.redacted_audit_count),
+            UiLang::En => format!("📜 Recent Secret-Masked Audit Log (Total: {} · Redacted: {})", total_a, snap.redacted_audit_count),
+        };
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            &audit_hdr,
+            sc(inner_x),
+            sc(audit_hdr_y),
+            inner_w * s,
+            12.5 * s,
+            [176, 232, 255, 255],
+        );
+
+        let audit_list_y = audit_hdr_y + 24.0;
+        let audit_row_h = 30.0;
+        let max_audit_rows = (((presets_y - 10.0 - audit_list_y) / audit_row_h).floor() as usize).clamp(1, 5);
+        if snap.recent_audit.is_empty() {
+            let empty_a = match lang {
+                UiLang::Ko => "• 기록된 감사 이벤트가 없습니다.",
+                UiLang::Ja => "• 記録された監査イベントはまだありません。",
+                UiLang::En => "• No Sentinel audit entries recorded yet.",
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                empty_a,
+                sc(inner_x + 4.0),
+                sc(audit_list_y + 6.0),
+                inner_w * s,
+                11.8 * s,
+                [198, 218, 206, 220],
+            );
+        } else {
+            for (idx, a) in snap.recent_audit.iter().take(max_audit_rows).enumerate() {
+                let ay = audit_list_y + idx as f32 * audit_row_h;
+                let has_redact = a.detail.contains("[REDACTED") || a.mission_title.contains("[REDACTED");
+                let row_bg = if has_redact {
+                    [58, 46, 36, 205]
+                } else {
+                    [24, 52, 39, 190]
+                };
+                fill_rounded_rect(
+                    &mut canvas.data,
+                    w,
+                    h,
+                    sc(inner_x - 2.0),
+                    sc(ay),
+                    sc(inner_w + 4.0),
+                    sc(audit_row_h - 4.0),
+                    sc(5.0),
+                    row_bg,
+                );
+                let dec_col = match a.decision.as_str() {
+                    "approved" | "always_allowed" | "done" => [154, 242, 186, 255],
+                    "rejected" | "revoked" | "cleared" | "blocked" => [255, 168, 138, 255],
+                    _ => [174, 224, 250, 255],
+                };
+                let left_meta = format!("{} [{}] {}", a.timestamp, a.decision, truncate_chars(&a.action_key, 18));
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    &left_meta,
+                    sc(inner_x + 6.0),
+                    sc(ay + 5.0),
+                    (inner_w * 0.52) * s,
+                    10.8 * s,
+                    dec_col,
+                );
+                let right_detail = truncate_chars(&redact_agent_secrets(&a.detail), 34);
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    &right_detail,
+                    sc(inner_x + inner_w * 0.53),
+                    sc(ay + 5.0),
+                    (inner_w * 0.45) * s,
+                    10.8 * s,
+                    if has_redact { [255, 212, 146, 255] } else { [214, 232, 222, 235] },
+                );
+            }
+        }
+    } else {
     // 6. Active Mission Title + Chalk Progress Bar
     let mission_line = if mission.title.is_empty() {
         match lang {
@@ -2543,7 +3247,6 @@ pub fn render_chalkboard_into(
     );
 
     // 7. Mission Steps Checklist (Chalk Typography)
-    let presets_y = board_y + board_h - 42.0;
     let approval_h = if mission.pending_approval.is_some() {
         92.0
     } else {
@@ -2640,30 +3343,6 @@ pub fn render_chalkboard_into(
     }
 
     // 8. Approval Callout Box (with clickable inline Chalk Buttons) OR Summary & Recent Audit Box
-    let mut hit = ChalkboardHitMap {
-        close: close_rect,
-        md_copy: md_rect,
-        hist_prev: hist_prev_rect,
-        hist_next: hist_next_rect,
-        hist_live: hist_live_rect,
-        approve_once: None,
-        approve_always: None,
-        reject: None,
-        presets: [
-            (SecretaryPreset::MorningPrep, LogicalRect::default()),
-            (SecretaryPreset::ClipboardTriage, LogicalRect::default()),
-            (SecretaryPreset::KnowledgeAudit, LogicalRect::default()),
-            (SecretaryPreset::DailyWrapup, LogicalRect::default()),
-        ],
-        resize_grip: LogicalRect {
-            x: lw - 34.0,
-            y: lh - 34.0,
-            w: 28.0,
-            h: 28.0,
-        },
-        header_drag_h: board_y + 42.0,
-    };
-
     if let Some(ref pend) = mission.pending_approval {
         fill_rounded_rect(
             &mut canvas.data,
@@ -2782,6 +3461,7 @@ pub fn render_chalkboard_into(
             );
         }
     }
+    } // end if snap.security_view else
 
     // 9. Four 1-Click Secretary Preset Chips above the Chalk Tray
     draw_chalk_dashed_line(
@@ -3182,6 +3862,93 @@ mod tests {
             hit.hit_test((r_p0.x + 10.0) as f64, (r_p0.y + 10.0) as f64),
             ChalkboardClickAction::RunPreset(SecretaryPreset::MorningPrep)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spec_agt_06_security_inspector_revoke_audit_filter_and_min_width_layout() {
+        let _lock = acquire_test_lock();
+        let dir = fresh_dir("sec_inspector");
+        set_agent_storage_dir(dir.clone());
+        let _ = clear_always_allowed_policy(None);
+        let _ = clear_audit_log();
+
+        // Trigger a gated preset with a synthetic secret so audit records redacted token
+        let syn_tok = ["sk-", "test-sentinel-9876543210"].concat();
+        let clip = format!("- Deploy with token {syn_tok}\n- Review docs");
+        let _ = run_secretary_preset(
+            SecretaryPreset::ClipboardTriage,
+            &dir,
+            Some(&clip),
+            &[],
+            UiLang::Ko,
+        );
+        let resolved = resolve_pending_approval(true, true, Some(&dir), UiLang::Ko)
+            .expect("approve always");
+        assert!(!resolved.always_allowed.is_empty());
+        let first_key = resolved.always_allowed[0].clone();
+
+        // Toggle Security Inspector view and verify non-overlapping header controls even at 520px min width
+        let sec_snap = set_security_view(true);
+        assert!(sec_snap.security_view);
+        assert!(sec_snap.always_allowed.contains(&first_key));
+
+        let mut tr = TextRenderer::new();
+        let mut bmp = RgbaBitmap::new_transparent(16, 16);
+        let hit = render_chalkboard_into(
+            &mut bmp,
+            &sec_snap,
+            &mut tr,
+            CHALKBOARD_MIN_W,
+            CHALKBOARD_LOGICAL_H,
+            1.0,
+            UiLang::Ko,
+            false,
+        );
+        assert!(hit.security_toggle.x + hit.security_toggle.w <= hit.md_copy.x);
+        assert!(hit.md_copy.x + hit.md_copy.w <= hit.close.x);
+        assert_eq!(
+            hit.hit_test(
+                (hit.security_toggle.x + 8.0) as f64,
+                (hit.security_toggle.y + 8.0) as f64
+            ),
+            ChalkboardClickAction::ToggleSecurityView
+        );
+        let clr = hit.clear_all_policies.expect("clear all rect");
+        assert_eq!(
+            hit.hit_test((clr.x + 8.0) as f64, (clr.y + 8.0) as f64),
+            ChalkboardClickAction::ClearAllPolicies
+        );
+        assert!(!hit.revoke_policies.is_empty());
+        let (_, rev_r) = &hit.revoke_policies[0];
+        assert_eq!(
+            hit.hit_test((rev_r.x + 8.0) as f64, (rev_r.y + 8.0) as f64),
+            ChalkboardClickAction::RevokePolicy(0)
+        );
+
+        // Zero-scroll balloon hub must NOT put \n between \q choices and must NOT leak raw secrets
+        let hub = build_security_policy_balloon_script(UiLang::Ko);
+        assert!(hub.contains("__agent_open_security__"));
+        assert!(!hub.contains("]\\n\\q["));
+        assert!(!hub.contains(&syn_tok));
+
+        // JSON status & Markdown report contain zero raw secret tokens
+        let st = security_status_json(10, None, UiLang::Ko);
+        assert_eq!(st["ok"], true);
+        assert_eq!(st["policy_count"], 1);
+        assert!(!st.to_string().contains(&syn_tok));
+        let md = export_security_audit_markdown(UiLang::Ko);
+        assert!(md.contains("agent_policy.json"));
+        assert!(!md.contains(&syn_tok));
+
+        // Revoke single rule and verify empty key error
+        assert!(revoke_policy_rule("   ").is_err());
+        let (after_rev, removed) = revoke_policy_rule(&first_key).expect("revoke ok");
+        assert!(removed);
+        assert!(after_rev.always_allowed.is_empty());
+
+        let _ = set_security_view(false);
+        let _ = clear_audit_log();
         let _ = fs::remove_dir_all(&dir);
     }
 }

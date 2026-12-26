@@ -1523,7 +1523,14 @@ impl TextRenderer {
         self.scratch_buf
             .shape_until_scroll(&mut self.font_system, false);
         let color = TextColor::rgba(rgb.0, rgb.1, rgb.2, 255);
+        let bmp_w = bmp.width as i32;
         let bmp_h = bmp.height as i32;
+        let eff_x0 = clip_x0.max(0);
+        let eff_x1 = clip_x1.min(bmp_w);
+        if eff_x0 >= eff_x1 {
+            return;
+        }
+        let stride = (bmp.width as usize) * 4;
         self.scratch_buf.draw(
             &mut self.font_system,
             &mut self.swash_cache,
@@ -1535,10 +1542,11 @@ impl TextRenderer {
                 }
                 let px = x + gx;
                 let py = y + gy;
-                if px < clip_x0 || px >= clip_x1 || py < 0 || py >= bmp_h {
+                if px < eff_x0 || px >= eff_x1 || py < 0 || py >= bmp_h {
                     return;
                 }
-                bmp.blend_pixel(px, py, r, g, b, a);
+                let didx = (py as usize) * stride + (px as usize) * 4;
+                bmp.blend_at_offset(didx, r, g, b, a);
             },
         );
     }
@@ -1572,31 +1580,38 @@ impl TextRenderer {
         self.scratch_buf
             .shape_until_scroll(&mut self.font_system, false);
         let color = TextColor::rgba(rgb.0, rgb.1, rgb.2, 255);
-        let clip_top = y;
+        let bmp_w = bmp.width as i32;
+        let bmp_h = bmp.height as i32;
+        let clip_top = y.max(0);
         let clip_bot = max_h
-            .map(|h| y + h.ceil() as i32)
-            .unwrap_or(bmp.height as i32);
+            .map(|h| (y + h.ceil() as i32).min(bmp_h))
+            .unwrap_or(bmp_h);
         let total_lines = self.scratch_buf.layout_runs().count();
         let off_y = y - scroll_px.round() as i32;
-        self.scratch_buf.draw(
-            &mut self.font_system,
-            &mut self.swash_cache,
-            color,
-            |gx, gy, _gw, _gh, col| {
-                let py = off_y + gy;
-                if py < clip_top || py >= clip_bot {
-                    return;
-                }
-                let px = x + gx;
-                if px < 0 || px >= bmp.width as i32 || py < 0 || py >= bmp.height as i32 {
-                    return;
-                }
-                let (r, g, b, a) = col.as_rgba_tuple();
-                if a > 0 {
-                    bmp.blend_pixel(px, py, r, g, b, a);
-                }
-            },
-        );
+        let stride = (bmp.width as usize) * 4;
+        if clip_top < clip_bot {
+            self.scratch_buf.draw(
+                &mut self.font_system,
+                &mut self.swash_cache,
+                color,
+                |gx, gy, _gw, _gh, col| {
+                    let (r, g, b, a) = col.as_rgba_tuple();
+                    if a == 0 {
+                        return;
+                    }
+                    let py = off_y + gy;
+                    if py < clip_top || py >= clip_bot {
+                        return;
+                    }
+                    let px = x + gx;
+                    if px < 0 || px >= bmp_w {
+                        return;
+                    }
+                    let didx = (py as usize) * stride + (px as usize) * 4;
+                    bmp.blend_at_offset(didx, r, g, b, a);
+                },
+            );
+        }
         (total_lines.max(1) as f32) * line_h
     }
 }
@@ -2047,21 +2062,24 @@ impl CharacterWindowState {
         let Some(base) = self.base_bmp.as_ref() else {
             return;
         };
-        let mut comp = base.clone();
-        let mut keys: Vec<i32> = self.overlays.keys().copied().collect();
-        keys.sort_unstable();
-        for k in keys {
-            if let Some((ox, oy, replace, ref ov)) = self.overlays.get(&k) {
-                if *replace {
-                    comp.replace_rect(ov, *ox, *oy);
-                } else {
-                    comp.alpha_composite(ov, *ox, *oy);
+        // Reuse `self.composited` heap capacity in-place (eliminating transient ~3MB clone per frame).
+        self.composited.copy_from(base);
+        if !self.overlays.is_empty() {
+            let mut keys: Vec<i32> = self.overlays.keys().copied().collect();
+            keys.sort_unstable();
+            for k in keys {
+                if let Some((ox, oy, replace, ref ov)) = self.overlays.get(&k) {
+                    if *replace {
+                        self.composited.replace_rect(ov, *ox, *oy);
+                    } else {
+                        self.composited.alpha_composite(ov, *ox, *oy);
+                    }
                 }
             }
         }
         let ds = self.effective_display_scale();
-        let new_w = ((comp.width as f64) / ds).round().max(40.0) as u32;
-        let new_h = ((comp.height as f64) / ds).round().max(40.0) as u32;
+        let new_w = ((self.composited.width as f64) / ds).round().max(40.0) as u32;
+        let new_h = ((self.composited.height as f64) / ds).round().max(40.0) as u32;
         if self.win_size != (new_w, new_h) {
             let old = self.win_size;
             if !skip_anchor && old.0 > 0 && old.1 > 0 {
@@ -2081,9 +2099,9 @@ impl CharacterWindowState {
             }
             self.win_size = (new_w, new_h);
         }
-        let h_f = comp.height.max(1) as f32;
-        let w_f = comp.width.max(1) as f32;
-        if let Some((x0, y0, x1, y1)) = comp.opaque_bbox() {
+        let h_f = self.composited.height.max(1) as f32;
+        let w_f = self.composited.width.max(1) as f32;
+        if let Some((x0, y0, x1, y1)) = self.composited.opaque_bbox() {
             self.top_v = ((y0 as f32) / h_f).clamp(0.0, 0.35);
             self.anchor_v = (((y1 as f32) + 1.0) / h_f).clamp(0.55, 0.995);
             self.center_u = (((x0 + x1) as f32 * 0.5) / w_f).clamp(0.35, 0.65);
@@ -2100,9 +2118,8 @@ impl CharacterWindowState {
             // Multipart Live2D pipeline renders directly from `part_layers`; skip redundant single-quad upload.
             self.ws.release_transient_gpu_texture();
         } else {
-            self.ws.upload_rgba(gpu, &comp);
+            self.ws.upload_rgba(gpu, &self.composited);
         }
-        self.composited = comp;
         self.sync_rig_with_current_surface(gpu);
         self.ws.window.request_redraw();
     }
@@ -3297,6 +3314,7 @@ enum MenuCommand {
     StopNarration,
     ToggleDiary,
     ToggleChalkboard,
+    ShowSentinelSecurity,
     ShowRoutinesHub,
     ShowOrganizerHub,
     ShowMcpHub,
@@ -5280,6 +5298,42 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_agent_security(&self) -> Value {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        crate::agent_secretary::security_status_json(20, None, lang)
+    }
+
+    fn on_agent_security_action(
+        &self,
+        req: crate::sstp_server::AgentSecurityActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let act = req.action.trim().to_ascii_lowercase();
+        let (val, open_board, script_opt) =
+            crate::sstp_server::execute_agent_security_action_offline(lang, req)?;
+        if open_board {
+            let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                open: true,
+                close: false,
+                toggle_board: false,
+                toggle_engineer: None,
+            });
+        }
+        if speak || act == "hub" {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6590,6 +6644,24 @@ impl AppRuntime {
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
     }
 
+    fn show_sentinel_security_hub_in_balloon(&mut self) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let lang = self.effective_ui_lang();
+        let script = crate::agent_secretary::build_security_policy_balloon_script(lang);
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn open_chalkboard_security_view(&mut self) {
+        let _ = crate::agent_secretary::set_security_view(true);
+        self.open_chalkboard_window();
+        self.redraw_chalkboard_window();
+    }
+
     fn apply_hw_advisor_preset_gui(&mut self) {
         let lang = self.effective_ui_lang();
         let hw = crate::hw_advisor::detect_hardware_profile();
@@ -7888,6 +7960,8 @@ impl AppRuntime {
                     "engineer" | "helmet" | "skin" | "안전모" | "엔지니어" | "ヘルメット"
                 ) {
                     self.execute_menu_command_inner(None, MenuCommand::ToggleEngineerMode);
+                } else if matches!(low.as_str(), "policy" | "audit" | "security" | "정책" | "보안" | "감사" | "ポリシー" | "監査") {
+                    self.show_sentinel_security_hub_in_balloon();
                 } else if matches!(low.as_str(), "history" | "hist" | "log" | "이력" | "履歴") {
                     let script =
                         crate::agent_secretary::build_mission_history_balloon_script(lang);
@@ -8139,6 +8213,45 @@ impl AppRuntime {
                     }
                 } else {
                     self.show_hw_advisor_in_balloon();
+                }
+            }
+            "policy" => {
+                let mut parts = parsed.args.split_whitespace();
+                let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+                let rest: String = parts.collect::<Vec<_>>().join(" ");
+                match sub.as_str() {
+                    "board" | "칠판" | "黒板" => {
+                        self.open_chalkboard_security_view();
+                    }
+                    "revoke" | "rm" | "remove" | "해제" | "解除" => {
+                        if !rest.trim().is_empty() {
+                            let _ = crate::agent_secretary::revoke_policy_rule(rest.trim());
+                            self.redraw_chalkboard_window();
+                        }
+                        self.show_sentinel_security_hub_in_balloon();
+                    }
+                    "clear" | "reset" | "전체해제" | "全解除" => {
+                        let _ = crate::agent_secretary::clear_always_allowed_policy(None);
+                        self.redraw_chalkboard_window();
+                        self.show_sentinel_security_hub_in_balloon();
+                    }
+                    "clear_audit" => {
+                        let _ = crate::agent_secretary::clear_audit_log();
+                        self.redraw_chalkboard_window();
+                        self.show_sentinel_security_hub_in_balloon();
+                    }
+                    "export" | "md" | "markdown" => {
+                        let md = crate::agent_secretary::export_security_audit_markdown(lang);
+                        if !self.smoke_mode {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(md);
+                            }
+                        }
+                        self.show_sentinel_security_hub_in_balloon();
+                    }
+                    _ => {
+                        self.show_sentinel_security_hub_in_balloon();
+                    }
                 }
             }
             _ => self.show_slash_palette_in_balloon(),
@@ -9228,6 +9341,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ToggleChalkboard,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_sentinel_security.to_string(),
+                cmd: MenuCommand::ShowSentinelSecurity,
+            });
+            rows.push(MenuRow {
                 label: ui_s.menu_routines.to_string(),
                 cmd: MenuCommand::ShowRoutinesHub,
             });
@@ -9730,6 +9847,11 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_chalkboard.trim(),
             MenuCommand::ToggleChalkboard,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_sentinel_security.trim(),
+            MenuCommand::ShowSentinelSecurity,
         );
         add_item(
             &view_sub,
@@ -10749,6 +10871,9 @@ impl AppRuntime {
                 }
                 self.rebuild_tray_menu();
             }
+            MenuCommand::ShowSentinelSecurity => {
+                self.show_sentinel_security_hub_in_balloon();
+            }
             MenuCommand::ShowRoutinesHub => {
                 self.show_routines_hub_in_balloon();
             }
@@ -11504,6 +11629,9 @@ impl AppRuntime {
                         act,
                         crate::agent_secretary::ChalkboardClickAction::Close
                             | crate::agent_secretary::ChalkboardClickAction::CopyMarkdown
+                            | crate::agent_secretary::ChalkboardClickAction::ToggleSecurityView
+                            | crate::agent_secretary::ChalkboardClickAction::ClearAllPolicies
+                            | crate::agent_secretary::ChalkboardClickAction::RevokePolicy(_)
                             | crate::agent_secretary::ChalkboardClickAction::HistoryPrev
                             | crate::agent_secretary::ChalkboardClickAction::HistoryNext
                             | crate::agent_secretary::ChalkboardClickAction::HistoryLive
@@ -12118,7 +12246,36 @@ impl AppRuntime {
                         } else if cid == "__agent_open_board__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
+                            let _ = crate::agent_secretary::set_security_view(false);
                             self.open_chalkboard_window();
+                        } else if cid == "__agent_open_security__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.open_chalkboard_security_view();
+                        } else if cid == "__agent_policy_hub__" || cid == "__slash_cmd_policy__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_sentinel_security_hub_in_balloon();
+                        } else if cid == "__agent_clear_policies__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let _ = crate::agent_secretary::clear_always_allowed_policy(None);
+                            self.redraw_chalkboard_window();
+                            self.show_sentinel_security_hub_in_balloon();
+                        } else if let Some(idx_str) = cid
+                            .strip_prefix("__agent_revoke_policy_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            if let Ok(idx) = idx_str.parse::<usize>() {
+                                let snap = crate::agent_secretary::current_agent_snapshot();
+                                if let Some(key) = snap.always_allowed.get(idx) {
+                                    let _ = crate::agent_secretary::revoke_policy_rule(key);
+                                    self.redraw_chalkboard_window();
+                                }
+                            }
+                            self.show_sentinel_security_hub_in_balloon();
                         } else if let Some(idx_str) = cid
                             .strip_prefix("__agent_hist_")
                             .and_then(|s| s.strip_suffix("__"))
@@ -12765,15 +12922,35 @@ impl AppRuntime {
                                 }
                                 crate::agent_secretary::ChalkboardClickAction::CopyMarkdown => {
                                     let snap = crate::agent_secretary::current_agent_snapshot();
-                                    let md = crate::agent_secretary::export_mission_markdown(
-                                        &snap, ui_lang,
-                                    );
+                                    let md = if snap.security_view {
+                                        crate::agent_secretary::export_security_audit_markdown_from_snapshot(
+                                            &snap, ui_lang,
+                                        )
+                                    } else {
+                                        crate::agent_secretary::export_mission_markdown(
+                                            &snap, ui_lang,
+                                        )
+                                    };
                                     if let Ok(mut cb) = arboard::Clipboard::new() {
                                         let _ = cb.set_text(md);
                                     }
                                     cw.md_copied_until =
                                         Some(Instant::now() + Duration::from_secs(2));
                                     copied_md = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::ToggleSecurityView => {
+                                    let _ = crate::agent_secretary::toggle_security_view();
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::ClearAllPolicies => {
+                                    let _ = crate::agent_secretary::clear_always_allowed_policy(None);
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::RevokePolicy(idx) => {
+                                    if let Some((key, _)) = cw.last_hit_map.revoke_policies.get(idx) {
+                                        let _ = crate::agent_secretary::revoke_policy_rule(key);
+                                        need_redraw = true;
+                                    }
                                 }
                                 crate::agent_secretary::ChalkboardClickAction::HistoryPrev => {
                                     let _ = crate::agent_secretary::step_mission_history(1);
@@ -13946,6 +14123,9 @@ impl AppRuntime {
                     viewing_history: false,
                     history_pos: 0,
                     history_total: 0,
+                    security_view: false,
+                    audit_total: 0,
+                    redacted_audit_count: 0,
                 };
                 let mut mcp_cb_bmp = RgbaBitmap::new_transparent(16, 16);
                 let _ = crate::agent_secretary::render_chalkboard_into(
@@ -13959,6 +14139,80 @@ impl AppRuntime {
                     false,
                 );
                 let _ = mcp_cb_bmp.save_png(&proof_dir.join("proof-mcp-approval-chalkboard-ko.png"));
+
+                // SPEC-AGT-06: In-memory Sentinel Policy & Audit Inspector Chalkboard + Zero-Scroll Balloon Hub proofs
+                let demo_sec_cb_snap = crate::agent_secretary::AgentBoardSnapshot {
+                    mission: demo_agent_snap.mission.clone(),
+                    engineer_mode_auto: true,
+                    recent_audit: vec![
+                        crate::agent_secretary::AuditEntry {
+                            timestamp: "2026-12-27 01:12".to_string(),
+                            mission_title: "클립보드 자동 분류·액션 추출".to_string(),
+                            action_key: "clipboard_triage_apply".to_string(),
+                            decision: "always_allowed".to_string(),
+                            detail: "token=[REDACTED] 안전 마스킹 후 다이어리 반영".to_string(),
+                        },
+                        crate::agent_secretary::AuditEntry {
+                            timestamp: "2026-12-27 01:10".to_string(),
+                            mission_title: "MCP 허브 호출: local-notes".to_string(),
+                            action_key: "mcp_hub_call".to_string(),
+                            decision: "approved".to_string(),
+                            detail: "127.0.0.1 화이트리스트 1클릭 승인 완료".to_string(),
+                        },
+                        crate::agent_secretary::AuditEntry {
+                            timestamp: "2026-12-27 01:08".to_string(),
+                            mission_title: "외부 키 유입 차단 점검".to_string(),
+                            action_key: "secret_guard".to_string(),
+                            decision: "blocked".to_string(),
+                            detail: "[REDACTED_SECRET] 비인가 자격증명 자동 차단".to_string(),
+                        },
+                        crate::agent_secretary::AuditEntry {
+                            timestamp: "2026-12-27 01:05".to_string(),
+                            mission_title: "아침 일정·메모·건강 종합 정리".to_string(),
+                            action_key: "diary_sync".to_string(),
+                            decision: "revoked".to_string(),
+                            detail: "상시허가 해제 → 사전 승인 모드 복귀".to_string(),
+                        },
+                    ],
+                    always_allowed: vec![
+                        "clipboard_triage_apply".to_string(),
+                        "mcp_hub_call".to_string(),
+                    ],
+                    history_count: 2,
+                    history_index: None,
+                    viewing_history: false,
+                    history_pos: 1,
+                    history_total: 2,
+                    security_view: true,
+                    audit_total: 4,
+                    redacted_audit_count: 2,
+                };
+                let mut sec_cb_bmp = RgbaBitmap::new_transparent(16, 16);
+                let _ = crate::agent_secretary::render_chalkboard_into(
+                    &mut sec_cb_bmp,
+                    &demo_sec_cb_snap,
+                    &mut self.text_renderer,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+                    2.0,
+                    crate::i18n::UiLang::Ko,
+                    false,
+                );
+                let _ = sec_cb_bmp.save_png(&proof_dir.join("proof-chalkboard-policy-ko.png"));
+
+                let sec_hub_script =
+                    crate::agent_secretary::build_security_policy_balloon_script_from_snapshot(
+                        &demo_sec_cb_snap,
+                        crate::i18n::UiLang::Ko,
+                    );
+                self.playback.enqueue(parse_dialogue(&sec_hub_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-sentinel-policy-hub-ko.png"));
+                }
 
                 if let Some(ref gpu) = self.gpu {
                     let mut m = self.manifest.lock().expect("manifest mutex poisoned");
@@ -14872,6 +15126,49 @@ impl AppRuntime {
                 .contains("clipboard_triage")
             {
                 return Err("MCP nanikaai://agent/missions 최신 미션 조회 실패".to_string());
+            }
+
+            // SPEC-AGT-06 Live HTTP /api/agent/security & MCP nanikaai_sentinel_security check
+            let sec_get: Value = client
+                .get(format!("http://127.0.0.1:{}/api/agent/security", srv.http_port))
+                .send()
+                .map_err(|e| format!("HTTP GET /api/agent/security 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("HTTP GET /api/agent/security JSON 오류: {e}"))?;
+            if sec_get["ok"] != true || sec_get.to_string().contains(&syn_secret) {
+                return Err(format!("GET /api/agent/security 응답 이상: {sec_get}"));
+            }
+            let sec_bad_status = client
+                .post(format!("http://127.0.0.1:{}/api/agent/security", srv.http_port))
+                .json(&json!({ "action": "revoke", "action_key": "" }))
+                .send()
+                .map_err(|e| format!("POST /api/agent/security bad req 실패: {e}"))?
+                .status();
+            if sec_bad_status != reqwest::StatusCode::BAD_REQUEST {
+                return Err(format!("POST /api/agent/security 빈 키 400 차단 실패: {sec_bad_status}"));
+            }
+            let mcp_sec: Value = client
+                .post(format!("http://127.0.0.1:{}/mcp", srv.http_port))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9902,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "nanikaai_sentinel_security",
+                        "arguments": { "action": "export_markdown", "lang": "ko" }
+                    }
+                }))
+                .send()
+                .map_err(|e| format!("MCP nanikaai_sentinel_security 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("MCP security JSON 오류: {e}"))?;
+            if mcp_sec["result"]["isError"] != false
+                || !mcp_sec["result"]["structuredContent"]["markdown"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("agent_policy.json")
+            {
+                return Err(format!("MCP nanikaai_sentinel_security 리포트 생성 실패: {mcp_sec}"));
             }
             let _ = crate::agent_secretary::cancel_active_mission(crate::i18n::UiLang::Ko);
             let _ = crate::agent_secretary::clear_always_allowed_policy(None);

@@ -70,6 +70,18 @@ impl RgbaBitmap {
         }
     }
 
+    /// Copies another bitmap's dimensions and pixels in-place, reusing existing heap capacity.
+    pub fn copy_from(&mut self, src: &RgbaBitmap) {
+        self.width = src.width;
+        self.height = src.height;
+        if self.data.len() == src.data.len() {
+            self.data.copy_from_slice(&src.data);
+        } else {
+            self.data.clear();
+            self.data.extend_from_slice(&src.data);
+        }
+    }
+
     pub fn from_solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> Self {
         let w = width.max(1);
         let h = height.max(1);
@@ -279,12 +291,9 @@ impl RgbaBitmap {
         }
     }
 
-    #[inline]
-    pub fn blend_pixel(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
-        if a == 0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return;
-        }
-        let didx = ((y as u32 * self.width + x as u32) * 4) as usize;
+    /// Fast-path alpha blend for caller-verified in-bounds pixel byte offset `didx` (4-byte aligned).
+    #[inline(always)]
+    pub fn blend_at_offset(&mut self, didx: usize, r: u8, g: u8, b: u8, a: u8) {
         if a == 255 {
             self.data[didx] = r;
             self.data[didx + 1] = g;
@@ -311,13 +320,23 @@ impl RgbaBitmap {
             self.data[didx + 2] = ((bx + (bx >> 8)) >> 8) as u8;
             return;
         }
-        let out_a = sa + (da * inv_sa + 127) / 255;
+        let out_a = sa + ((da * inv_sa + 128) >> 8);
         if out_a > 0 {
-            self.data[didx] = ((r as u32 * sa + (self.data[didx] as u32 * da * inv_sa + 127) / 255) / out_a).min(255) as u8;
-            self.data[didx + 1] = ((g as u32 * sa + (self.data[didx + 1] as u32 * da * inv_sa + 127) / 255) / out_a).min(255) as u8;
-            self.data[didx + 2] = ((b as u32 * sa + (self.data[didx + 2] as u32 * da * inv_sa + 127) / 255) / out_a).min(255) as u8;
+            let d_mul = (da * inv_sa + 127) / 255;
+            self.data[didx] = ((r as u32 * sa + self.data[didx] as u32 * d_mul) / out_a).min(255) as u8;
+            self.data[didx + 1] = ((g as u32 * sa + self.data[didx + 1] as u32 * d_mul) / out_a).min(255) as u8;
+            self.data[didx + 2] = ((b as u32 * sa + self.data[didx + 2] as u32 * d_mul) / out_a).min(255) as u8;
             self.data[didx + 3] = out_a.min(255) as u8;
         }
+    }
+
+    #[inline]
+    pub fn blend_pixel(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+        if a == 0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let didx = ((y as u32 * self.width + x as u32) * 4) as usize;
+        self.blend_at_offset(didx, r, g, b, a);
     }
 
     pub fn fill_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, r: u8, g: u8, b: u8, a: u8) {
@@ -442,8 +461,10 @@ impl RgbaBitmap {
         let corner_margin = r_clamped.max(margin);
         let flat_fill = top_rgba == bot_rgba;
         let flat_border = border_l_rgba == border_r_rgba;
+        let stride = (self.width as usize) * 4;
 
         for py in min_y..max_y {
+            let row_off = (py as usize) * stride;
             let cy = py as f32 + 0.5;
             let ty = ((cy - y0) * inv_h).clamp(0.0, 1.0);
             let fill_c = if flat_fill {
@@ -500,6 +521,7 @@ impl RgbaBitmap {
                     qx.max(qy) - r_clamped
                 };
                 let card_cov = (0.5 - sd).clamp(0.0, 1.0);
+                let didx = row_off + (px as usize) * 4;
 
                 if has_shadow && card_cov < 1.0 {
                     let sd_sh = if qx > 0.0 && qy_sh > 0.0 {
@@ -512,7 +534,7 @@ impl RgbaBitmap {
                         let sa = ((t * t * (shadow_rgba[3] as f32) * (1.0 - card_cov)).round())
                             .clamp(0.0, 255.0) as u8;
                         if sa > 0 {
-                            self.blend_pixel(px, py, shadow_rgba[0], shadow_rgba[1], shadow_rgba[2], sa);
+                            self.blend_at_offset(didx, shadow_rgba[0], shadow_rgba[1], shadow_rgba[2], sa);
                         }
                     }
                 }
@@ -523,7 +545,7 @@ impl RgbaBitmap {
                 }
                 let fa = ((fill_c[3] as f32) * card_cov).round().clamp(0.0, 255.0) as u8;
                 if fa > 0 {
-                    self.blend_pixel(px, py, fill_c[0], fill_c[1], fill_c[2], fa);
+                    self.blend_at_offset(didx, fill_c[0], fill_c[1], fill_c[2], fa);
                 }
 
                 let inner_sd = sd + bw;
@@ -532,7 +554,7 @@ impl RgbaBitmap {
                     let top_fade = (1.0 - ty * 1.45).clamp(0.0, 1.0);
                     let ha = ((inner_hi_alpha as f32) * rim * top_fade).round().clamp(0.0, 255.0) as u8;
                     if ha > 0 {
-                        self.blend_pixel(px, py, 255, 255, 255, ha);
+                        self.blend_at_offset(didx, 255, 255, 255, ha);
                     }
                 }
 
@@ -548,7 +570,7 @@ impl RgbaBitmap {
                         };
                         let ba = ((bc[3] as f32) * border_cov).round().clamp(0.0, 255.0) as u8;
                         if ba > 0 {
-                            self.blend_pixel(px, py, bc[0], bc[1], bc[2], ba);
+                            self.blend_at_offset(didx, bc[0], bc[1], bc[2], ba);
                         }
                     }
                 }
@@ -668,6 +690,7 @@ impl RgbaBitmap {
         let min_y = ((cy - max_r).floor() as i32).max(0);
         let max_y = ((cy + max_r).ceil() as i32).min(self.height as i32);
         let w_i32 = self.width as i32;
+        let stride = (self.width as usize) * 4;
         for py in min_y..max_y {
             let dy = (py as f32 + 0.5) - cy;
             let dy_sq = dy * dy;
@@ -677,6 +700,7 @@ impl RgbaBitmap {
             let dx_span = (max_r_sq - dy_sq).sqrt();
             let row_min_x = ((cx - dx_span).floor() as i32).max(0);
             let row_max_x = ((cx + dx_span).ceil() as i32).min(w_i32);
+            let row_off = (py as usize) * stride;
             for px in row_min_x..row_max_x {
                 let dx = (px as f32 + 0.5) - cx;
                 let d_sq = dx * dx + dy_sq;
@@ -695,7 +719,7 @@ impl RgbaBitmap {
                 };
                 let a = ((col[3] as f32) * cov).round().clamp(0.0, 255.0) as u8;
                 if a > 0 {
-                    self.blend_pixel(px, py, col[0], col[1], col[2], a);
+                    self.blend_at_offset(row_off + (px as usize) * 4, col[0], col[1], col[2], a);
                 }
             }
         }
