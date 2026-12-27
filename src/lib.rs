@@ -22,6 +22,7 @@ pub mod mcp_client;
 pub mod mcp_server;
 pub mod morning_briefing;
 pub mod narrator;
+pub mod prompt_templates;
 pub mod quick_capture;
 pub mod settings_panel;
 pub mod shell_parser;

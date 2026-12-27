@@ -337,6 +337,29 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         desc_en: "Manage Sentinel Always-Allow policies & secret-masked audit log",
         icon: "🛡",
     },
+    SlashCommandDef {
+        name: "prompt",
+        aliases: &[
+            "prompts",
+            "tpl",
+            "template",
+            "macro",
+            "프롬프트",
+            "템플릿",
+            "매크로",
+            "プロンプト",
+            "テンプレート",
+            "定型文",
+        ],
+        takes_args: true,
+        usage_ja: "/prompt [hub|list|run <id> [文]|copy <id> [文]|add <id> <題名> :: <本文>|del <id>]",
+        usage_ko: "/prompt [hub|list|run <id> [텍스트]|copy <id> [텍스트]|add <id> <제목> :: <본문>|del <id>]",
+        usage_en: "/prompt [hub|list|run <id> [text]|copy <id> [text]|add <id> <title> :: <body>|del <id>]",
+        desc_ja: "再利用プロンプトテンプレート＆クリップボード連携マクロハブ（MCP prompts対応）",
+        desc_ko: "재사용 프롬프트 템플릿 & 클립보드 매크로 허브 (MCP prompts 연동)",
+        desc_en: "Reusable prompt templates & clipboard macro hub (MCP prompts)",
+        icon: "✨",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

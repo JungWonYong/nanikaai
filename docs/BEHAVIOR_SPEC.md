@@ -1,7 +1,7 @@
 # 何か藍 (`NanikaAi`) — 現行動作仕様および自動検証基準 (`BEHAVIOR_SPEC`)
 
-- **Document Version**: `v1.38.0`
-- **Target Software**: `nanikaai` `v0.1.34+`
+- **Document Version**: `v1.39.0`
+- **Target Software**: `nanikaai` `v0.1.35+`
 - **Purpose**: テスト実行前の機密・個人情報・AI指示配置境界検査（Phase 0）、改修後の自動動作確認テスト（`cargo test` / `--smoke-test` / 静的監査）における合否基準、変更内容に応じた検証ティアおよび結果報告様式を定義する。
 
 ---
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 現行動作仕様および判定基準一覧（71 項目）
+## 2. 現行動作仕様および判定基準一覧（72 項目）
 
 | 仕様 ID | 領域 | 期待される現行動作（仕様） | 合格基準（パス条件） | 検証手段 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -94,6 +94,7 @@
 | `SPEC-UI-09` | ネイティブ設定パネル変更項目ハイライトバッジ＆タブ別部分初期化（`reset_tab`） | 4 タブ設定パネル（`src/settings_panel.rs`・`540x476` 維持）にて既定値（`AgentConfig::default()`）と異なる設定項目数をタブ上部のアンバー件数バッジおよび変更行左端のアクセントバーで可視化し、フッターに `[↺ このタブを戻す]`（`btn_reset_tab`）と `[↺ 既定値に戻す]`（`btn_reset_defaults`）を分離配置して他タブ設定を保持したまま現在タブのみ安全復元できること。`GET /api/settings` に `modified_counts`（`appearance`/`os`/`voice`/`ai`/`total`）を返し、`POST /api/settings` の `reset_tab`（`appearance`\|`os`\|`voice`\|`ai`\|`0..3`、不正値 `400` 遮断）と `ConfigStore::reset_tab_to_defaults` が一致動作すること | `compute_settings_diff_counts` の 4 タブ差分集計、`reset_tab_to_defaults` による単一タブ限定復元（他タブ不変）、`SettingsPanelModel` の `btn_reset_tab` ヒット判定＆アンバーハイライト描画（`> 50,000 px`）、`GET /api/settings` `modified_counts`・`POST /api/settings` `reset_tab`（正常 `200`・不正値 `400`）が全件 PASS すること | `behavior_spec` (`spec_ui_09_settings_panel_modified_highlights_and_per_tab_reset`) / unit tests |
 | `SPEC-AI-09` | ローカル AI ハードウェア自動適合診断＆承認モデル 1 クリック推奨ハブ（`src/hw_advisor.rs`） | 100% Safe Rust の完全オフラインモジュール（`OnceLock` キャッシュ・外部通信ゼロ）で PC の RAM・論理 CPU コア・OS/アーキテクチャを診断し、承認済みローカルモデルカタログ（8 種・全件 `assert_allowed_model` 適合・禁止モデル排除）の推定メモリ占有・適合ティア（最適/快適/注意/超過）・役割別推奨プリセットを算出すること。設定パネル Tab 3 にリアルタイム適合要約と `[🔍 PCスペック適合診断・推奨モデルハブ]`（`btn_hw_advisor`）、吹き出し 1 クリック推奨ハブ、`/models` スラッシュコマンド（19 種目）、HTTP `GET/POST /api/models/advisor`（禁止/不正モデル `400` 遮断・`api_key` 保持）、および MCP `nanikaai_model_advisor`（26 ツール目）・`nanikaai://models/advisor`（18 リソース目）を提供すること | カタログ全件 `assert_allowed_model` 通過、8GB/16GB/48GB 別の適合ティア・役割別プリセット算出、禁止モデル（`qwen`/`deepseek` 等）の `400` 遮断、設定パネル Tab 3 `btn_hw_advisor` ヒット判定、`/models` 解析＆`Tab` 補完、HTTP `/api/models/advisor` および MCP 26 ツール・18 リソース全件が PASS すること | `behavior_spec` (`spec_ai_09_hardware_fit_model_advisor_ui_slash_api_and_mcp`) / unit tests |
 | `SPEC-AGT-06` | Sentinel 常時許可ポリシー 1 クリック管理＆シークレット保護監査ログビューア（`src/agent_secretary.rs`） | 100% Safe Rust で作業黒板ヘッダーに有効常時許可件数バッジ（`[🛡 N]` / `[← 作業]`）とインラインセキュリティインスペクターを統合し、`agent_policy.json` の常時許可ルールを行別 `[✕ 解除]`・`[🧹 全解除]` で即時撤回、および `agent_audit.json` のシークレットマスク済み監査ログ（`[REDACTED]` 強調・決定フィルタ・Markdown レポートコピー）を最小幅 `520px` でも非重畳で閲覧できること。無スクロール吹き出しハブ（`__agent_policy_hub__`）、`/policy` スラッシュコマンド（20 種目・`/do policy` 互換）、右クリック/トレイメニュー、HTTP `GET/POST /api/agent/security`（不正アクション/空キー `400` 遮断）、および MCP `nanikaai_sentinel_security`（27 ツール目）・`nanikaai://agent/security`（19 リソース目）を提供すること | 単体撤回・全解除・シークレット非露出（`[REDACTED]` 保護）、最小幅 `520px` 非重畳ヒット判定、無スクロール吹き出し（`\q` 間改行ゼロ）、`/policy` 解析＆`Tab` 補完、HTTP `GET/POST /api/agent/security`（正常 `200`・不正 `400`）および MCP 27 ツール・19 リソース全件が PASS すること | `behavior_spec` (`spec_agt_06_sentinel_security_policy_and_audit_inspector_api_mcp`) / unit tests |
+| `SPEC-AI-10` | 再利用プロンプトテンプレート＆ローカルワークフローマクロハブ＋MCP ネイティブ `prompts/list`・`prompts/get`（`src/prompt_templates.rs`） | 100% Safe Rust の完全オフラインモジュールで 6 種の内蔵プリセット（`summarize`・`translate`・`code_review`・`commit_msg`・`polish_email`・`meeting_actions`）と最大 64 件のユーザーカスタムテンプレート（`~/.nanikaai/prompt_templates.json` 原子的保存）を管理し、`{{input}}`（空時クリップボード自動フォールバック）・`{{clipboard}}`・`{{lang}}` 変数展開とプレビューのシークレット自動マスク（`[REDACTED]`）、内蔵 ID 上書き・削除の厳格 `400` 拒否、無スクロール 2 ページ吹き出しハブ（`__prompt_hub__`）、21 種目 `/prompt` スラッシュコマンド（`Tab` 自動補完）、右クリック/トレイメニュー、HTTP `GET/POST /api/prompts`、および MCP `initialize` `capabilities.prompts` 宣言・ネイティブ `prompts/list`・`prompts/get`・28 ツール目 `nanikaai_prompt_templates`・20 リソース目 `nanikaai://prompts` を提供すること | 内蔵 6 種＋カスタム CRUD 原子永続化・内蔵保護 `400` 拒否・クリップボードフォールバック＆シークレット `[REDACTED]` マスク、無スクロール吹き出し（`\q` 間改行ゼロ・`U+2715` ゼロ）、`/prompt` 解析＆`Tab` 補完、HTTP `GET/POST /api/prompts`（正常 `200`・不正 `400`）および MCP `prompts/list`・`prompts/get`・28 ツール・20 リソース全件が PASS すること | `behavior_spec` (`spec_ai_10_reusable_prompt_templates_and_mcp_prompts_protocol`) / unit tests |
 
 ---
 

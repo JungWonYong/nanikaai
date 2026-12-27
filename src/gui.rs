@@ -413,9 +413,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let dims_u = textureDimensions(u_tex, 0);
     let dims = vec2<f32>(dims_u);
-    let scale_uv = dims / vec2<f32>(cw, ch);
-    let sx = sx_c * scale_uv.x;
-    let sy = sy_c * scale_uv.y;
+    var sx: f32;
+    var sy: f32;
+    if (u_part.flags_alpha.z >= 0.0) {
+        sx = sx_c - u_part.flags_alpha.z;
+        sy = sy_c - u_part.flags_alpha.w;
+    } else {
+        let scale_uv = dims / vec2<f32>(cw, ch);
+        sx = sx_c * scale_uv.x;
+        sy = sy_c * scale_uv.y;
+    }
     if (sx < 0.0 || sx >= dims.x || sy < 0.0 || sy >= dims.y) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
@@ -1014,16 +1021,9 @@ impl WindowSurface {
             self.part_layers.clear();
             for part in &mut rig.parts {
                 let part_visible = part.uniform.meta[0] >= 0.5;
-                // Defer full-resolution GPU texture allocation for initially hidden accessory/mode parts
-                // (e.g. Engineer hard hat, Pomodoro watch, alternate expression layers) until first shown.
-                let (bw, bh) = if part_visible {
-                    (
-                        part.current_bitmap.width.max(1),
-                        part.current_bitmap.height.max(1),
-                    )
-                } else {
-                    (1, 1)
-                };
+                // Allocate 1x1 placeholder GPU textures first; exact tight-ROI cropped textures
+                // are created on-demand during the visible `dirty_gpu` upload pass below (~90% less VRAM).
+                let (bw, bh) = (1u32, 1u32);
                 let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("part-layer-tex"),
                     size: wgpu::Extent3d {
@@ -1083,6 +1083,9 @@ impl WindowSurface {
                         continue;
                     }
                 }
+                // Losslessly crop 1:1 static part textures to exact non-zero alpha ROI (+1px border).
+                part.crop_static_to_opaque_roi(rig.canvas_size[0], rig.canvas_size[1]);
+                part.sync_crop_uniform();
                 let bw = part.current_bitmap.width.max(1);
                 let bh = part.current_bitmap.height.max(1);
                 if gpu_layer.tex_size != (bw, bh) {
@@ -1731,17 +1734,26 @@ struct CharacterWindowState {
 impl CharacterWindowState {
     fn sync_rig_with_current_surface(&mut self, gpu: &GpuContext) {
         if let Some(ref mut rig) = self.rig_parts {
-            let mut keys: Vec<i32> = self.overlays.keys().copied().collect();
-            keys.sort_unstable();
-            let combined = self
-                .bind_overlays
-                .iter()
-                .map(|(ox, oy, bmp)| (*ox, *oy, false, bmp))
-                .chain(
-                    keys.iter()
-                        .filter_map(|k| self.overlays.get(k).map(|(ox, oy, rep, ov)| (*ox, *oy, *rep, ov))),
+            if self.overlays.is_empty() && self.bind_overlays.is_empty() {
+                let _ = rig.sync_from_surface_state(
+                    self.surface_id,
+                    std::iter::empty(),
+                    &self.composited,
                 );
-            let _ = rig.sync_from_surface_state(self.surface_id, combined, &self.composited);
+            } else {
+                let mut keys: Vec<i32> = self.overlays.keys().copied().collect();
+                keys.sort_unstable();
+                let combined = self
+                    .bind_overlays
+                    .iter()
+                    .map(|(ox, oy, bmp)| (*ox, *oy, false, bmp))
+                    .chain(keys.iter().filter_map(|k| {
+                        self.overlays
+                            .get(k)
+                            .map(|(ox, oy, rep, ov)| (*ox, *oy, *rep, ov))
+                    }));
+                let _ = rig.sync_from_surface_state(self.surface_id, combined, &self.composited);
+            }
             self.ws.sync_part_rig(gpu, Some(rig));
         } else {
             self.ws.sync_part_rig(gpu, None);
@@ -3315,6 +3327,7 @@ enum MenuCommand {
     ToggleDiary,
     ToggleChalkboard,
     ShowSentinelSecurity,
+    ShowPromptHub,
     ShowRoutinesHub,
     ShowOrganizerHub,
     ShowMcpHub,
@@ -5334,6 +5347,60 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_prompts(&self) -> Value {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        crate::prompt_templates::catalog_status_json(&self.config_store.config_dir, lang)
+    }
+
+    fn on_prompt_action(
+        &self,
+        req: crate::sstp_server::PromptActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let act = req.action.trim().to_ascii_lowercase();
+        let (val, script_opt) = crate::sstp_server::execute_prompt_action_with_dir(
+            &self.config_store.config_dir,
+            lang,
+            req,
+            true,
+        )?;
+        if speak || act == "hub" {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        Ok(val)
+    }
+
+    fn mcp_prompts_list(&self) -> Vec<Value> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        crate::prompt_templates::mcp_prompts_list_json(&self.config_store.config_dir, lang)
+    }
+
+    fn mcp_prompts_get(
+        &self,
+        name: &str,
+        arguments: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        crate::prompt_templates::mcp_prompts_get_json(
+            &self.config_store.config_dir,
+            name,
+            arguments,
+            lang,
+            true,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6654,6 +6721,128 @@ impl AppRuntime {
         let _ = self
             .proxy
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn show_prompt_hub_in_balloon(&mut self, page: usize) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let lang = self.effective_ui_lang();
+        let script = crate::prompt_templates::build_prompt_hub_script(
+            &self.config_store.config_dir,
+            page,
+            lang,
+        );
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn run_prompt_template_gui(
+        &mut self,
+        id: &str,
+        inline_input: Option<&str>,
+        copy_only: bool,
+    ) {
+        let lang = self.effective_ui_lang();
+        let raw_inline = inline_input.unwrap_or("").trim();
+        let clip_text = if raw_inline.is_empty() && !self.smoke_mode {
+            arboard::Clipboard::new()
+                .and_then(|mut c| c.get_text())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        // AI へ送信する場合はクリップボード機密検査を実施
+        let safe_clip = if !copy_only && raw_inline.is_empty() && !clip_text.trim().is_empty() {
+            match crate::accessory_utils::sanitize_clipboard_for_ai(&clip_text) {
+                Ok(wrapped) => Some(wrapped),
+                Err(err_key) => {
+                    let msg = match (err_key.as_str(), lang) {
+                        ("empty", crate::i18n::UiLang::Ko) => {
+                            "\\0\\s[4]클립보드가 비어 있어요. 텍스트를 복사하거나 `/prompt run <id> 내용`으로 실행해 주세요!\\e"
+                        }
+                        ("empty", crate::i18n::UiLang::En) => {
+                            "\\0\\s[4]Clipboard is empty. Copy text or use `/prompt run <id> <text>`!\\e"
+                        }
+                        ("empty", _) => {
+                            "\\0\\s[4]クリップボードが空だよ。コピーするか `/prompt run <id> 内容` で試してね！\\e"
+                        }
+                        (_, crate::i18n::UiLang::Ko) => {
+                            "\\0\\s[3]클립보드에 API 키·비밀 키로 보이는 내용이 감지되어 AI 전송을 차단했어요!\\e"
+                        }
+                        (_, crate::i18n::UiLang::En) => {
+                            "\\0\\s[3]Blocked clipboard AI send: potential secret or private key detected.\\e"
+                        }
+                        _ => {
+                            "\\0\\s[3]クリップボードにAPIキー・秘密鍵らしき内容を検知したためAI送信をブロックしたよ！\\e"
+                        }
+                    };
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(msg)));
+                    return;
+                }
+            }
+        } else if !clip_text.trim().is_empty() {
+            Some(clip_text)
+        } else {
+            None
+        };
+
+        let input_arg = if raw_inline.is_empty() {
+            None
+        } else {
+            Some(raw_inline)
+        };
+        match crate::prompt_templates::render_prompt_by_id(
+            &self.config_store.config_dir,
+            id,
+            input_arg,
+            safe_clip.as_deref(),
+            lang,
+            None,
+            true,
+            !self.smoke_mode,
+        ) {
+            Ok(rendered) => {
+                if copy_only || self.smoke_mode {
+                    if !self.smoke_mode {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(rendered.prompt_text.clone());
+                        }
+                    }
+                    let title = crate::morning_briefing::escape_sakura_plain(&rendered.title);
+                    let preview =
+                        crate::morning_briefing::escape_sakura_plain(&rendered.redacted_preview);
+                    let msg = match lang {
+                        crate::i18n::UiLang::Ko => format!(
+                            "\\_q\\0\\s[5]📋 템플릿 복사 완료: {title}\\n{preview}\\_q\\e"
+                        ),
+                        crate::i18n::UiLang::Ja => format!(
+                            "\\_q\\0\\s[5]📋 テンプレートをコピーしたよ: {title}\\n{preview}\\_q\\e"
+                        ),
+                        crate::i18n::UiLang::En => format!(
+                            "\\_q\\0\\s[5]📋 Copied prompt: {title}\\n{preview}\\_q\\e"
+                        ),
+                    };
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+                } else {
+                    self.spawn_user_chat(rendered.prompt_text);
+                }
+            }
+            Err(e) => {
+                let safe_e = crate::morning_briefing::escape_sakura_plain(&e);
+                let msg = format!("\\_q\\0\\s[4]✨ {safe_e}\\_q\\e");
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+            }
+        }
     }
 
     fn open_chalkboard_security_view(&mut self) {
@@ -8254,6 +8443,74 @@ impl AppRuntime {
                     }
                 }
             }
+            "prompt" => {
+                let trimmed = parsed.args.trim();
+                let mut parts = trimmed.split_whitespace();
+                let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+                match sub.as_str() {
+                    "run" | "copy" | "실행" | "복사" | "実行" => {
+                        let copy_only = sub == "copy" || sub == "복사";
+                        if let Some(tid) = parts.next() {
+                            let rest: String = parts.collect::<Vec<_>>().join(" ");
+                            let inline = if rest.is_empty() {
+                                None
+                            } else {
+                                Some(rest.as_str())
+                            };
+                            self.run_prompt_template_gui(tid, inline, copy_only);
+                        } else {
+                            self.show_prompt_hub_in_balloon(0);
+                        }
+                    }
+                    "add" | "upsert" | "save" | "추가" | "追加" => {
+                        let after_sub = trimmed
+                            .split_once(char::is_whitespace)
+                            .map(|(_, r)| r.trim())
+                            .unwrap_or("");
+                        let (head, body) = after_sub
+                            .split_once("::")
+                            .map(|(h, b)| (h.trim(), b.trim()))
+                            .unwrap_or((after_sub, ""));
+                        let mut h_parts = head.split_whitespace();
+                        let tid = h_parts.next().unwrap_or("");
+                        let title_str: String = h_parts.collect::<Vec<_>>().join(" ");
+                        match crate::prompt_templates::upsert_custom_template(
+                            &self.config_store.config_dir,
+                            tid,
+                            &title_str,
+                            None,
+                            None,
+                            body,
+                            !self.smoke_mode,
+                        ) {
+                            Ok(_) => self.show_prompt_hub_in_balloon(0),
+                            Err(e) => {
+                                let safe_e = crate::morning_briefing::escape_sakura_plain(&e);
+                                let msg = format!("\\_q\\0\\s[4]✨ {safe_e}\\_q\\e");
+                                let _ = self.proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                                    parse_dialogue(&msg),
+                                ));
+                            }
+                        }
+                    }
+                    "del" | "delete" | "rm" | "remove" | "삭제" | "削除" => {
+                        if let Some(tid) = parts.next() {
+                            let _ = crate::prompt_templates::delete_custom_template(
+                                &self.config_store.config_dir,
+                                tid,
+                                !self.smoke_mode,
+                            );
+                        }
+                        self.show_prompt_hub_in_balloon(0);
+                    }
+                    "more" | "2" => {
+                        self.show_prompt_hub_in_balloon(1);
+                    }
+                    _ => {
+                        self.show_prompt_hub_in_balloon(0);
+                    }
+                }
+            }
             _ => self.show_slash_palette_in_balloon(),
         }
         true
@@ -9345,6 +9602,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowSentinelSecurity,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_prompt_hub.to_string(),
+                cmd: MenuCommand::ShowPromptHub,
+            });
+            rows.push(MenuRow {
                 label: ui_s.menu_routines.to_string(),
                 cmd: MenuCommand::ShowRoutinesHub,
             });
@@ -9852,6 +10113,11 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_sentinel_security.trim(),
             MenuCommand::ShowSentinelSecurity,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_prompt_hub.trim(),
+            MenuCommand::ShowPromptHub,
         );
         add_item(
             &view_sub,
@@ -10873,6 +11139,9 @@ impl AppRuntime {
             }
             MenuCommand::ShowSentinelSecurity => {
                 self.show_sentinel_security_hub_in_balloon();
+            }
+            MenuCommand::ShowPromptHub => {
+                self.show_prompt_hub_in_balloon(0);
             }
             MenuCommand::ShowRoutinesHub => {
                 self.show_routines_hub_in_balloon();
@@ -12256,6 +12525,30 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.show_sentinel_security_hub_in_balloon();
+                        } else if cid == "__prompt_hub__" || cid == "__slash_cmd_prompt__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_prompt_hub_in_balloon(0);
+                        } else if cid == "__prompt_more__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_prompt_hub_in_balloon(1);
+                        } else if let Some(tid) = cid
+                            .strip_prefix("__prompt_run_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            let tid_owned = tid.to_string();
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.run_prompt_template_gui(&tid_owned, None, false);
+                        } else if let Some(tid) = cid
+                            .strip_prefix("__prompt_copy_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            let tid_owned = tid.to_string();
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.run_prompt_template_gui(&tid_owned, None, true);
                         } else if cid == "__agent_clear_policies__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -14214,6 +14507,60 @@ impl AppRuntime {
                         .save_png(&proof_dir.join("proof-sentinel-policy-hub-ko.png"));
                 }
 
+                // SPEC-AI-10: In-memory Reusable Prompt Templates & MCP Prompts Hub proofs (page 0 & page 1)
+                let mut demo_prompt_tpls = crate::prompt_templates::builtin_prompt_templates();
+                demo_prompt_tpls.push(crate::prompt_templates::PromptTemplate {
+                    id: "daily_standup".to_string(),
+                    title_ja: "朝会サマリー".to_string(),
+                    title_ko: "데일리 스탠드업 요약".to_string(),
+                    title_en: "Daily Standup".to_string(),
+                    description_ja: "昨日の成果・今日の予定を整理".to_string(),
+                    description_ko: "어제 성과·오늘 계획을 간결 정리".to_string(),
+                    description_en: "Format standup notes".to_string(),
+                    category: "meeting".to_string(),
+                    icon: "✨".to_string(),
+                    body: "Summarize standup in {{lang}}:\n{{input}}".to_string(),
+                    builtin: false,
+                    use_count: 5,
+                    updated_at: "2026-12-28".to_string(),
+                });
+                let demo_prompt_snap = crate::prompt_templates::PromptCatalogSnapshot {
+                    builtin_count: 6,
+                    custom_count: 1,
+                    total_count: demo_prompt_tpls.len(),
+                    total_runs: 14,
+                    storage_file: crate::prompt_templates::PROMPT_TEMPLATES_FILENAME.to_string(),
+                    templates: demo_prompt_tpls,
+                };
+                let prompt_hub_p0 =
+                    crate::prompt_templates::build_prompt_hub_script_from_snapshot(
+                        &demo_prompt_snap,
+                        0,
+                        crate::i18n::UiLang::Ko,
+                    );
+                self.playback.enqueue(parse_dialogue(&prompt_hub_p0));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-prompt-hub-ko.png"));
+                }
+                let prompt_hub_p1 =
+                    crate::prompt_templates::build_prompt_hub_script_from_snapshot(
+                        &demo_prompt_snap,
+                        1,
+                        crate::i18n::UiLang::Ko,
+                    );
+                self.playback.enqueue(parse_dialogue(&prompt_hub_p1));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-prompt-hub-more-ko.png"));
+                }
+
                 if let Some(ref gpu) = self.gpu {
                     let mut m = self.manifest.lock().expect("manifest mutex poisoned");
                     if let Some(ref mut s) = self.sakura {
@@ -15172,6 +15519,93 @@ impl AppRuntime {
             }
             let _ = crate::agent_secretary::cancel_active_mission(crate::i18n::UiLang::Ko);
             let _ = crate::agent_secretary::clear_always_allowed_policy(None);
+
+            // SPEC-AI-10 Live HTTP /api/prompts & MCP prompts/list + prompts/get + nanikaai_prompt_templates check
+            let pr_get: Value = client
+                .get(format!("http://127.0.0.1:{}/api/prompts", srv.http_port))
+                .send()
+                .map_err(|e| format!("HTTP GET /api/prompts 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("HTTP GET /api/prompts JSON 오류: {e}"))?;
+            if pr_get["ok"] != true
+                || pr_get["builtin_count"].as_u64().unwrap_or(0) < 6
+                || pr_get["mcp_prompts_supported"] != true
+            {
+                return Err(format!("GET /api/prompts 응답 이상: {pr_get}"));
+            }
+            let pr_render: Value = client
+                .post(format!("http://127.0.0.1:{}/api/prompts", srv.http_port))
+                .json(&json!({
+                    "action": "render",
+                    "id": "summarize",
+                    "input": "NanikaAi SPEC-AI-10 smoke test",
+                    "lang": "ko"
+                }))
+                .send()
+                .map_err(|e| format!("POST /api/prompts render 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("POST /api/prompts render JSON 오류: {e}"))?;
+            if pr_render["ok"] != true
+                || !pr_render["rendered_prompt"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("NanikaAi SPEC-AI-10 smoke test")
+            {
+                return Err(format!("POST /api/prompts render 이상: {pr_render}"));
+            }
+            let pr_bad_status = client
+                .post(format!("http://127.0.0.1:{}/api/prompts", srv.http_port))
+                .json(&json!({ "action": "delete", "id": "summarize" }))
+                .send()
+                .map_err(|e| format!("POST /api/prompts builtin delete 실패: {e}"))?
+                .status();
+            if pr_bad_status != reqwest::StatusCode::BAD_REQUEST {
+                return Err(format!(
+                    "POST /api/prompts 기본 프리셋 삭제 400 차단 실패: {pr_bad_status}"
+                ));
+            }
+            let mcp_pr_list: Value = client
+                .post(format!("http://127.0.0.1:{}/mcp", srv.http_port))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9903,
+                    "method": "prompts/list",
+                    "params": {}
+                }))
+                .send()
+                .map_err(|e| format!("MCP prompts/list 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("MCP prompts/list JSON 오류: {e}"))?;
+            if mcp_pr_list["result"]["prompts"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0)
+                < 6
+            {
+                return Err(format!("MCP prompts/list 응답 이상: {mcp_pr_list}"));
+            }
+            let mcp_pr_get: Value = client
+                .post(format!("http://127.0.0.1:{}/mcp", srv.http_port))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9904,
+                    "method": "prompts/get",
+                    "params": {
+                        "name": "translate",
+                        "arguments": { "input": "Hello NanikaAi" }
+                    }
+                }))
+                .send()
+                .map_err(|e| format!("MCP prompts/get 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("MCP prompts/get JSON 오류: {e}"))?;
+            if !mcp_pr_get["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Hello NanikaAi")
+            {
+                return Err(format!("MCP prompts/get 응답 이상: {mcp_pr_get}"));
+            }
 
             // TCP SSTP/1.4 test
             use std::io::{Read, Write};

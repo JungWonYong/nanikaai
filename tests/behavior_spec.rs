@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 27);
-    assert_eq!(disc["resource_count"], 19);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 28);
+    assert_eq!(disc["resource_count"], 20);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 19);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 20);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 20);
+    assert_eq!(SLASH_COMMANDS.len(), 21);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 20);
+    assert_eq!(cat["count"], 21);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -9664,6 +9664,285 @@ fn spec_agt_06_sentinel_security_policy_and_audit_inspector_api_mcp() {
 
     let _ = set_security_view(false);
     let _ = clear_audit_log();
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn spec_ai_10_reusable_prompt_templates_and_mcp_prompts_protocol() {
+    use nanikaai::i18n::UiLang;
+    use nanikaai::prompt_templates::{
+        build_prompt_hub_script, builtin_prompt_templates, catalog_status_json,
+        delete_custom_template, list_catalog, mcp_prompts_get_json, mcp_prompts_list_json,
+        render_prompt_by_id, upsert_custom_template,
+    };
+    use nanikaai::slash_commands::{autocomplete_slash_input, parse_slash_command};
+    use nanikaai::sstp_server::{
+        execute_prompt_action_with_dir, start_dual_server, PromptActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    // 1. Built-in 6 presets & slash command /prompt + Tab autocomplete
+    let builtins = builtin_prompt_templates();
+    assert_eq!(builtins.len(), 6);
+    assert_eq!(autocomplete_slash_input("/pro"), Some("/prompt ".to_string()));
+    let parsed = parse_slash_command("/프롬프트 run summarize 핵심 요약 테스트").unwrap();
+    assert!(parsed.known && parsed.command == "prompt");
+
+    // 2. Temp dir CRUD, atomic persistence, built-in protection, clipboard fallback & secret redaction
+    let tmp_dir = std::env::temp_dir().join(format!("nanikaai_spec_ai_10_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    assert!(upsert_custom_template(&tmp_dir, "summarize", "Bad", None, None, "body", true).is_err());
+    assert!(delete_custom_template(&tmp_dir, "translate", true).is_err());
+
+    let saved = upsert_custom_template(
+        &tmp_dir,
+        "weekly_sync",
+        "주간 싱크 정리",
+        Some("주간 성과와 리스크 요약"),
+        Some("meeting"),
+        "Summarize weekly highlights in {{lang}}:\n{{input}}",
+        true,
+    )
+    .expect("upsert custom template");
+    assert_eq!(saved.id, "weekly_sync");
+    assert_eq!(list_catalog(&tmp_dir).total_count, 7);
+
+    let syn_tok = ["ghp", "_abcdef1234567890abcdef1234567890abcd"].concat();
+    let rendered = render_prompt_by_id(
+        &tmp_dir,
+        "weekly_sync",
+        None,
+        Some(&format!("Deployed v0.1.35 with {syn_tok}")),
+        UiLang::Ko,
+        None,
+        true,
+        true,
+    )
+    .expect("render with clipboard fallback");
+    assert!(rendered.used_clipboard);
+    assert_eq!(rendered.use_count, 1);
+    assert!(rendered.prompt_text.contains("한국어"));
+    assert!(!rendered.redacted_preview.contains(&syn_tok));
+    assert!(rendered.redacted_preview.contains("[REDACTED]"));
+
+    // 3. Zero-scroll compact balloon hub check (no newline between \q choices, no U+2715)
+    for page in [0usize, 1usize] {
+        let hub = build_prompt_hub_script(&tmp_dir, page, UiLang::Ko);
+        assert!(hub.contains("\\q["));
+        assert!(!hub.contains("]\\n\\q["));
+        assert!(!hub.contains('\u{2715}'));
+    }
+
+    // 4. Live HTTP GET/POST /api/prompts + /api/commands (/prompt) + MCP prompts/list & prompts/get & tool & resource
+    struct PromptMockBackend {
+        dir: PathBuf,
+    }
+    impl ServerBackend for PromptMockBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({})
+        }
+        fn get_providers(&self) -> Value {
+            json!({})
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_settings(&self) -> Value {
+            json!({"ok": true})
+        }
+        fn on_update_settings(
+            &self,
+            _req: nanikaai::sstp_server::SettingsPatchReq,
+        ) -> Result<Value, String> {
+            Ok(json!({"ok": true}))
+        }
+        fn get_prompts(&self) -> Value {
+            catalog_status_json(&self.dir, UiLang::Ko)
+        }
+        fn on_prompt_action(&self, req: PromptActionReq) -> Result<Value, String> {
+            execute_prompt_action_with_dir(&self.dir, UiLang::Ko, req, true).map(|(v, _)| v)
+        }
+        fn mcp_prompts_list(&self) -> Vec<Value> {
+            mcp_prompts_list_json(&self.dir, UiLang::Ko)
+        }
+        fn mcp_prompts_get(
+            &self,
+            name: &str,
+            arguments: &BTreeMap<String, String>,
+        ) -> Result<Value, String> {
+            mcp_prompts_get_json(&self.dir, name, arguments, UiLang::Ko, false)
+        }
+    }
+
+    let backend = Arc::new(PromptMockBackend {
+        dir: tmp_dir.clone(),
+    });
+    let mut handle = start_dual_server(backend, 0, 0).expect("start dual server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::new();
+
+    // GET /api/prompts
+    let got: Value = client
+        .get(format!("{base}/api/prompts"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(got["ok"], true);
+    assert_eq!(got["builtin_count"], 6);
+    assert_eq!(got["custom_count"], 1);
+    assert_eq!(got["mcp_prompts_supported"], true);
+
+    // POST /api/prompts bad action & built-in delete -> 400
+    assert_eq!(
+        client
+            .post(format!("{base}/api/prompts"))
+            .json(&json!({ "action": "bogus" }))
+            .send()
+            .unwrap()
+            .status()
+            .as_u16(),
+        400
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/prompts"))
+            .json(&json!({ "action": "delete", "id": "summarize" }))
+            .send()
+            .unwrap()
+            .status()
+            .as_u16(),
+        400
+    );
+
+    // MCP initialize advertises capabilities.prompts
+    let mcp_init: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(mcp_init["result"]["capabilities"]["prompts"].is_object());
+
+    // MCP prompts/list & prompts/get
+    let mcp_plist: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 201, "method": "prompts/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let prompts_arr = mcp_plist["result"]["prompts"].as_array().unwrap();
+    assert_eq!(prompts_arr.len(), 7);
+    assert!(prompts_arr.iter().any(|p| p["name"] == "weekly_sync"));
+
+    let mcp_pget: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "prompts/get",
+            "params": {
+                "name": "weekly_sync",
+                "arguments": { "input": "Shipped v0.1.35" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(mcp_pget["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Shipped v0.1.35"));
+
+    // MCP tools/list >= 28 & resources/list >= 20 + nanikaai_prompt_templates & nanikaai://prompts
+    let mcp_tools: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 203, "method": "tools/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let tools_arr = mcp_tools["result"]["tools"].as_array().unwrap();
+    assert!(tools_arr.len() >= 28);
+    assert!(tools_arr.iter().any(|t| t["name"] == "nanikaai_prompt_templates"));
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 204,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://prompts" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_res["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(res_txt.contains("weekly_sync"));
+
+    // Slash /prompt run via POST /api/commands
+    let cmd_res: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/prompt run summarize Release summary", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(cmd_res["ok"], true);
+    assert_eq!(cmd_res["command"], "prompt");
+    assert!(cmd_res["result"]["rendered_prompt"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Release summary"));
+
+    // Delete custom via POST /api/prompts
+    let del_res: Value = client
+        .post(format!("{base}/api/prompts"))
+        .json(&json!({ "action": "delete", "id": "weekly_sync" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(del_res["ok"], true);
+    assert_eq!(del_res["deleted"], true);
+    assert_eq!(del_res["custom_count"], 0);
+
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_dir);
 }

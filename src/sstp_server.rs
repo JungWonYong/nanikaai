@@ -318,6 +318,186 @@ pub trait ServerBackend: Send + Sync + 'static {
         execute_agent_security_action_offline(crate::i18n::UiLang::En, req)
             .map(|(val, _, _)| val)
     }
+    fn get_prompts(&self) -> Value {
+        let dir = crate::config_store::default_user_data_dir();
+        crate::prompt_templates::catalog_status_json(&dir, crate::i18n::UiLang::En)
+    }
+    fn on_prompt_action(&self, req: PromptActionReq) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        execute_prompt_action_with_dir(&dir, crate::i18n::UiLang::En, req, true)
+            .map(|(val, _)| val)
+    }
+    fn mcp_prompts_list(&self) -> Vec<Value> {
+        let dir = crate::config_store::default_user_data_dir();
+        crate::prompt_templates::mcp_prompts_list_json(&dir, crate::i18n::UiLang::En)
+    }
+    fn mcp_prompts_get(
+        &self,
+        name: &str,
+        arguments: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        crate::prompt_templates::mcp_prompts_get_json(
+            &dir,
+            name,
+            arguments,
+            crate::i18n::UiLang::En,
+            true,
+        )
+    }
+}
+
+pub fn execute_prompt_action_with_dir(
+    config_dir: &std::path::Path,
+    default_lang: crate::i18n::UiLang,
+    req: PromptActionReq,
+    persist: bool,
+) -> Result<(Value, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+
+    let act = req.action.trim().to_ascii_lowercase();
+    let eff = if act.is_empty() { "list" } else { act.as_str() };
+    let page = req.page.unwrap_or(0).min(1);
+
+    match eff {
+        "list" | "status" | "hub" => {
+            let mut val = crate::prompt_templates::catalog_status_json(config_dir, lang);
+            let script = if req.speak || eff == "hub" {
+                Some(crate::prompt_templates::build_prompt_hub_script(
+                    config_dir, page, lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!(eff));
+                map.insert("page".to_string(), json!(page));
+                if let Some(ref sc) = script {
+                    map.insert("hub_script".to_string(), json!(sc));
+                }
+            }
+            Ok((val, script))
+        }
+        "render" | "run" => {
+            let id = req.id.as_deref().unwrap_or("");
+            let rendered = crate::prompt_templates::render_prompt_by_id(
+                config_dir,
+                id,
+                req.input.as_deref(),
+                req.clipboard.as_deref(),
+                lang,
+                req.arguments.as_ref(),
+                eff == "run",
+                persist,
+            )?;
+            let script = if req.speak {
+                let preview = crate::morning_briefing::escape_sakura_plain(
+                    &rendered.redacted_preview,
+                );
+                let title = crate::morning_briefing::escape_sakura_plain(&rendered.title);
+                Some(match lang {
+                    crate::i18n::UiLang::Ko => format!(
+                        "\\_q\\0\\s[5]✨ 템플릿 준비 완료: {title}\\n{preview}\\_q\\e"
+                    ),
+                    crate::i18n::UiLang::Ja => format!(
+                        "\\_q\\0\\s[5]✨ テンプレート展開完了: {title}\\n{preview}\\_q\\e"
+                    ),
+                    crate::i18n::UiLang::En => format!(
+                        "\\_q\\0\\s[5]✨ Prompt Ready: {title}\\n{preview}\\_q\\e"
+                    ),
+                })
+            } else {
+                None
+            };
+            let val = json!({
+                "action": eff,
+                "id": rendered.id,
+                "title": rendered.title,
+                "category": rendered.category,
+                "builtin": rendered.builtin,
+                "rendered_prompt": rendered.prompt_text,
+                "redacted_preview": rendered.redacted_preview,
+                "used_clipboard": rendered.used_clipboard,
+                "missing_vars": rendered.missing_vars,
+                "use_count": rendered.use_count,
+                "copy_only": req.copy_only,
+            });
+            Ok((val, script))
+        }
+        "upsert" | "add" | "save" => {
+            let id = req.id.as_deref().unwrap_or("");
+            let title = req.title.as_deref().unwrap_or("");
+            let body = req.body.as_deref().unwrap_or("");
+            let saved = crate::prompt_templates::upsert_custom_template(
+                config_dir,
+                id,
+                title,
+                req.description.as_deref(),
+                req.category.as_deref(),
+                body,
+                persist,
+            )?;
+            let mut val = crate::prompt_templates::catalog_status_json(config_dir, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("upsert"));
+                map.insert("saved_id".to_string(), json!(saved.id));
+                map.insert("saved_title".to_string(), json!(saved.title(lang)));
+            }
+            let script = if req.speak {
+                Some(crate::prompt_templates::build_prompt_hub_script(
+                    config_dir, 0, lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "delete" | "remove" | "del" => {
+            let id = req.id.as_deref().unwrap_or("");
+            let removed = crate::prompt_templates::delete_custom_template(config_dir, id, persist)?;
+            let mut val = crate::prompt_templates::catalog_status_json(config_dir, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("delete"));
+                map.insert("deleted".to_string(), json!(removed));
+                map.insert("deleted_id".to_string(), json!(id.trim().to_ascii_lowercase()));
+            }
+            let script = if req.speak {
+                Some(crate::prompt_templates::build_prompt_hub_script(
+                    config_dir, 0, lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "reset_custom" => {
+            let count = crate::prompt_templates::reset_custom_templates(config_dir, persist)?;
+            let mut val = crate::prompt_templates::catalog_status_json(config_dir, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("reset_custom"));
+                map.insert("removed_count".to_string(), json!(count));
+            }
+            let script = if req.speak {
+                Some(crate::prompt_templates::build_prompt_hub_script(
+                    config_dir, 0, lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        other => Err(format!(
+            "Unsupported prompt action: '{other}'. Expected list, hub, render, run, upsert, delete, or reset_custom."
+        )),
+    }
 }
 
 pub fn execute_agent_security_action_offline(
@@ -2017,6 +2197,82 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_agent_security_action(sec_req)?
         }
+        "prompt" => {
+            let trimmed = parsed.args.trim();
+            let mut parts = trimmed.split_whitespace();
+            let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+            let p_req = match sub.as_str() {
+                "list" | "status" | "목록" | "一覧" => PromptActionReq {
+                    action: "list".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "run" | "render" | "copy" | "실행" | "복사" | "実行" => {
+                    let id = parts.next().map(String::from);
+                    let rest: String = parts.collect::<Vec<_>>().join(" ");
+                    PromptActionReq {
+                        action: if sub == "render" { "render" } else { "run" }.to_string(),
+                        id,
+                        input: if rest.is_empty() { None } else { Some(rest) },
+                        copy_only: sub == "copy" || sub == "복사",
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    }
+                }
+                "add" | "upsert" | "save" | "추가" | "追加" => {
+                    let after_sub = trimmed
+                        .split_once(char::is_whitespace)
+                        .map(|(_, r)| r.trim())
+                        .unwrap_or("");
+                    let (head, body) = after_sub
+                        .split_once("::")
+                        .map(|(h, b)| (h.trim(), b.trim()))
+                        .unwrap_or((after_sub, ""));
+                    let mut h_parts = head.split_whitespace();
+                    let id = h_parts.next().map(String::from);
+                    let title_str: String = h_parts.collect::<Vec<_>>().join(" ");
+                    PromptActionReq {
+                        action: "upsert".to_string(),
+                        id,
+                        title: if title_str.is_empty() {
+                            None
+                        } else {
+                            Some(title_str)
+                        },
+                        body: if body.is_empty() {
+                            None
+                        } else {
+                            Some(body.to_string())
+                        },
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    }
+                }
+                "del" | "delete" | "rm" | "remove" | "삭제" | "削除" => PromptActionReq {
+                    action: "delete".to_string(),
+                    id: parts.next().map(String::from),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "reset" | "reset_custom" => PromptActionReq {
+                    action: "reset_custom".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                _ => PromptActionReq {
+                    action: "hub".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+            };
+            backend.on_prompt_action(p_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -2327,6 +2583,36 @@ pub struct AgentSecurityActionReq {
     pub lang: Option<String>,
     #[serde(default)]
     pub speak: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct PromptActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub input: Option<String>,
+    #[serde(default)]
+    pub clipboard: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
+    #[serde(default)]
+    pub copy_only: bool,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -3824,6 +4110,40 @@ async fn handle_post_agent_security(
     }
 }
 
+async fn handle_get_prompts(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_prompts())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_prompts(
+    State(st): State<AppState>,
+    Json(req): Json<PromptActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_prompt_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -4167,6 +4487,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/models/advisor",
                         get(handle_get_model_advisor).post(handle_post_model_advisor),
+                    )
+                    .route(
+                        "/api/prompts",
+                        get(handle_get_prompts).post(handle_post_prompts),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

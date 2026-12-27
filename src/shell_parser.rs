@@ -159,6 +159,80 @@ impl RgbaBitmap {
         }
     }
 
+    /// Exact non-zero alpha bounding box `(x0, y0, x1, y1)` (`alpha > 0`) for lossless ROI cropping.
+    pub fn non_zero_alpha_bbox(&self) -> Option<(u32, u32, u32, u32)> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || self.data.len() < w * h * 4 {
+            return None;
+        }
+        let stride = w * 4;
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        for y in 0..h {
+            let row = &self.data[y * stride..(y + 1) * stride];
+            let mut left = None;
+            for x in 0..w {
+                if row[x * 4 + 3] > 0 {
+                    left = Some(x);
+                    break;
+                }
+            }
+            let Some(lx) = left else {
+                continue;
+            };
+            if y < min_y {
+                min_y = y;
+            }
+            max_y = y + 1;
+            if lx < min_x {
+                min_x = lx;
+            }
+            let right_stop = max_x.max(lx + 1);
+            for x in (right_stop..w).rev() {
+                if row[x * 4 + 3] > 0 {
+                    max_x = x + 1;
+                    break;
+                }
+            }
+            if max_x < lx + 1 {
+                max_x = lx + 1;
+            }
+        }
+        if min_x < max_x && min_y < max_y {
+            Some((min_x as u32, min_y as u32, max_x as u32, max_y as u32))
+        } else {
+            None
+        }
+    }
+
+    /// Crops a sub-rectangle `[x0..x0+w, y0..y0+h]` via contiguous row `copy_from_slice`.
+    pub fn crop_rect(&self, x0: u32, y0: u32, w: u32, h: u32) -> RgbaBitmap {
+        let cw = w.min(self.width.saturating_sub(x0)).max(1);
+        let ch = h.min(self.height.saturating_sub(y0)).max(1);
+        let src_stride = (self.width as usize) * 4;
+        let dst_stride = (cw as usize) * 4;
+        let mut out = vec![0u8; dst_stride * (ch as usize)];
+        if x0 < self.width && y0 < self.height {
+            let valid_h = ch.min(self.height - y0) as usize;
+            let valid_bytes = (cw.min(self.width - x0) as usize) * 4;
+            let sx_off = (x0 as usize) * 4;
+            for ry in 0..valid_h {
+                let s_off = ((y0 as usize) + ry) * src_stride + sx_off;
+                let d_off = ry * dst_stride;
+                out[d_off..d_off + valid_bytes]
+                    .copy_from_slice(&self.data[s_off..s_off + valid_bytes]);
+            }
+        }
+        RgbaBitmap {
+            width: cw,
+            height: ch,
+            data: out,
+        }
+    }
+
     pub fn resized(&self, new_w: u32, new_h: u32) -> Self {
         let nw = new_w.max(1);
         let nh = new_h.max(1);
@@ -244,7 +318,8 @@ impl RgbaBitmap {
                     d_slice[o + 2] = ((bx + (bx >> 8)) >> 8) as u8;
                     continue;
                 }
-                let da_inv = (da * inv_sa + 127) / 255;
+                let da_t = da * inv_sa + 128;
+                let da_inv = (da_t + (da_t >> 8)) >> 8;
                 let out_a = sa + da_inv;
                 if out_a == 0 {
                     d_slice[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
@@ -320,9 +395,10 @@ impl RgbaBitmap {
             self.data[didx + 2] = ((bx + (bx >> 8)) >> 8) as u8;
             return;
         }
-        let out_a = sa + ((da * inv_sa + 128) >> 8);
+        let d_t = da * inv_sa + 128;
+        let d_mul = (d_t + (d_t >> 8)) >> 8;
+        let out_a = sa + d_mul;
         if out_a > 0 {
-            let d_mul = (da * inv_sa + 127) / 255;
             self.data[didx] = ((r as u32 * sa + self.data[didx] as u32 * d_mul) / out_a).min(255) as u8;
             self.data[didx + 1] = ((g as u32 * sa + self.data[didx + 1] as u32 * d_mul) / out_a).min(255) as u8;
             self.data[didx + 2] = ((b as u32 * sa + self.data[didx + 2] as u32 * d_mul) / out_a).min(255) as u8;
@@ -383,7 +459,8 @@ impl RgbaBitmap {
                     chunk[1] = ((gx + (gx >> 8)) >> 8) as u8;
                     chunk[2] = ((bx + (bx >> 8)) >> 8) as u8;
                 } else {
-                    let da_inv = (da * inv_sa + 127) / 255;
+                    let da_t = da * inv_sa + 128;
+                    let da_inv = (da_t + (da_t >> 8)) >> 8;
                     let out_a = sa + da_inv;
                     if out_a > 0 {
                         chunk[0] = ((sr + chunk[0] as u32 * da_inv) / out_a).min(255) as u8;
@@ -1338,8 +1415,16 @@ impl ShellManifest {
         let mut canvas: Option<RgbaBitmap> = None;
 
         if !sdef.elements.is_empty() {
-            let mut elems = sdef.elements.clone();
-            elems.sort_by_key(|e| e.eid);
+            let sorted_owned;
+            let elems: &[SurfaceElement] =
+                if sdef.elements.windows(2).all(|w| w[0].eid <= w[1].eid) {
+                    &sdef.elements
+                } else {
+                    let mut v = sdef.elements.clone();
+                    v.sort_by_key(|e| e.eid);
+                    sorted_owned = v;
+                    &sorted_owned
+                };
             for elem in elems {
                 let rel = elem.filename.replace('\\', "/");
                 let epath = self.dir_path.join(rel);

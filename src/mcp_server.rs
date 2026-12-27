@@ -1167,6 +1167,63 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_prompt_templates",
+            "description": "List, render, run, create/update, or delete reusable local prompt templates (6 built-in presets + persistent custom templates in prompt_templates.json) with {{input}}/{{clipboard}}/{{lang}} expansion.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "hub", "render", "run", "upsert", "delete", "reset_custom"],
+                        "description": "Prompt template action (default: 'list')."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Template slug id (e.g. 'summarize', 'translate', 'code_review', or custom id)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Display title when action is 'upsert'."
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Short description when action is 'upsert'."
+                    },
+                    "category": {
+                        "type": "string",
+                        "enum": ["writing", "dev", "translate", "meeting", "custom"]
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Template body supporting {{input}}, {{clipboard}}, and {{lang}}."
+                    },
+                    "input": {
+                        "type": "string",
+                        "description": "Input text for 'render' or 'run'."
+                    },
+                    "clipboard": {
+                        "type": "string",
+                        "description": "Optional clipboard text fallback for 'render' or 'run'."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, opens the compact Prompt Templates Hub or preview in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1290,6 +1347,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://agent/security",
             "name": "Sentinel Always-Allow Policies & Secret-Masked Audit Log",
             "description": "Active Sentinel Always-Allow rules (agent_policy.json), secret-redacted audit entries (agent_audit.json), and redaction statistics.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://prompts",
+            "name": "Reusable Prompt Templates & Workflow Macros",
+            "description": "Built-in and custom reusable prompt templates (prompt_templates.json) with usage counts, arguments, and secret-redacted previews.",
             "mimeType": "application/json"
         }),
     ]
@@ -2422,6 +2485,42 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_prompt_templates" => {
+            let req = crate::sstp_server::PromptActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .to_string(),
+                id: args.get("id").and_then(Value::as_str).map(String::from),
+                title: args.get("title").and_then(Value::as_str).map(String::from),
+                description: args
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                category: args
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                body: args.get("body").and_then(Value::as_str).map(String::from),
+                input: args.get("input").and_then(Value::as_str).map(String::from),
+                clipboard: args
+                    .get("clipboard")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+                ..Default::default()
+            };
+            match backend.on_prompt_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -2478,6 +2577,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://mcp-hub" => backend.get_mcp_hub(),
         "nanikaai://models/advisor" => backend.get_model_advisor(),
         "nanikaai://agent/security" => backend.get_agent_security(),
+        "nanikaai://prompts" => backend.get_prompts(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);
@@ -2579,7 +2679,8 @@ pub fn handle_mcp_json_body(backend: &dyn ServerBackend, raw_body: &[u8]) -> Mcp
                     "protocolVersion": negotiated,
                     "capabilities": {
                         "tools": { "listChanged": false },
-                        "resources": { "subscribe": false, "listChanged": false }
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false }
                     },
                     "serverInfo": {
                         "name": "nanikaai",
@@ -2632,6 +2733,43 @@ pub fn handle_mcp_json_body(backend: &dyn ServerBackend, raw_body: &[u8]) -> Mcp
                 ));
             };
             match read_mcp_resource(backend, uri) {
+                Ok(result) => jsonrpc_ok(id, result),
+                Err(err) => jsonrpc_error(id, -32602, err),
+            }
+        }
+        "prompts/list" => jsonrpc_ok(id, json!({ "prompts": backend.mcp_prompts_list() })),
+        "prompts/get" => {
+            let Some(name) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return McpHttpOutcome::Json(jsonrpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: `name` is required for prompts/get.",
+                ));
+            };
+            let mut prompt_args = std::collections::BTreeMap::<String, String>::new();
+            if let Some(arg_val) = params.get("arguments") {
+                let Some(arg_map) = arg_val.as_object() else {
+                    return McpHttpOutcome::Json(jsonrpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: `arguments` must be a JSON object.",
+                    ));
+                };
+                for (k, v) in arg_map {
+                    let s = if let Some(sv) = v.as_str() {
+                        sv.to_string()
+                    } else {
+                        v.to_string()
+                    };
+                    prompt_args.insert(k.clone(), s);
+                }
+            }
+            match backend.mcp_prompts_get(name, &prompt_args) {
                 Ok(result) => jsonrpc_ok(id, result),
                 Err(err) => jsonrpc_error(id, -32602, err),
             }
