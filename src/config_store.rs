@@ -176,6 +176,7 @@ pub const MAX_AUTO_TALK_INTERVAL_SEC: u64 = 1800;
 pub const DEFAULT_INTEREST_NEWS_WEIGHT: f32 = 0.50;
 pub const MAX_INTEREST_NEWS_WEIGHT: f32 = 0.80;
 pub const MAX_INTEREST_TOPICS: usize = 16;
+pub const MAX_MEMORIES_PER_SHELL: usize = 128;
 
 fn default_autotalk() -> u64 {
     180
@@ -1364,9 +1365,14 @@ impl ConfigStore {
     }
 
     pub fn remove_interest(&self, topic: &str) -> Vec<String> {
+        let active = self.get().active_shell_id;
+        self.remove_interest_for_shell(&active, topic)
+    }
+
+    pub fn remove_interest_for_shell(&self, shell_id: &str, topic: &str) -> Vec<String> {
         let target = topic.trim();
         let mut guard = self.inner.lock().expect("config mutex poisoned");
-        let key = Self::resolve_shell_key(&guard, None);
+        let key = Self::resolve_shell_key(&guard, Some(shell_id));
         let mut changed = false;
         let out = if let Some(profile) = guard.ghost_profiles.get_mut(&key) {
             let before = profile.interests.len();
@@ -1385,15 +1391,24 @@ impl ConfigStore {
     }
 
     pub fn clear_interests(&self) -> Vec<String> {
+        let active = self.get().active_shell_id;
+        let _ = self.clear_interests_for_shell(&active);
+        Vec::new()
+    }
+
+    pub fn clear_interests_for_shell(&self, shell_id: &str) -> usize {
         let mut guard = self.inner.lock().expect("config mutex poisoned");
-        let key = Self::resolve_shell_key(&guard, None);
+        let key = Self::resolve_shell_key(&guard, Some(shell_id));
         if let Some(profile) = guard.ghost_profiles.get_mut(&key) {
-            if !profile.interests.is_empty() {
+            let removed = profile.interests.len();
+            if removed > 0 {
                 profile.interests.clear();
                 Self::save_to_path(&self.file_path, &guard);
             }
+            removed
+        } else {
+            0
         }
-        Vec::new()
     }
 
     pub fn persona_override_for_shell(&self, shell_id: &str) -> Option<String> {
@@ -1617,9 +1632,69 @@ impl ConfigStore {
             *existing = entry.clone();
         } else {
             profile.memories.push(entry.clone());
+            if profile.memories.len() > MAX_MEMORIES_PER_SHELL {
+                let drop_n = profile.memories.len() - MAX_MEMORIES_PER_SHELL;
+                profile.memories.drain(0..drop_n);
+            }
         }
         Self::save_to_path(&self.file_path, &guard);
         entry
+    }
+
+    pub fn list_memories(&self) -> Vec<MemoryItem> {
+        let active = self.get().active_shell_id;
+        self.list_memories_for_shell(&active)
+    }
+
+    pub fn list_memories_for_shell(&self, shell_id: &str) -> Vec<MemoryItem> {
+        let guard = self.inner.lock().expect("config mutex poisoned");
+        Self::memories_slice(&guard, shell_id).to_vec()
+    }
+
+    pub fn delete_memory(&self, title: &str) -> bool {
+        let active = self.get().active_shell_id;
+        self.delete_memory_for_shell(&active, title)
+    }
+
+    pub fn delete_memory_for_shell(&self, shell_id: &str, title: &str) -> bool {
+        let target = title.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let mut guard = self.inner.lock().expect("config mutex poisoned");
+        let key = Self::resolve_shell_key(&guard, Some(shell_id));
+        let mut removed = false;
+        if let Some(profile) = guard.ghost_profiles.get_mut(&key) {
+            let before = profile.memories.len();
+            profile
+                .memories
+                .retain(|m| !m.title.eq_ignore_ascii_case(target));
+            removed = profile.memories.len() != before;
+        }
+        if removed {
+            Self::save_to_path(&self.file_path, &guard);
+        }
+        removed
+    }
+
+    pub fn clear_memories(&self) -> usize {
+        let active = self.get().active_shell_id;
+        self.clear_memories_for_shell(&active)
+    }
+
+    pub fn clear_memories_for_shell(&self, shell_id: &str) -> usize {
+        let mut guard = self.inner.lock().expect("config mutex poisoned");
+        let key = Self::resolve_shell_key(&guard, Some(shell_id));
+        if let Some(profile) = guard.ghost_profiles.get_mut(&key) {
+            let removed = profile.memories.len();
+            if removed > 0 {
+                profile.memories.clear();
+                Self::save_to_path(&self.file_path, &guard);
+            }
+            removed
+        } else {
+            0
+        }
     }
 
     pub fn search_memories(&self, keyword: &str) -> Vec<MemoryItem> {

@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 28);
-    assert_eq!(disc["resource_count"], 20);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 29);
+    assert_eq!(disc["resource_count"], 21);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 20);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 21);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 21);
+    assert_eq!(SLASH_COMMANDS.len(), 22);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 21);
+    assert_eq!(cat["count"], 22);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -9942,6 +9942,304 @@ fn spec_ai_10_reusable_prompt_templates_and_mcp_prompts_protocol() {
     assert_eq!(del_res["ok"], true);
     assert_eq!(del_res["deleted"], true);
     assert_eq!(del_res["custom_count"], 0);
+
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn spec_ai_11_inspectable_memory_and_interest_vault_api_slash_and_mcp() {
+    use nanikaai::config_store::ConfigStore;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::memory_vault::{
+        add_interest_safe, build_memory_clear_confirm_script, build_memory_hub_script,
+        delete_memory_safe, export_vault_markdown, snapshot_for_shell, upsert_memory_safe,
+        vault_status_json,
+    };
+    use nanikaai::slash_commands::{autocomplete_slash_input, parse_slash_command, SLASH_COMMANDS};
+    use nanikaai::sstp_server::{
+        execute_memory_action_with_store, start_dual_server, MemoryActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("nanikaai_spec_ai_11_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let store = Arc::new(ConfigStore::new(Some(tmp_dir.clone())));
+
+    // 1. Secret blocking + per-shell isolation + legacy redaction + zero-scroll balloon hub
+    let fake_gh = ["ghp", "_1234567890abcdefghijklmnopqrstuvwx"].concat();
+    let fake_sk = ["sk", "-1234567890abcdefghijklmnop"].concat();
+    assert!(upsert_memory_safe(&store, Some("neo_default"), "SecretKey", &fake_gh).is_err());
+    assert!(add_interest_safe(&store, Some("neo_default"), &fake_sk).is_err());
+
+    upsert_memory_safe(
+        &store,
+        Some("neo_default"),
+        "선호 스타일",
+        "100% Safe Rust와 간결한 한국어 요약 선호",
+    )
+    .unwrap();
+    upsert_memory_safe(&store, Some("mayura"), "MayuraOnly", "Other ghost memory").unwrap();
+    add_interest_safe(&store, Some("neo_default"), "로컬 AI").unwrap();
+
+    // Legacy entry with secret written directly must be redacted on read/export
+    store.upsert_memory_for_shell("neo_default", "LegacyEntry", &format!("token={fake_sk}"));
+
+    let snap = snapshot_for_shell(&store, Some("neo_default"), None);
+    assert_eq!(snap.memory_count, 2);
+    assert_eq!(snap.interest_count, 1);
+    assert!(snap.memories.iter().all(|m| m.title != "MayuraOnly"));
+    let legacy = snap
+        .memories
+        .iter()
+        .find(|m| m.title == "LegacyEntry")
+        .expect("legacy entry");
+    assert!(legacy.redacted);
+    assert!(!legacy.content.contains(&fake_sk));
+    assert!(legacy.content.contains("[REDACTED]"));
+
+    let md = export_vault_markdown(&snap, UiLang::Ko);
+    assert!(md.contains("[REDACTED]"));
+    assert!(!md.contains(&fake_sk));
+    assert!(md.contains("로컬 AI"));
+
+    for lang in [UiLang::Ko, UiLang::Ja, UiLang::En] {
+        for page in [0usize, 1] {
+            let hub = build_memory_hub_script(&store, Some("neo_default"), page, lang);
+            assert!(hub.starts_with("\\_q") && hub.ends_with("\\_q\\e"));
+            assert!(!hub.contains('\u{2715}'));
+            assert!(!hub.contains("]\\n\\q["));
+            assert!(!hub.contains(&fake_sk));
+        }
+        let confirm = build_memory_clear_confirm_script("neo_default", 2, lang);
+        assert!(!confirm.contains('\u{2715}'));
+        assert!(!confirm.contains("]\\n\\q["));
+    }
+
+    assert!(delete_memory_safe(&store, Some("neo_default"), "LegacyEntry").unwrap());
+    assert_eq!(
+        snapshot_for_shell(&store, Some("neo_default"), None).memory_count,
+        1
+    );
+
+    // 2. 22nd Slash command /memory + aliases + Tab autocomplete
+    assert!(SLASH_COMMANDS.len() >= 22);
+    let parsed_ko = parse_slash_command("/기억 search Rust").unwrap();
+    assert!(parsed_ko.known && parsed_ko.command == "memory" && parsed_ko.args == "search Rust");
+    assert_eq!(
+        autocomplete_slash_input("/memor"),
+        Some("/memory ".to_string())
+    );
+
+    // 3. Live HTTP GET/POST /api/memory + /api/commands (/memory) + MCP 29th tool & 21st resource
+    struct MemoryVaultBackend {
+        store: Arc<ConfigStore>,
+    }
+    impl ServerBackend for MemoryVaultBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({})
+        }
+        fn get_providers(&self) -> Value {
+            json!({})
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_memory(&self) -> Value {
+            vault_status_json(&self.store, None, None, UiLang::Ko)
+        }
+        fn on_memory_action(&self, req: MemoryActionReq) -> Result<Value, String> {
+            execute_memory_action_with_store(&self.store, UiLang::Ko, req).map(|(v, _)| v)
+        }
+    }
+
+    let backend = Arc::new(MemoryVaultBackend {
+        store: store.clone(),
+    });
+    let mut handle = start_dual_server(backend, 0, 0).expect("start_dual_server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/memory & GET /api/memory?q=Rust
+    let get_all: Value = client
+        .get(format!("{base}/api/memory"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(get_all["ok"], true);
+    assert_eq!(get_all["secret_guard"], true);
+    assert_eq!(get_all["memory_count"], 1);
+    assert_eq!(get_all["interest_count"], 1);
+
+    let get_q: Value = client
+        .get(format!("{base}/api/memory?q=Rust"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(get_q["ok"], true);
+    assert_eq!(get_q["matched_count"], 1);
+
+    // POST /api/memory invalid action & secret save -> 400
+    assert_eq!(
+        client
+            .post(format!("{base}/api/memory"))
+            .json(&json!({ "action": "invalid_op" }))
+            .send()
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/memory"))
+            .json(&json!({
+                "action": "upsert",
+                "title": "ApiSecret",
+                "content": fake_gh
+            }))
+            .send()
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    // POST /api/memory upsert + add_interest + export_markdown
+    let up_res: Value = client
+        .post(format!("{base}/api/memory"))
+        .json(&json!({
+            "action": "upsert",
+            "title": "커피 취향",
+            "content": "아침에는 핸드드립 에티오피아 예가체프"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(up_res["ok"], true);
+    assert_eq!(up_res["memory_count"], 2);
+
+    let md_res: Value = client
+        .post(format!("{base}/api/memory"))
+        .json(&json!({ "action": "export_markdown", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(md_res["ok"], true);
+    assert!(md_res["markdown"]
+        .as_str()
+        .unwrap_or("")
+        .contains("커피 취향"));
+
+    // Slash /memory via POST /api/commands
+    let cmd_res: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/memory add 회의 규칙 :: 결론 먼저 3줄 요약", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(cmd_res["ok"], true);
+    assert_eq!(cmd_res["command"], "memory");
+    assert_eq!(cmd_res["result"]["memory_count"], 3);
+
+    // MCP tools/list >= 29, resources/list >= 21, nanikaai_memory & nanikaai://memory
+    let mcp_tools: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 301, "method": "tools/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let tools_arr = mcp_tools["result"]["tools"].as_array().unwrap();
+    assert!(tools_arr.len() >= 29);
+    assert!(tools_arr.iter().any(|t| t["name"] == "nanikaai_memory"));
+
+    let mcp_call: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_memory",
+                "arguments": { "action": "search", "query": "회의 규칙" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let call_txt = mcp_call["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(call_txt.contains("회의 규칙"));
+
+    let mcp_res_list: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 303, "method": "resources/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_arr = mcp_res_list["result"]["resources"].as_array().unwrap();
+    assert!(res_arr.len() >= 21);
+    assert!(res_arr.iter().any(|r| r["uri"] == "nanikaai://memory"));
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 304,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://memory" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_res["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(res_txt.contains("커피 취향"));
+
+    // Delete via POST /api/memory
+    let del_res: Value = client
+        .post(format!("{base}/api/memory"))
+        .json(&json!({ "action": "delete", "title": "회의 규칙" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(del_res["ok"], true);
+    assert_eq!(del_res["deleted"], true);
+    assert_eq!(del_res["memory_count"], 2);
 
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_dir);

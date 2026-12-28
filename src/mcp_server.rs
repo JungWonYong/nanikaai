@@ -1224,6 +1224,59 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_memory",
+            "description": "Inspect, search, upsert, delete, clear, or Markdown-export per-shell persistent memories and conversation interests (Inspectable Memory & Interest Vault). Automatically blocks saving API keys/tokens/private keys and masks any legacy secrets.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "hub", "search", "upsert", "delete", "clear", "add_interest", "remove_interest", "clear_interests", "export_markdown"],
+                        "description": "Memory vault action (default: 'list')."
+                    },
+                    "shell_id": {
+                        "type": "string",
+                        "description": "Optional target shell/ghost id (defaults to active shell)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Memory title for 'upsert' or 'delete'."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Memory content for 'upsert' (secrets are rejected)."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Keyword filter for 'search' or 'list'."
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": "Conversation interest topic for 'add_interest' or 'remove_interest'."
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Hub page index (0 = memories, 1 = interests)."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, opens the compact Memory & Interest Vault Hub in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1353,6 +1406,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://prompts",
             "name": "Reusable Prompt Templates & Workflow Macros",
             "description": "Built-in and custom reusable prompt templates (prompt_templates.json) with usage counts, arguments, and secret-redacted previews.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://memory",
+            "name": "Inspectable Persistent Memory & Interest Vault",
+            "description": "Per-shell persistent memories and conversation interests with automatic secret redaction and capacity metadata.",
             "mimeType": "application/json"
         }),
     ]
@@ -2521,6 +2580,40 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_memory" => {
+            let req = crate::sstp_server::MemoryActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .to_string(),
+                shell_id: args
+                    .get("shell_id")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                title: args.get("title").and_then(Value::as_str).map(String::from),
+                content: args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                query: args.get("query").and_then(Value::as_str).map(String::from),
+                topic: args.get("topic").and_then(Value::as_str).map(String::from),
+                page: args
+                    .get("page")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_memory_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -2578,6 +2671,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://models/advisor" => backend.get_model_advisor(),
         "nanikaai://agent/security" => backend.get_agent_security(),
         "nanikaai://prompts" => backend.get_prompts(),
+        "nanikaai://memory" => backend.get_memory(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

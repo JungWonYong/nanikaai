@@ -345,6 +345,188 @@ pub trait ServerBackend: Send + Sync + 'static {
             true,
         )
     }
+    fn get_memory(&self) -> Value {
+        let store = crate::config_store::ConfigStore::new(Some(
+            crate::config_store::default_user_data_dir(),
+        ));
+        crate::memory_vault::vault_status_json(&store, None, None, crate::i18n::UiLang::En)
+    }
+    fn on_memory_action(&self, req: MemoryActionReq) -> Result<Value, String> {
+        let store = crate::config_store::ConfigStore::new(Some(
+            crate::config_store::default_user_data_dir(),
+        ));
+        execute_memory_action_with_store(&store, crate::i18n::UiLang::En, req)
+            .map(|(val, _)| val)
+    }
+}
+
+pub fn execute_memory_action_with_store(
+    store: &crate::config_store::ConfigStore,
+    default_lang: crate::i18n::UiLang,
+    req: MemoryActionReq,
+) -> Result<(Value, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+
+    let act = req.action.trim().to_ascii_lowercase();
+    let eff = if act.is_empty() { "list" } else { act.as_str() };
+    let page = req.page.unwrap_or(0).min(1);
+    let shell_ref = req
+        .shell_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match eff {
+        "list" | "status" | "hub" | "search" => {
+            let query_ref = req
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut val =
+                crate::memory_vault::vault_status_json(store, shell_ref, query_ref, lang);
+            let script = if req.speak || eff == "hub" {
+                Some(crate::memory_vault::build_memory_hub_script(
+                    store, shell_ref, page, lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!(eff));
+                map.insert("page".to_string(), json!(page));
+                if let Some(ref sc) = script {
+                    map.insert("hub_script".to_string(), json!(sc));
+                }
+            }
+            Ok((val, script))
+        }
+        "add" | "upsert" | "save" => {
+            let title = req.title.as_deref().unwrap_or("");
+            let content = req.content.as_deref().unwrap_or("");
+            let saved =
+                crate::memory_vault::upsert_memory_safe(store, shell_ref, title, content)?;
+            let mut val = crate::memory_vault::vault_status_json(store, shell_ref, None, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("upsert"));
+                map.insert("saved_title".to_string(), json!(saved.title));
+                map.insert("saved_updated_at".to_string(), json!(saved.updated_at));
+            }
+            let script = if req.speak {
+                Some(crate::memory_vault::build_memory_hub_script(
+                    store, shell_ref, 0, lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "delete" | "del" | "remove" => {
+            let title = req.title.as_deref().unwrap_or("");
+            let deleted = crate::memory_vault::delete_memory_safe(store, shell_ref, title)?;
+            let mut val = crate::memory_vault::vault_status_json(store, shell_ref, None, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("delete"));
+                map.insert("deleted".to_string(), json!(deleted));
+                map.insert("deleted_title".to_string(), json!(title.trim()));
+            }
+            let script = if req.speak {
+                Some(crate::memory_vault::build_memory_hub_script(
+                    store, shell_ref, 0, lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "clear" => {
+            let removed_count = crate::memory_vault::clear_memories_safe(store, shell_ref);
+            let mut val = crate::memory_vault::vault_status_json(store, shell_ref, None, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("clear"));
+                map.insert("removed_count".to_string(), json!(removed_count));
+            }
+            let script = if req.speak {
+                Some(crate::memory_vault::build_memory_hub_script(
+                    store, shell_ref, 0, lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "add_interest" => {
+            let topic = req.topic.as_deref().unwrap_or("");
+            let interests = crate::memory_vault::add_interest_safe(store, shell_ref, topic)?;
+            let mut val = crate::memory_vault::vault_status_json(store, shell_ref, None, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("add_interest"));
+                map.insert("interests".to_string(), json!(interests));
+            }
+            let script = if req.speak {
+                Some(crate::memory_vault::build_memory_hub_script(
+                    store, shell_ref, 1, lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "remove_interest" => {
+            let topic = req.topic.as_deref().unwrap_or("");
+            let interests = crate::memory_vault::remove_interest_safe(store, shell_ref, topic)?;
+            let mut val = crate::memory_vault::vault_status_json(store, shell_ref, None, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("remove_interest"));
+                map.insert("interests".to_string(), json!(interests));
+            }
+            let script = if req.speak {
+                Some(crate::memory_vault::build_memory_hub_script(
+                    store, shell_ref, 1, lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "clear_interests" => {
+            let removed_count = crate::memory_vault::clear_interests_safe(store, shell_ref);
+            let mut val = crate::memory_vault::vault_status_json(store, shell_ref, None, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("clear_interests"));
+                map.insert("removed_count".to_string(), json!(removed_count));
+            }
+            let script = if req.speak {
+                Some(crate::memory_vault::build_memory_hub_script(
+                    store, shell_ref, 1, lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "export_markdown" | "export" => {
+            let snap = crate::memory_vault::snapshot_for_shell(store, shell_ref, None);
+            let markdown = crate::memory_vault::export_vault_markdown(&snap, lang);
+            let mut val = crate::memory_vault::vault_status_json(store, shell_ref, None, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("export_markdown"));
+                map.insert("markdown".to_string(), json!(markdown));
+            }
+            Ok((val, None))
+        }
+        other => Err(format!(
+            "Unsupported memory action: '{other}'. Expected list, hub, search, upsert, delete, clear, add_interest, remove_interest, clear_interests, or export_markdown."
+        )),
+    }
 }
 
 pub fn execute_prompt_action_with_dir(
@@ -2273,6 +2455,132 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_prompt_action(p_req)?
         }
+        "memory" => {
+            let trimmed = parsed.args.trim();
+            let mut parts = trimmed.split_whitespace();
+            let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+            let rest_after_sub = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            let m_req = match sub.as_str() {
+                "list" | "status" | "목록" | "一覧" => MemoryActionReq {
+                    action: "list".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "search" | "find" | "검색" | "検索" => MemoryActionReq {
+                    action: "search".to_string(),
+                    query: if rest_after_sub.is_empty() {
+                        None
+                    } else {
+                        Some(rest_after_sub.to_string())
+                    },
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "add" | "upsert" | "save" | "추가" | "追加" => {
+                    let (title, content) = rest_after_sub
+                        .split_once("::")
+                        .map(|(t, c)| (t.trim(), c.trim()))
+                        .unwrap_or((rest_after_sub, ""));
+                    MemoryActionReq {
+                        action: "upsert".to_string(),
+                        title: if title.is_empty() {
+                            None
+                        } else {
+                            Some(title.to_string())
+                        },
+                        content: if content.is_empty() {
+                            None
+                        } else {
+                            Some(content.to_string())
+                        },
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    }
+                }
+                "del" | "delete" | "rm" | "remove" | "삭제" | "削除" => MemoryActionReq {
+                    action: "delete".to_string(),
+                    title: if rest_after_sub.is_empty() {
+                        None
+                    } else {
+                        Some(rest_after_sub.to_string())
+                    },
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "clear" | "초기화" | "消去" => MemoryActionReq {
+                    action: "clear".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "interest" | "interests" | "관심사" | "関心" => {
+                    let mut ip = rest_after_sub.split_whitespace();
+                    let isub = ip.next().unwrap_or("hub").to_ascii_lowercase();
+                    let irest = rest_after_sub
+                        .split_once(char::is_whitespace)
+                        .map(|(_, r)| r.trim())
+                        .unwrap_or("");
+                    match isub.as_str() {
+                        "add" | "추가" | "追加" => MemoryActionReq {
+                            action: "add_interest".to_string(),
+                            topic: if irest.is_empty() {
+                                None
+                            } else {
+                                Some(irest.to_string())
+                            },
+                            lang: req.lang.clone(),
+                            speak: req.speak,
+                            ..Default::default()
+                        },
+                        "del" | "delete" | "rm" | "remove" | "삭제" | "削除" => MemoryActionReq {
+                            action: "remove_interest".to_string(),
+                            topic: if irest.is_empty() {
+                                None
+                            } else {
+                                Some(irest.to_string())
+                            },
+                            lang: req.lang.clone(),
+                            speak: req.speak,
+                            ..Default::default()
+                        },
+                        "clear" | "초기화" => MemoryActionReq {
+                            action: "clear_interests".to_string(),
+                            lang: req.lang.clone(),
+                            speak: req.speak,
+                            ..Default::default()
+                        },
+                        _ => MemoryActionReq {
+                            action: "hub".to_string(),
+                            page: Some(1),
+                            lang: req.lang.clone(),
+                            speak: req.speak,
+                            ..Default::default()
+                        },
+                    }
+                }
+                "export" | "md" | "markdown" | "내보내기" => MemoryActionReq {
+                    action: "export_markdown".to_string(),
+                    lang: req.lang.clone(),
+                    speak: false,
+                    ..Default::default()
+                },
+                _ => MemoryActionReq {
+                    action: "hub".to_string(),
+                    page: Some(0),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+            };
+            backend.on_memory_action(m_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -2613,6 +2921,36 @@ pub struct PromptActionReq {
     pub speak: bool,
     #[serde(default)]
     pub copy_only: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct MemoryActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub shell_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+struct MemoryQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    shell_id: Option<String>,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -4144,6 +4482,64 @@ async fn handle_post_prompts(
     }
 }
 
+async fn handle_get_memory(
+    State(st): State<AppState>,
+    Query(q): Query<MemoryQuery>,
+) -> Json<Value> {
+    let b = st.backend.clone();
+    let has_filter = q
+        .q
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        || q.shell_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+    let mut obj = tokio::task::spawn_blocking(move || {
+        if has_filter {
+            b.on_memory_action(MemoryActionReq {
+                action: "search".to_string(),
+                shell_id: q.shell_id,
+                query: q.q,
+                ..Default::default()
+            })
+            .unwrap_or_else(|_| b.get_memory())
+        } else {
+            b.get_memory()
+        }
+    })
+    .await
+    .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_memory(
+    State(st): State<AppState>,
+    Json(req): Json<MemoryActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_memory_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -4491,6 +4887,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/prompts",
                         get(handle_get_prompts).post(handle_post_prompts),
+                    )
+                    .route(
+                        "/api/memory",
+                        get(handle_get_memory).post(handle_post_memory),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

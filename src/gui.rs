@@ -874,7 +874,8 @@ impl GpuContext {
             width: phys_w.max(1),
             height: phys_h.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
+            // Double-buffered swapchain (latency=1) avoids allocating a 3rd Retina drawable per window.
+            desired_maximum_frame_latency: 1,
             alpha_mode: self.alpha_mode,
             view_formats: vec![],
         }
@@ -902,6 +903,7 @@ struct WindowSurface {
     surface: wgpu::Surface<'static>,
     window: Arc<Window>,
     config: wgpu::SurfaceConfiguration,
+    configured: bool,
     texture: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
     params_buffer: wgpu::Buffer,
@@ -931,7 +933,8 @@ impl WindowSurface {
     ) -> Self {
         let size = window.inner_size();
         let config = gpu.make_surface_config(size.width, size.height);
-        surface.configure(&gpu.device, &config);
+        // Defer `surface.configure` until first `render()` so initially hidden utility windows
+        // allocate zero Metal/GPU swapchain drawables while preserving OS `inner_size()`.
         let mut init_params = ShaderParams::idle(gpu.premul);
         init_params.pad1 = gpu.surface_is_srgb;
         init_params.pad2 = 1.0;
@@ -949,6 +952,7 @@ impl WindowSurface {
             surface,
             window,
             config,
+            configured: false,
             texture: None,
             bind_group: None,
             params_buffer,
@@ -999,7 +1003,9 @@ impl WindowSurface {
         if self.config.width != w || self.config.height != h {
             self.config.width = w;
             self.config.height = h;
-            self.surface.configure(&gpu.device, &self.config);
+            if self.configured {
+                self.surface.configure(&gpu.device, &self.config);
+            }
         }
     }
 
@@ -1156,6 +1162,9 @@ impl WindowSurface {
         self.texture = None;
         self.bind_group = None;
         self.tex_size = (0, 0);
+        if !self.multipart_active {
+            self.offscreen_target = None;
+        }
     }
 
     fn ensure_offscreen_target(&mut self, gpu: &GpuContext, w: u32, h: u32) {
@@ -1274,10 +1283,15 @@ impl WindowSurface {
         if !use_multipart && self.bind_group.is_none() {
             return;
         }
+        if !self.configured {
+            self.surface.configure(&gpu.device, &self.config);
+            self.configured = true;
+        }
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.surface.configure(&gpu.device, &self.config);
+                self.configured = true;
                 return;
             }
             Err(_) => return,
@@ -1385,12 +1399,10 @@ impl TextRenderer {
         #[cfg(target_os = "macos")]
         let mut font_system = {
             let mut db = cosmic_text::fontdb::Database::new();
+            // Pruned to the 5 actively-used system fonts (skips 17.3 MB of unused W6/SFNS/Helvetica).
             let curated_paths = [
                 "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-                "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
                 "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-                "/System/Library/Fonts/SFNS.ttf",
-                "/System/Library/Fonts/Helvetica.ttc",
                 "/System/Library/Fonts/Apple Symbols.ttf",
                 "/System/Library/Fonts/CJKSymbolsFallback.ttc",
                 "/System/Library/Fonts/Apple Color Emoji.ttc",
@@ -1534,24 +1546,36 @@ impl TextRenderer {
             return;
         }
         let stride = (bmp.width as usize) * 4;
-        self.scratch_buf.draw(
-            &mut self.font_system,
-            &mut self.swash_cache,
-            color,
-            |gx, gy, _gw, _gh, col| {
-                let (r, g, b, a) = col.as_rgba_tuple();
-                if a == 0 {
-                    return;
+        for run in self.scratch_buf.layout_runs() {
+            let line_y = run.line_y as i32;
+            for glyph in run.glyphs.iter() {
+                let physical_glyph = glyph.physical((0., 0.), 1.0);
+                let gx_base = x + physical_glyph.x;
+                if gx_base >= eff_x1 {
+                    break;
                 }
-                let px = x + gx;
-                let py = y + gy;
-                if px < eff_x0 || px >= eff_x1 || py < 0 || py >= bmp_h {
-                    return;
-                }
-                let didx = (py as usize) * stride + (px as usize) * 4;
-                bmp.blend_at_offset(didx, r, g, b, a);
-            },
-        );
+                let gy_base = y + line_y + physical_glyph.y;
+                let glyph_color = glyph.color_opt.unwrap_or(color);
+                self.swash_cache.with_pixels(
+                    &mut self.font_system,
+                    physical_glyph.cache_key,
+                    glyph_color,
+                    |ox, oy, col| {
+                        let (r, g, b, a) = col.as_rgba_tuple();
+                        if a == 0 {
+                            return;
+                        }
+                        let px = gx_base + ox;
+                        let py = gy_base + oy;
+                        if px < eff_x0 || px >= eff_x1 || py < 0 || py >= bmp_h {
+                            return;
+                        }
+                        let didx = (py as usize) * stride + (px as usize) * 4;
+                        bmp.blend_at_offset(didx, r, g, b, a);
+                    },
+                );
+            }
+        }
     }
 
     pub fn draw_text(
@@ -1589,31 +1613,51 @@ impl TextRenderer {
         let clip_bot = max_h
             .map(|h| (y + h.ceil() as i32).min(bmp_h))
             .unwrap_or(bmp_h);
-        let total_lines = self.scratch_buf.layout_runs().count();
         let off_y = y - scroll_px.round() as i32;
         let stride = (bmp.width as usize) * 4;
-        if clip_top < clip_bot {
-            self.scratch_buf.draw(
-                &mut self.font_system,
-                &mut self.swash_cache,
-                color,
-                |gx, gy, _gw, _gh, col| {
-                    let (r, g, b, a) = col.as_rgba_tuple();
-                    if a == 0 {
-                        return;
-                    }
-                    let py = off_y + gy;
-                    if py < clip_top || py >= clip_bot {
-                        return;
-                    }
-                    let px = x + gx;
-                    if px < 0 || px >= bmp_w {
-                        return;
-                    }
-                    let didx = (py as usize) * stride + (px as usize) * 4;
-                    bmp.blend_at_offset(didx, r, g, b, a);
-                },
-            );
+        let mut total_lines = 0usize;
+        for run in self.scratch_buf.layout_runs() {
+            total_lines += 1;
+            if clip_top >= clip_bot {
+                continue;
+            }
+            // Vertically clip-cull off-screen scrolled lines before rasterizing glyphs via swash.
+            let run_top = off_y + run.line_top.floor() as i32 - 4;
+            let run_bot = off_y + (run.line_top + run.line_height).ceil() as i32 + 4;
+            if run_bot < clip_top || run_top >= clip_bot {
+                continue;
+            }
+            let line_y = run.line_y as i32;
+            for glyph in run.glyphs.iter() {
+                let physical_glyph = glyph.physical((0., 0.), 1.0);
+                let gx_base = x + physical_glyph.x;
+                if gx_base >= bmp_w {
+                    continue;
+                }
+                let gy_base = off_y + line_y + physical_glyph.y;
+                let glyph_color = glyph.color_opt.unwrap_or(color);
+                self.swash_cache.with_pixels(
+                    &mut self.font_system,
+                    physical_glyph.cache_key,
+                    glyph_color,
+                    |ox, oy, col| {
+                        let (r, g, b, a) = col.as_rgba_tuple();
+                        if a == 0 {
+                            return;
+                        }
+                        let py = gy_base + oy;
+                        if py < clip_top || py >= clip_bot {
+                            return;
+                        }
+                        let px = gx_base + ox;
+                        if px < 0 || px >= bmp_w {
+                            return;
+                        }
+                        let didx = (py as usize) * stride + (px as usize) * 4;
+                        bmp.blend_at_offset(didx, r, g, b, a);
+                    },
+                );
+            }
         }
         (total_lines.max(1) as f32) * line_h
     }
@@ -3328,6 +3372,7 @@ enum MenuCommand {
     ToggleChalkboard,
     ShowSentinelSecurity,
     ShowPromptHub,
+    ShowMemoryVault,
     ShowRoutinesHub,
     ShowOrganizerHub,
     ShowMcpHub,
@@ -5401,6 +5446,37 @@ impl ServerBackend for GuiServerBackend {
             true,
         )
     }
+
+    fn get_memory(&self) -> Value {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        crate::memory_vault::vault_status_json(&self.config_store, None, None, lang)
+    }
+
+    fn on_memory_action(
+        &self,
+        req: crate::sstp_server::MemoryActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let act = req.action.trim().to_ascii_lowercase();
+        let (val, script_opt) = crate::sstp_server::execute_memory_action_with_store(
+            &self.config_store,
+            lang,
+            req,
+        )?;
+        if speak || act == "hub" {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6737,6 +6813,46 @@ impl AppRuntime {
         let _ = self
             .proxy
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn show_memory_vault_in_balloon(&mut self, page: usize) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let lang = self.effective_ui_lang();
+        let script =
+            crate::memory_vault::build_memory_hub_script(&self.config_store, None, page, lang);
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn export_memory_vault_markdown_gui(&mut self) {
+        let lang = self.effective_ui_lang();
+        let snap = crate::memory_vault::snapshot_for_shell(&self.config_store, None, None);
+        let md = crate::memory_vault::export_vault_markdown(&snap, lang);
+        if !self.smoke_mode {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(md);
+            }
+        }
+        let m_cnt = snap.memory_count;
+        let i_cnt = snap.interest_count;
+        let msg = match lang {
+            crate::i18n::UiLang::Ko => format!(
+                "\\_q\\0\\s[5]📋 기억·관심사 Markdown 복사 완료! (기억 {m_cnt}건 · 관심사 {i_cnt}건 · 시크릿 보호)\\q[🧠 보관함으로,__memory_hub__]\\_q\\e"
+            ),
+            crate::i18n::UiLang::Ja => format!(
+                "\\_q\\0\\s[5]📋 記憶・関心事の Markdown をコピーしたよ！（記憶 {m_cnt}件・関心 {i_cnt}件・機密保護済み）\\q[🧠 ボックスへ,__memory_hub__]\\_q\\e"
+            ),
+            crate::i18n::UiLang::En => format!(
+                "\\_q\\0\\s[5]📋 Copied Memory Vault Markdown! ({m_cnt} memories · {i_cnt} interests · redacted)\\q[🧠 Back to Vault,__memory_hub__]\\_q\\e"
+            ),
+        };
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
     }
 
     fn run_prompt_template_gui(
@@ -8511,6 +8627,126 @@ impl AppRuntime {
                     }
                 }
             }
+            "memory" => {
+                let trimmed = parsed.args.trim();
+                let mut parts = trimmed.split_whitespace();
+                let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+                let rest = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, r)| r.trim())
+                    .unwrap_or("");
+                match sub.as_str() {
+                    "add" | "upsert" | "save" | "추가" | "追加" => {
+                        let (title, content) = rest
+                            .split_once("::")
+                            .map(|(t, c)| (t.trim(), c.trim()))
+                            .unwrap_or((rest, ""));
+                        let res = if self.smoke_mode {
+                            if title.is_empty() || content.is_empty() {
+                                Err("Memory title and content are required.".to_string())
+                            } else {
+                                Ok(())
+                            }
+                        } else {
+                            crate::memory_vault::upsert_memory_safe(
+                                &self.config_store,
+                                None,
+                                title,
+                                content,
+                            )
+                            .map(|_| ())
+                        };
+                        match res {
+                            Ok(()) => self.show_memory_vault_in_balloon(0),
+                            Err(e) => {
+                                let safe_e = crate::morning_briefing::escape_sakura_plain(&e);
+                                let msg = format!("\\_q\\0\\s[4]🧠 {safe_e}\\_q\\e");
+                                let _ = self.proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                                    parse_dialogue(&msg),
+                                ));
+                            }
+                        }
+                    }
+                    "del" | "delete" | "rm" | "remove" | "삭제" | "削除" => {
+                        if !self.smoke_mode && !rest.is_empty() {
+                            let _ = crate::memory_vault::delete_memory_safe(
+                                &self.config_store,
+                                None,
+                                rest,
+                            );
+                        }
+                        self.show_memory_vault_in_balloon(0);
+                    }
+                    "clear" | "초기화" | "消去" => {
+                        let snap = crate::memory_vault::snapshot_for_shell(
+                            &self.config_store,
+                            None,
+                            None,
+                        );
+                        let confirm = crate::memory_vault::build_memory_clear_confirm_script(
+                            &snap.shell_id,
+                            snap.memory_count,
+                            lang,
+                        );
+                        let _ = self.proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                            parse_dialogue(&confirm),
+                        ));
+                    }
+                    "search" | "find" | "검색" | "検索" => {
+                        let snap = crate::memory_vault::snapshot_for_shell(
+                            &self.config_store,
+                            None,
+                            if rest.is_empty() { None } else { Some(rest) },
+                        );
+                        let script = crate::memory_vault::build_memory_hub_script_from_snapshot(
+                            &snap, 0, lang,
+                        );
+                        let _ = self.proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                            parse_dialogue(&script),
+                        ));
+                    }
+                    "interest" | "interests" | "관심사" | "関心" => {
+                        let mut ip = rest.split_whitespace();
+                        let isub = ip.next().unwrap_or("hub").to_ascii_lowercase();
+                        let irest = rest
+                            .split_once(char::is_whitespace)
+                            .map(|(_, r)| r.trim())
+                            .unwrap_or("");
+                        if !self.smoke_mode {
+                            match isub.as_str() {
+                                "add" | "추가" | "追加" => {
+                                    let _ = crate::memory_vault::add_interest_safe(
+                                        &self.config_store,
+                                        None,
+                                        irest,
+                                    );
+                                }
+                                "del" | "delete" | "rm" | "remove" | "삭제" | "削除" => {
+                                    let _ = crate::memory_vault::remove_interest_safe(
+                                        &self.config_store,
+                                        None,
+                                        irest,
+                                    );
+                                }
+                                "clear" | "초기화" => {
+                                    let _ = crate::memory_vault::clear_interests_safe(
+                                        &self.config_store,
+                                        None,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.show_memory_vault_in_balloon(1);
+                    }
+                    "export" | "md" | "markdown" | "내보내기" => {
+                        self.export_memory_vault_markdown_gui();
+                    }
+                    _ => {
+                        self.show_memory_vault_in_balloon(0);
+                    }
+                }
+            }
             _ => self.show_slash_palette_in_balloon(),
         }
         true
@@ -9606,6 +9842,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowPromptHub,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_memory_vault.to_string(),
+                cmd: MenuCommand::ShowMemoryVault,
+            });
+            rows.push(MenuRow {
                 label: ui_s.menu_routines.to_string(),
                 cmd: MenuCommand::ShowRoutinesHub,
             });
@@ -10118,6 +10358,11 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_prompt_hub.trim(),
             MenuCommand::ShowPromptHub,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_memory_vault.trim(),
+            MenuCommand::ShowMemoryVault,
         );
         add_item(
             &view_sub,
@@ -11142,6 +11387,9 @@ impl AppRuntime {
             }
             MenuCommand::ShowPromptHub => {
                 self.show_prompt_hub_in_balloon(0);
+            }
+            MenuCommand::ShowMemoryVault => {
+                self.show_memory_vault_in_balloon(0);
             }
             MenuCommand::ShowRoutinesHub => {
                 self.show_routines_hub_in_balloon();
@@ -12529,6 +12777,54 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.show_prompt_hub_in_balloon(0);
+                        } else if cid == "__memory_hub__" || cid == "__slash_cmd_memory__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_memory_vault_in_balloon(0);
+                        } else if cid == "__memory_hub_interests__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_memory_vault_in_balloon(1);
+                        } else if cid == "__memory_export_md__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.export_memory_vault_markdown_gui();
+                        } else if cid == "__memory_confirm_clear__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let snap = crate::memory_vault::snapshot_for_shell(
+                                &self.config_store,
+                                None,
+                                None,
+                            );
+                            let confirm = crate::memory_vault::build_memory_clear_confirm_script(
+                                &snap.shell_id,
+                                snap.memory_count,
+                                self.effective_ui_lang(),
+                            );
+                            let _ = self.proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                                parse_dialogue(&confirm),
+                            ));
+                        } else if cid == "__memory_do_clear__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            if !self.smoke_mode {
+                                let _ = crate::memory_vault::clear_memories_safe(
+                                    &self.config_store,
+                                    None,
+                                );
+                            }
+                            self.show_memory_vault_in_balloon(0);
+                        } else if cid == "__memory_del_latest__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            if !self.smoke_mode {
+                                let _ = crate::memory_vault::delete_latest_memory_safe(
+                                    &self.config_store,
+                                    None,
+                                );
+                            }
+                            self.show_memory_vault_in_balloon(0);
                         } else if cid == "__prompt_more__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -14127,6 +14423,13 @@ impl AppRuntime {
                     let (_, tools_mcp_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
                     let _ = tools_mcp_bmp
                         .save_png(&proof_dir.join("proof-menu-tools-mcphub-ko.png"));
+                    m.hovered_idx = m
+                        .rows
+                        .iter()
+                        .position(|r| matches!(r.cmd, MenuCommand::ShowMemoryVault));
+                    let (_, tools_mem_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
+                    let _ = tools_mem_bmp
+                        .save_png(&proof_dir.join("proof-menu-tools-memory-ko.png"));
                 }
                 self.expanded_menu_section = prev_sec;
 
@@ -14559,6 +14862,75 @@ impl AppRuntime {
                     let _ = sb
                         .last_render_bmp
                         .save_png(&proof_dir.join("proof-prompt-hub-more-ko.png"));
+                }
+
+                // SPEC-AI-11: In-memory Inspectable Persistent Memory & Interest Vault Hub proofs (page 0 & page 1)
+                let demo_mem_snap = crate::memory_vault::MemoryVaultSnapshot {
+                    shell_id: "neo_default".to_string(),
+                    memory_count: 3,
+                    max_memories: crate::config_store::MAX_MEMORIES_PER_SHELL,
+                    interest_count: 4,
+                    max_interests: crate::config_store::MAX_INTEREST_TOPICS,
+                    query: String::new(),
+                    memories: vec![
+                        crate::memory_vault::MemoryVaultItem {
+                            index: 2,
+                            title: "작업 선호 스타일".to_string(),
+                            content: "100% Safe Rust, 간결한 핵심 요약과 로컬 우선 설계를 선호".to_string(),
+                            preview: "100% Safe Rust, 간결한 핵심 요약과 로컬 우선 설계를 선호".to_string(),
+                            updated_at: "2026-12-29T01:00:00Z".to_string(),
+                            redacted: false,
+                        },
+                        crate::memory_vault::MemoryVaultItem {
+                            index: 1,
+                            title: "아침 루틴".to_string(),
+                            content: "매일 08:30 데일리 브리핑과 25분 포모도로 집중으로 시작".to_string(),
+                            preview: "매일 08:30 데일리 브리핑과 25분 포모도로 집중으로 시작".to_string(),
+                            updated_at: "2026-12-28T23:40:00Z".to_string(),
+                            redacted: false,
+                        },
+                        crate::memory_vault::MemoryVaultItem {
+                            index: 0,
+                            title: "호칭과 말투".to_string(),
+                            content: "한국어 친근한 비서 톤, 코드 리뷰 시 안전성·성능 우선".to_string(),
+                            preview: "한국어 친근한 비서 톤, 코드 리뷰 시 안전성·성능 우선".to_string(),
+                            updated_at: "2026-12-27T09:15:00Z".to_string(),
+                            redacted: false,
+                        },
+                    ],
+                    interests: vec![
+                        "Rust".to_string(),
+                        "로컬 AI".to_string(),
+                        "Live2D".to_string(),
+                        "MCP 에이전트".to_string(),
+                    ],
+                    storage_file: "config.json".to_string(),
+                };
+                let mem_hub_p0 = crate::memory_vault::build_memory_hub_script_from_snapshot(
+                    &demo_mem_snap,
+                    0,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&mem_hub_p0));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-memory-vault-hub-ko.png"));
+                }
+                let mem_hub_p1 = crate::memory_vault::build_memory_hub_script_from_snapshot(
+                    &demo_mem_snap,
+                    1,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&mem_hub_p1));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-memory-vault-interests-ko.png"));
                 }
 
                 if let Some(ref gpu) = self.gpu {
@@ -15605,6 +15977,53 @@ impl AppRuntime {
                 .contains("Hello NanikaAi")
             {
                 return Err(format!("MCP prompts/get 응답 이상: {mcp_pr_get}"));
+            }
+
+            // SPEC-AI-11 Live HTTP /api/memory & MCP nanikaai_memory + nanikaai://memory check
+            let mem_get: Value = client
+                .get(format!("http://127.0.0.1:{}/api/memory", srv.http_port))
+                .send()
+                .map_err(|e| format!("HTTP GET /api/memory 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("HTTP GET /api/memory JSON 오류: {e}"))?;
+            if mem_get["ok"] != true || mem_get["secret_guard"] != true {
+                return Err(format!("GET /api/memory 응답 이상: {mem_get}"));
+            }
+            let fake_secret = ["ghp", "_1234567890abcdefghijklmnopqrstuvwx"].concat();
+            let mem_secret_status = client
+                .post(format!("http://127.0.0.1:{}/api/memory", srv.http_port))
+                .json(&json!({
+                    "action": "upsert",
+                    "shell_id": "__smoke_mem_vault__",
+                    "title": "BlockedToken",
+                    "content": fake_secret
+                }))
+                .send()
+                .map_err(|e| format!("POST /api/memory 시크릿 차단 검증 실패: {e}"))?
+                .status();
+            if mem_secret_status != reqwest::StatusCode::BAD_REQUEST {
+                return Err(format!(
+                    "POST /api/memory 시크릿 저장 400 차단 실패: {mem_secret_status}"
+                ));
+            }
+            let mcp_mem_res: Value = client
+                .post(format!("http://127.0.0.1:{}/mcp", srv.http_port))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9905,
+                    "method": "resources/read",
+                    "params": { "uri": "nanikaai://memory" }
+                }))
+                .send()
+                .map_err(|e| format!("MCP nanikaai://memory 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("MCP nanikaai://memory JSON 오류: {e}"))?;
+            if !mcp_mem_res["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("\"secret_guard\"")
+            {
+                return Err(format!("MCP nanikaai://memory 응답 이상: {mcp_mem_res}"));
             }
 
             // TCP SSTP/1.4 test

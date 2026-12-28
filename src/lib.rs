@@ -20,6 +20,7 @@ pub mod live2d_rig;
 pub mod local_rag;
 pub mod mcp_client;
 pub mod mcp_server;
+pub mod memory_vault;
 pub mod morning_briefing;
 pub mod narrator;
 pub mod prompt_templates;

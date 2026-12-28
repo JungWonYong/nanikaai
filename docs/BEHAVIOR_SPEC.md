@@ -1,7 +1,7 @@
 # 何か藍 (`NanikaAi`) — 現行動作仕様および自動検証基準 (`BEHAVIOR_SPEC`)
 
-- **Document Version**: `v1.39.0`
-- **Target Software**: `nanikaai` `v0.1.35+`
+- **Document Version**: `v1.40.0`
+- **Target Software**: `nanikaai` `v0.1.36+`
 - **Purpose**: テスト実行前の機密・個人情報・AI指示配置境界検査（Phase 0）、改修後の自動動作確認テスト（`cargo test` / `--smoke-test` / 静的監査）における合否基準、変更内容に応じた検証ティアおよび結果報告様式を定義する。
 
 ---
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 現行動作仕様および判定基準一覧（72 項目）
+## 2. 現行動作仕様および判定基準一覧（73 項目）
 
 | 仕様 ID | 領域 | 期待される現行動作（仕様） | 合格基準（パス条件） | 検証手段 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -95,6 +95,7 @@
 | `SPEC-AI-09` | ローカル AI ハードウェア自動適合診断＆承認モデル 1 クリック推奨ハブ（`src/hw_advisor.rs`） | 100% Safe Rust の完全オフラインモジュール（`OnceLock` キャッシュ・外部通信ゼロ）で PC の RAM・論理 CPU コア・OS/アーキテクチャを診断し、承認済みローカルモデルカタログ（8 種・全件 `assert_allowed_model` 適合・禁止モデル排除）の推定メモリ占有・適合ティア（最適/快適/注意/超過）・役割別推奨プリセットを算出すること。設定パネル Tab 3 にリアルタイム適合要約と `[🔍 PCスペック適合診断・推奨モデルハブ]`（`btn_hw_advisor`）、吹き出し 1 クリック推奨ハブ、`/models` スラッシュコマンド（19 種目）、HTTP `GET/POST /api/models/advisor`（禁止/不正モデル `400` 遮断・`api_key` 保持）、および MCP `nanikaai_model_advisor`（26 ツール目）・`nanikaai://models/advisor`（18 リソース目）を提供すること | カタログ全件 `assert_allowed_model` 通過、8GB/16GB/48GB 別の適合ティア・役割別プリセット算出、禁止モデル（`qwen`/`deepseek` 等）の `400` 遮断、設定パネル Tab 3 `btn_hw_advisor` ヒット判定、`/models` 解析＆`Tab` 補完、HTTP `/api/models/advisor` および MCP 26 ツール・18 リソース全件が PASS すること | `behavior_spec` (`spec_ai_09_hardware_fit_model_advisor_ui_slash_api_and_mcp`) / unit tests |
 | `SPEC-AGT-06` | Sentinel 常時許可ポリシー 1 クリック管理＆シークレット保護監査ログビューア（`src/agent_secretary.rs`） | 100% Safe Rust で作業黒板ヘッダーに有効常時許可件数バッジ（`[🛡 N]` / `[← 作業]`）とインラインセキュリティインスペクターを統合し、`agent_policy.json` の常時許可ルールを行別 `[✕ 解除]`・`[🧹 全解除]` で即時撤回、および `agent_audit.json` のシークレットマスク済み監査ログ（`[REDACTED]` 強調・決定フィルタ・Markdown レポートコピー）を最小幅 `520px` でも非重畳で閲覧できること。無スクロール吹き出しハブ（`__agent_policy_hub__`）、`/policy` スラッシュコマンド（20 種目・`/do policy` 互換）、右クリック/トレイメニュー、HTTP `GET/POST /api/agent/security`（不正アクション/空キー `400` 遮断）、および MCP `nanikaai_sentinel_security`（27 ツール目）・`nanikaai://agent/security`（19 リソース目）を提供すること | 単体撤回・全解除・シークレット非露出（`[REDACTED]` 保護）、最小幅 `520px` 非重畳ヒット判定、無スクロール吹き出し（`\q` 間改行ゼロ）、`/policy` 解析＆`Tab` 補完、HTTP `GET/POST /api/agent/security`（正常 `200`・不正 `400`）および MCP 27 ツール・19 リソース全件が PASS すること | `behavior_spec` (`spec_agt_06_sentinel_security_policy_and_audit_inspector_api_mcp`) / unit tests |
 | `SPEC-AI-10` | 再利用プロンプトテンプレート＆ローカルワークフローマクロハブ＋MCP ネイティブ `prompts/list`・`prompts/get`（`src/prompt_templates.rs`） | 100% Safe Rust の完全オフラインモジュールで 6 種の内蔵プリセット（`summarize`・`translate`・`code_review`・`commit_msg`・`polish_email`・`meeting_actions`）と最大 64 件のユーザーカスタムテンプレート（`~/.nanikaai/prompt_templates.json` 原子的保存）を管理し、`{{input}}`（空時クリップボード自動フォールバック）・`{{clipboard}}`・`{{lang}}` 変数展開とプレビューのシークレット自動マスク（`[REDACTED]`）、内蔵 ID 上書き・削除の厳格 `400` 拒否、無スクロール 2 ページ吹き出しハブ（`__prompt_hub__`）、21 種目 `/prompt` スラッシュコマンド（`Tab` 自動補完）、右クリック/トレイメニュー、HTTP `GET/POST /api/prompts`、および MCP `initialize` `capabilities.prompts` 宣言・ネイティブ `prompts/list`・`prompts/get`・28 ツール目 `nanikaai_prompt_templates`・20 リソース目 `nanikaai://prompts` を提供すること | 内蔵 6 種＋カスタム CRUD 原子永続化・内蔵保護 `400` 拒否・クリップボードフォールバック＆シークレット `[REDACTED]` マスク、無スクロール吹き出し（`\q` 間改行ゼロ・`U+2715` ゼロ）、`/prompt` 解析＆`Tab` 補完、HTTP `GET/POST /api/prompts`（正常 `200`・不正 `400`）および MCP `prompts/list`・`prompts/get`・28 ツール・20 リソース全件が PASS すること | `behavior_spec` (`spec_ai_10_reusable_prompt_templates_and_mcp_prompts_protocol`) / unit tests |
+| `SPEC-AI-11` | 透明な長期記憶・関心事保管ボックス（Inspectable Persistent Memory & Interest Vault、`src/memory_vault.rs`） | 100% Safe Rust の完全オフラインモジュールおよび `ConfigStore` 拡張により、シェル（ゴースト）別の長期記憶（上限 128 件/シェル）および会話関心事（上限 16 件/シェル）を一覧・キーワード検索・追加/更新・個別削除・2 段階確認付き全消去・GFM Markdown 出力できること。保存時の API キー・トークン・秘密鍵混入を事前 `400` 遮断し、読取・プレビュー・Markdown・MCP 応答では既存データを含め常に `[REDACTED]` 自動マスクを保証すること。無スクロール 2 ページ吹き出しハブ（`__memory_hub__` / `__memory_hub_interests__`）、22 種目 `/memory` スラッシュコマンド（`Tab` 自動補完）、右クリック/トレイツールメニュー、HTTP `GET/POST /api/memory`、および MCP 29 ツール目 `nanikaai_memory`・21 リソース目 `nanikaai://memory` を提供すること | シークレット保存事前 `400` 遮断・既存機密 `[REDACTED]` マスク・シェル別完全分離・Markdown 出力、無スクロール吹き出し（`\q` 間改行ゼロ・`U+2715` ゼロ）、`/memory` 解析＆`Tab` 補完、HTTP `GET/POST /api/memory`（正常 `200`・不正/機密 `400`）および MCP 29 ツール・21 リソース全件が PASS すること | `behavior_spec` (`spec_ai_11_inspectable_memory_and_interest_vault_api_slash_and_mcp`) / unit tests |
 
 ---
 
