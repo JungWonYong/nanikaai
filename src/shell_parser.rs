@@ -286,51 +286,50 @@ impl RgbaBitmap {
             let d_row = ((dst_y + sy) as usize) * dst_stride + dx_off;
             let s_slice = &src.data[s_row..s_row + span_bytes];
             let d_slice = &mut self.data[d_row..d_row + span_bytes];
-            for i in 0..span_px {
-                let o = i * 4;
-                let sa = s_slice[o + 3] as u32;
+            for (sp, dp) in s_slice.chunks_exact(4).zip(d_slice.chunks_exact_mut(4)) {
+                let sa = sp[3] as u32;
                 if sa == 0 {
                     continue;
                 }
                 if sa == 255 {
-                    d_slice[o..o + 4].copy_from_slice(&s_slice[o..o + 4]);
+                    dp.copy_from_slice(sp);
                     continue;
                 }
-                let da = d_slice[o + 3] as u32;
+                let da = dp[3] as u32;
                 if da == 0 {
-                    d_slice[o..o + 4].copy_from_slice(&s_slice[o..o + 4]);
+                    dp.copy_from_slice(sp);
                     continue;
                 }
-                let sr = s_slice[o] as u32;
-                let sg = s_slice[o + 1] as u32;
-                let sb = s_slice[o + 2] as u32;
-                let dr = d_slice[o] as u32;
-                let dg = d_slice[o + 1] as u32;
-                let db = d_slice[o + 2] as u32;
+                let sr = sp[0] as u32;
+                let sg = sp[1] as u32;
+                let sb = sp[2] as u32;
+                let dr = dp[0] as u32;
+                let dg = dp[1] as u32;
+                let db = dp[2] as u32;
 
                 let inv_sa = 255 - sa;
                 if da == 255 {
                     let rx = sr * sa + dr * inv_sa + 128;
                     let gx = sg * sa + dg * inv_sa + 128;
                     let bx = sb * sa + db * inv_sa + 128;
-                    d_slice[o] = ((rx + (rx >> 8)) >> 8) as u8;
-                    d_slice[o + 1] = ((gx + (gx >> 8)) >> 8) as u8;
-                    d_slice[o + 2] = ((bx + (bx >> 8)) >> 8) as u8;
+                    dp[0] = ((rx + (rx >> 8)) >> 8) as u8;
+                    dp[1] = ((gx + (gx >> 8)) >> 8) as u8;
+                    dp[2] = ((bx + (bx >> 8)) >> 8) as u8;
                     continue;
                 }
                 let da_t = da * inv_sa + 128;
                 let da_inv = (da_t + (da_t >> 8)) >> 8;
                 let out_a = sa + da_inv;
                 if out_a == 0 {
-                    d_slice[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    dp.copy_from_slice(&[0, 0, 0, 0]);
                 } else {
                     let r_num = sr * sa + dr * da_inv;
                     let g_num = sg * sa + dg * da_inv;
                     let b_num = sb * sa + db * da_inv;
-                    d_slice[o] = (r_num / out_a).min(255) as u8;
-                    d_slice[o + 1] = (g_num / out_a).min(255) as u8;
-                    d_slice[o + 2] = (b_num / out_a).min(255) as u8;
-                    d_slice[o + 3] = out_a.min(255) as u8;
+                    dp[0] = (r_num / out_a).min(255) as u8;
+                    dp[1] = (g_num / out_a).min(255) as u8;
+                    dp[2] = (b_num / out_a).min(255) as u8;
+                    dp[3] = out_a.min(255) as u8;
                 }
             }
         }
@@ -996,6 +995,16 @@ pub fn load_ukagaka_rgba_opts(
     use_self_alpha: Option<bool>,
     raw_asis: bool,
 ) -> Option<RgbaBitmap> {
+    load_ukagaka_rgba_with_pna_scan(png_path, pna_path, use_self_alpha, raw_asis, true)
+}
+
+pub fn load_ukagaka_rgba_with_pna_scan(
+    png_path: &Path,
+    pna_path: Option<&Path>,
+    use_self_alpha: Option<bool>,
+    raw_asis: bool,
+    allow_pna_dir_scan: bool,
+) -> Option<RgbaBitmap> {
     let raw_im = open_image_guessed(png_path)?;
     let has_native_alpha = raw_im.color().has_alpha();
     let (w, h) = raw_im.dimensions();
@@ -1005,7 +1014,12 @@ pub fn load_ukagaka_rgba_opts(
         return Some(RgbaBitmap { width: w, height: h, data });
     }
 
-    if let Some(pna) = find_companion_pna(png_path, pna_path) {
+    let resolved_pna = if allow_pna_dir_scan {
+        find_companion_pna(png_path, pna_path)
+    } else {
+        pna_path.filter(|p| p.is_file()).map(Path::to_path_buf)
+    };
+    if let Some(pna) = resolved_pna {
         if let Some(pna_im) = open_image_guessed(&pna) {
             if pna_im.dimensions() == (w, h) {
                 let gray = pna_im.into_luma8();
@@ -1166,6 +1180,7 @@ pub struct ShellManifest {
     size_cache: HashMap<i32, Option<(u32, u32)>>,
     opaque_height_cache: HashMap<i32, Option<i32>>,
     overlay_ids_cache: Option<HashSet<i32>>,
+    has_pna_files: bool,
 }
 
 impl ShellManifest {
@@ -1432,11 +1447,12 @@ impl ShellManifest {
                     continue;
                 }
                 let raw_asis = elem.method == "asis";
-                let layer = load_ukagaka_rgba_opts(
+                let layer = load_ukagaka_rgba_with_pna_scan(
                     &epath,
                     None,
                     self.descript.use_self_alpha,
                     raw_asis,
+                    self.has_pna_files,
                 )?;
                 let ox = elem.x.max(0) as u32;
                 let oy = elem.y.max(0) as u32;
@@ -1479,11 +1495,12 @@ impl ShellManifest {
         if canvas.is_none() {
             if let Some(ref img_path) = sdef.image_path {
                 if img_path.is_file() {
-                    canvas = load_ukagaka_rgba_opts(
+                    canvas = load_ukagaka_rgba_with_pna_scan(
                         img_path,
                         sdef.pna_path.as_deref(),
                         self.descript.use_self_alpha,
                         false,
+                        self.has_pna_files,
                     );
                 }
             }
@@ -2416,6 +2433,13 @@ impl ShellManager {
             }
         }
 
+        let has_pna_files = !pna_map.is_empty()
+            || dir_files.iter().any(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pna"))
+            });
+
         Ok(ShellManifest {
             shell_id: chosen.id.clone(),
             dir_path: sdir,
@@ -2426,6 +2450,7 @@ impl ShellManager {
             size_cache: HashMap::new(),
             opaque_height_cache: HashMap::new(),
             overlay_ids_cache: None,
+            has_pna_files,
         })
     }
 }

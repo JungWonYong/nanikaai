@@ -358,6 +358,251 @@ pub trait ServerBackend: Send + Sync + 'static {
         execute_memory_action_with_store(&store, crate::i18n::UiLang::En, req)
             .map(|(val, _)| val)
     }
+    fn get_workspace(&self) -> Value {
+        let dir = crate::config_store::default_user_data_dir();
+        let store = crate::config_store::ConfigStore::new(Some(dir.clone()));
+        let folders = store.get().knowledge_folders;
+        crate::workspace_anchor::workspace_status_json(&dir, &folders, crate::i18n::UiLang::En, false)
+    }
+    fn on_workspace_action(&self, req: WorkspaceActionReq) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        let store = crate::config_store::ConfigStore::new(Some(dir.clone()));
+        let folders = store.get().knowledge_folders;
+        execute_workspace_action_with_dir(&dir, &folders, crate::i18n::UiLang::En, req, true)
+            .map(|(val, _)| val)
+    }
+}
+
+pub fn execute_workspace_action_with_dir(
+    config_dir: &std::path::Path,
+    knowledge_folders: &[String],
+    default_lang: crate::i18n::UiLang,
+    req: WorkspaceActionReq,
+    persist: bool,
+) -> Result<(Value, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+
+    let act = req.action.trim().to_ascii_lowercase();
+    let eff = if act.is_empty() { "list" } else { act.as_str() };
+    let page = req.page.unwrap_or(0).min(1);
+
+    match eff {
+        "list" | "status" | "hub" | "active" => {
+            let mut val = crate::workspace_anchor::workspace_status_json(
+                config_dir,
+                knowledge_folders,
+                lang,
+                false,
+            );
+            let script = if req.speak || eff == "hub" {
+                Some(crate::workspace_anchor::build_workspace_hub_script(
+                    config_dir,
+                    knowledge_folders,
+                    page,
+                    lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!(eff));
+                map.insert("page".to_string(), json!(page));
+                if let Some(ref sc) = script {
+                    map.insert("hub_script".to_string(), json!(sc));
+                }
+            }
+            Ok((val, script))
+        }
+        "pin" | "add" | "upsert" => {
+            let path = req.path.as_deref().unwrap_or("");
+            let tags = req.tags.unwrap_or_default();
+            let set_active = req.set_active.unwrap_or(true);
+            let pinned = crate::workspace_anchor::pin_workspace(
+                config_dir,
+                path,
+                req.name.as_deref(),
+                req.note.as_deref(),
+                &tags,
+                set_active,
+                persist,
+            )?;
+            let mut val = crate::workspace_anchor::workspace_status_json(
+                config_dir,
+                knowledge_folders,
+                lang,
+                false,
+            );
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("pin"));
+                map.insert("pinned_id".to_string(), json!(pinned.id));
+                map.insert("pinned_name".to_string(), json!(pinned.name));
+                map.insert("pinned_display_path".to_string(), json!(pinned.display_path));
+            }
+            let script = if req.speak {
+                Some(crate::workspace_anchor::build_workspace_hub_script(
+                    config_dir,
+                    knowledge_folders,
+                    0,
+                    lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "select" | "use" | "activate" => {
+            let target = req
+                .id
+                .as_deref()
+                .or(req.name.as_deref())
+                .unwrap_or("");
+            let chosen = crate::workspace_anchor::select_workspace(config_dir, target, persist)?;
+            let mut val = crate::workspace_anchor::workspace_status_json(
+                config_dir,
+                knowledge_folders,
+                lang,
+                false,
+            );
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("select"));
+                map.insert("selected_id".to_string(), json!(chosen.id));
+                map.insert("selected_name".to_string(), json!(chosen.name));
+            }
+            let script = if req.speak {
+                Some(crate::workspace_anchor::build_workspace_hub_script(
+                    config_dir,
+                    knowledge_folders,
+                    0,
+                    lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "note" | "annotate" => {
+            let target = req.id.as_deref().or(req.name.as_deref());
+            let note = req.note.as_deref().unwrap_or("");
+            let updated =
+                crate::workspace_anchor::update_workspace_note(config_dir, target, note, persist)?;
+            let mut val = crate::workspace_anchor::workspace_status_json(
+                config_dir,
+                knowledge_folders,
+                lang,
+                false,
+            );
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("note"));
+                map.insert("updated_id".to_string(), json!(updated.id));
+                map.insert("updated_note".to_string(), json!(updated.note));
+            }
+            let script = if req.speak {
+                Some(crate::workspace_anchor::build_workspace_hub_script(
+                    config_dir,
+                    knowledge_folders,
+                    0,
+                    lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "unpin" | "delete" | "del" | "remove" => {
+            let target = req
+                .id
+                .as_deref()
+                .or(req.name.as_deref())
+                .unwrap_or("");
+            let removed = crate::workspace_anchor::unpin_workspace(config_dir, target, persist)?;
+            let mut val = crate::workspace_anchor::workspace_status_json(
+                config_dir,
+                knowledge_folders,
+                lang,
+                false,
+            );
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("unpin"));
+                map.insert("removed".to_string(), json!(removed));
+                map.insert("target".to_string(), json!(target.trim()));
+            }
+            let script = if req.speak {
+                Some(crate::workspace_anchor::build_workspace_hub_script(
+                    config_dir,
+                    knowledge_folders,
+                    0,
+                    lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "scan" | "rescan" | "refresh" => {
+            let target = req.id.as_deref().or(req.name.as_deref());
+            let _ = crate::workspace_anchor::rescan_workspaces(config_dir, target, persist)?;
+            let mut val = crate::workspace_anchor::workspace_status_json(
+                config_dir,
+                knowledge_folders,
+                lang,
+                false,
+            );
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("scan"));
+            }
+            let script = if req.speak {
+                Some(crate::workspace_anchor::build_workspace_hub_script(
+                    config_dir,
+                    knowledge_folders,
+                    0,
+                    lang,
+                ))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "clear" => {
+            let removed_count = crate::workspace_anchor::clear_workspaces(config_dir, persist)?;
+            let mut val = crate::workspace_anchor::workspace_status_json(
+                config_dir,
+                knowledge_folders,
+                lang,
+                false,
+            );
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("clear"));
+                map.insert("removed_count".to_string(), json!(removed_count));
+            }
+            Ok((val, None))
+        }
+        "export_markdown" | "export" => {
+            let snap = crate::workspace_anchor::snapshot_workspaces(config_dir, knowledge_folders);
+            let markdown = crate::workspace_anchor::export_workspace_markdown(&snap, lang);
+            let mut val = crate::workspace_anchor::workspace_status_json(
+                config_dir,
+                knowledge_folders,
+                lang,
+                false,
+            );
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("export_markdown"));
+                map.insert("markdown".to_string(), json!(markdown));
+            }
+            Ok((val, None))
+        }
+        other => Err(format!(
+            "Unsupported workspace action: '{other}'. Expected list, hub, active, pin, select, note, unpin, scan, clear, or export_markdown."
+        )),
+    }
 }
 
 pub fn execute_memory_action_with_store(
@@ -2581,6 +2826,107 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_memory_action(m_req)?
         }
+        "workspace" => {
+            let trimmed = parsed.args.trim();
+            let mut parts = trimmed.split_whitespace();
+            let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+            let rest_after_sub = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            let w_req = match sub.as_str() {
+                "list" | "status" | "목록" | "一覧" => WorkspaceActionReq {
+                    action: "list".to_string(),
+                    page: Some(1),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "active" | "current" | "활성" => WorkspaceActionReq {
+                    action: "active".to_string(),
+                    page: Some(0),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "pin" | "add" | "추가" | "追加" => {
+                    let (raw_path, name_opt) = rest_after_sub
+                        .split_once(char::is_whitespace)
+                        .map(|(p, n)| (p.trim(), Some(n.trim().to_string()).filter(|s| !s.is_empty())))
+                        .unwrap_or((rest_after_sub, None));
+                    WorkspaceActionReq {
+                        action: "pin".to_string(),
+                        path: if raw_path.is_empty() {
+                            None
+                        } else {
+                            Some(raw_path.to_string())
+                        },
+                        name: name_opt,
+                        set_active: Some(true),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    }
+                }
+                "use" | "select" | "switch" | "전환" | "切替" => WorkspaceActionReq {
+                    action: "select".to_string(),
+                    id: if rest_after_sub.is_empty() {
+                        None
+                    } else {
+                        Some(rest_after_sub.to_string())
+                    },
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "note" | "메모" | "メモ" => WorkspaceActionReq {
+                    action: "note".to_string(),
+                    note: Some(rest_after_sub.to_string()),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "unpin" | "del" | "delete" | "rm" | "remove" | "해제" | "削除" => {
+                    WorkspaceActionReq {
+                        action: "unpin".to_string(),
+                        id: if rest_after_sub.is_empty() {
+                            None
+                        } else {
+                            Some(rest_after_sub.to_string())
+                        },
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    }
+                }
+                "scan" | "rescan" | "refresh" | "재스캔" => WorkspaceActionReq {
+                    action: "scan".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "export" | "md" | "markdown" | "내보내기" => WorkspaceActionReq {
+                    action: "export_markdown".to_string(),
+                    lang: req.lang.clone(),
+                    speak: false,
+                    ..Default::default()
+                },
+                "clear" | "초기화" | "消去" => WorkspaceActionReq {
+                    action: "clear".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                _ => WorkspaceActionReq {
+                    action: "hub".to_string(),
+                    page: Some(0),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+            };
+            backend.on_workspace_action(w_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -2951,6 +3297,30 @@ struct MemoryQuery {
     q: Option<String>,
     #[serde(default)]
     shell_id: Option<String>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct WorkspaceActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub set_active: Option<bool>,
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -4540,6 +4910,40 @@ async fn handle_post_memory(
     }
 }
 
+async fn handle_get_workspace(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_workspace())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_workspace(
+    State(st): State<AppState>,
+    Json(req): Json<WorkspaceActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_workspace_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -4891,6 +5295,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/memory",
                         get(handle_get_memory).post(handle_post_memory),
+                    )
+                    .route(
+                        "/api/workspace",
+                        get(handle_get_workspace).post(handle_post_workspace),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

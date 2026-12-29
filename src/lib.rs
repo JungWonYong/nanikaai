@@ -31,3 +31,4 @@ pub mod slash_commands;
 pub mod sstp_server;
 pub mod task_diary;
 pub mod wellness_guard;
+pub mod workspace_anchor;

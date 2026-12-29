@@ -883,9 +883,9 @@ impl GpuContext {
 }
 
 struct GpuPartLayer {
-    texture: wgpu::Texture,
+    texture: Option<wgpu::Texture>,
     uniform_buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    bind_group: Option<wgpu::BindGroup>,
     tex_size: (u32, u32),
     last_uniform_bytes: [u8; 64],
     visible: bool,
@@ -1027,49 +1027,19 @@ impl WindowSurface {
             self.part_layers.clear();
             for part in &mut rig.parts {
                 let part_visible = part.uniform.meta[0] >= 0.5;
-                // Allocate 1x1 placeholder GPU textures first; exact tight-ROI cropped textures
-                // are created on-demand during the visible `dirty_gpu` upload pass below (~90% less VRAM).
-                let (bw, bh) = (1u32, 1u32);
-                let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("part-layer-tex"),
-                    size: wgpu::Extent3d {
-                        width: bw,
-                        height: bh,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: gpu.texture_format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                // Defer GPU texture & bind-group allocation until a part is actually visible,
+                // avoiding throwaway 1x1 textures and never allocating VRAM for hidden parts.
                 let init_uniform_bytes = part.uniform.to_bytes();
                 let uniform_buffer = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("part-uniform-buf"),
                     contents: &init_uniform_bytes,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 });
-                let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("part-layer-bg"),
-                    layout: &gpu.part_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: uniform_buffer.as_entire_binding(),
-                        },
-                    ],
-                });
                 self.part_layers.push(GpuPartLayer {
-                    texture: tex,
+                    texture: None,
                     uniform_buffer,
-                    bind_group,
-                    tex_size: (bw, bh),
+                    bind_group: None,
+                    tex_size: (0, 0),
                     last_uniform_bytes: init_uniform_bytes,
                     visible: part_visible,
                 });
@@ -1094,7 +1064,7 @@ impl WindowSurface {
                 part.sync_crop_uniform();
                 let bw = part.current_bitmap.width.max(1);
                 let bh = part.current_bitmap.height.max(1);
-                if gpu_layer.tex_size != (bw, bh) {
+                if gpu_layer.texture.is_none() || gpu_layer.tex_size != (bw, bh) {
                     let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("part-layer-tex"),
                         size: wgpu::Extent3d {
@@ -1110,42 +1080,46 @@ impl WindowSurface {
                         view_formats: &[],
                     });
                     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                    gpu_layer.bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("part-layer-bg"),
-                        layout: &gpu.part_bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: gpu_layer.uniform_buffer.as_entire_binding(),
-                            },
-                        ],
-                    });
-                    gpu_layer.texture = tex;
+                    gpu_layer.bind_group = Some(gpu.device.create_bind_group(
+                        &wgpu::BindGroupDescriptor {
+                            label: Some("part-layer-bg"),
+                            layout: &gpu.part_bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: gpu_layer.uniform_buffer.as_entire_binding(),
+                                },
+                            ],
+                        },
+                    ));
+                    gpu_layer.texture = Some(tex);
                     gpu_layer.tex_size = (bw, bh);
                 }
-                gpu.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &gpu_layer.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &part.current_bitmap.data,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * bw),
-                        rows_per_image: Some(bh),
-                    },
-                    wgpu::Extent3d {
-                        width: bw,
-                        height: bh,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                if let Some(ref tex) = gpu_layer.texture {
+                    gpu.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &part.current_bitmap.data,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(4 * bw),
+                            rows_per_image: Some(bh),
+                        },
+                        wgpu::Extent3d {
+                            width: bw,
+                            height: bh,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
                 part.dirty_gpu = false;
                 part.release_static_cpu_bitmap();
             }
@@ -1328,7 +1302,10 @@ impl WindowSurface {
                         if !layer.visible {
                             continue;
                         }
-                        p_pass.set_bind_group(0, &layer.bind_group, &[]);
+                        let Some(ref bg) = layer.bind_group else {
+                            continue;
+                        };
+                        p_pass.set_bind_group(0, bg, &[]);
                         p_pass.draw(0..3, 0..1);
                     }
                 }
@@ -3373,6 +3350,7 @@ enum MenuCommand {
     ShowSentinelSecurity,
     ShowPromptHub,
     ShowMemoryVault,
+    ShowWorkspaceHub,
     ShowRoutinesHub,
     ShowOrganizerHub,
     ShowMcpHub,
@@ -5477,6 +5455,44 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_workspace(&self) -> Value {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        crate::workspace_anchor::workspace_status_json(
+            &self.config_store.config_dir,
+            &cfg.knowledge_folders,
+            lang,
+            false,
+        )
+    }
+
+    fn on_workspace_action(
+        &self,
+        req: crate::sstp_server::WorkspaceActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let act = req.action.trim().to_ascii_lowercase();
+        let (val, script_opt) = crate::sstp_server::execute_workspace_action_with_dir(
+            &self.config_store.config_dir,
+            &cfg.knowledge_folders,
+            lang,
+            req,
+            true,
+        )?;
+        if speak || act == "hub" {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6853,6 +6869,107 @@ impl AppRuntime {
         let _ = self
             .proxy
             .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+    }
+
+    fn show_workspace_hub_in_balloon(&mut self, page: usize) {
+        if self.characters_effectively_hidden() {
+            self.characters_hidden_by_user = false;
+            self.apply_visibility_state();
+        }
+        let cfg = self.config_store.get();
+        let lang = self.effective_ui_lang();
+        let script = crate::workspace_anchor::build_workspace_hub_script(
+            &self.config_store.config_dir,
+            &cfg.knowledge_folders,
+            page,
+            lang,
+        );
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn export_workspace_markdown_gui(&mut self) {
+        let cfg = self.config_store.get();
+        let lang = self.effective_ui_lang();
+        let snap = crate::workspace_anchor::snapshot_workspaces(
+            &self.config_store.config_dir,
+            &cfg.knowledge_folders,
+        );
+        let md = crate::workspace_anchor::export_workspace_markdown(&snap, lang);
+        if !self.smoke_mode {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(md);
+            }
+        }
+        let cnt = snap.anchors.len();
+        let msg = match lang {
+            crate::i18n::UiLang::Ko => format!(
+                "\\_q\\0\\s[5]📋 워크스페이스 앵커 Markdown 복사 완료! ({cnt}개 · 경로 마스킹 보호)\\q[📌 앵커 허브,__workspace_hub__]\\_q\\e"
+            ),
+            crate::i18n::UiLang::Ja => format!(
+                "\\_q\\0\\s[5]📋 ワークスペース一覧の Markdown をコピーしたよ！（{cnt}件・パス保護済み）\\q[📌 ハブへ,__workspace_hub__]\\_q\\e"
+            ),
+            crate::i18n::UiLang::En => format!(
+                "\\_q\\0\\s[5]📋 Copied Workspace Anchors Markdown! ({cnt} pinned · privacy-safe)\\q[📌 Back to Hub,__workspace_hub__]\\_q\\e"
+            ),
+        };
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+    }
+
+    fn link_active_workspace_to_rag_gui(&mut self) {
+        let cfg = self.config_store.get();
+        let lang = self.effective_ui_lang();
+        let snap = crate::workspace_anchor::snapshot_workspaces(
+            &self.config_store.config_dir,
+            &cfg.knowledge_folders,
+        );
+        let Some(active) = snap.active else {
+            self.show_workspace_hub_in_balloon(0);
+            return;
+        };
+        let mut folders = cfg.knowledge_folders;
+        let already = folders.iter().any(|f| f == &active.path);
+        if !already && !self.smoke_mode {
+            folders.push(active.path.clone());
+            self.config_store.update(crate::config_store::ConfigPatch {
+                knowledge_folders: Some(folders),
+                ..Default::default()
+            });
+        }
+        let name_esc = crate::morning_briefing::escape_sakura_plain(&active.name);
+        let msg = match lang {
+            crate::i18n::UiLang::Ko => format!(
+                "\\_q\\0\\s[5]🔎 '{name_esc}' 폴더가 오프라인 RAG 지식고에 연결됐어요!\\q[📌 앵커 허브,__workspace_hub__]\\_q\\e"
+            ),
+            crate::i18n::UiLang::Ja => format!(
+                "\\_q\\0\\s[5]🔎 「{name_esc}」をオフラインRAG知識庫に連携したよ！\\q[📌 ハブへ,__workspace_hub__]\\_q\\e"
+            ),
+            crate::i18n::UiLang::En => format!(
+                "\\_q\\0\\s[5]🔎 Linked '{name_esc}' to Offline Local RAG Knowledge Base!\\q[📌 Workspace Hub,__workspace_hub__]\\_q\\e"
+            ),
+        };
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+    }
+
+    fn organize_active_workspace_gui(&mut self) {
+        let cfg = self.config_store.get();
+        let snap = crate::workspace_anchor::snapshot_workspaces(
+            &self.config_store.config_dir,
+            &cfg.knowledge_folders,
+        );
+        if let Some(active) = snap.active {
+            self.run_organizer_dry_run_gui(
+                &active.path,
+                crate::folder_organizer::OrganizeMode::Category,
+            );
+        } else {
+            self.show_workspace_hub_in_balloon(0);
+        }
     }
 
     fn run_prompt_template_gui(
@@ -8747,6 +8864,104 @@ impl AppRuntime {
                     }
                 }
             }
+            "workspace" => {
+                let trimmed = parsed.args.trim();
+                let mut parts = trimmed.split_whitespace();
+                let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+                let rest = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, r)| r.trim())
+                    .unwrap_or("");
+                match sub.as_str() {
+                    "list" | "status" | "목록" | "一覧" => {
+                        self.show_workspace_hub_in_balloon(1);
+                    }
+                    "pin" | "add" | "추가" | "追加" => {
+                        let (raw_path, name_opt) = rest
+                            .split_once(char::is_whitespace)
+                            .map(|(p, n)| {
+                                (p.trim(), Some(n.trim()).filter(|s| !s.is_empty()))
+                            })
+                            .unwrap_or((rest, None));
+                        let res = crate::workspace_anchor::pin_workspace(
+                            &self.config_store.config_dir,
+                            raw_path,
+                            name_opt,
+                            None,
+                            &[],
+                            true,
+                            !self.smoke_mode,
+                        );
+                        match res {
+                            Ok(_) => self.show_workspace_hub_in_balloon(0),
+                            Err(e) => {
+                                let safe_e = crate::morning_briefing::escape_sakura_plain(&e);
+                                let msg = format!("\\_q\\0\\s[4]📌 {safe_e}\\_q\\e");
+                                let _ = self.proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                                    parse_dialogue(&msg),
+                                ));
+                            }
+                        }
+                    }
+                    "use" | "select" | "switch" | "전환" | "切替" => {
+                        let res = crate::workspace_anchor::select_workspace(
+                            &self.config_store.config_dir,
+                            rest,
+                            !self.smoke_mode,
+                        );
+                        match res {
+                            Ok(_) => self.show_workspace_hub_in_balloon(0),
+                            Err(e) => {
+                                let safe_e = crate::morning_briefing::escape_sakura_plain(&e);
+                                let msg = format!("\\_q\\0\\s[4]📌 {safe_e}\\_q\\e");
+                                let _ = self.proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                                    parse_dialogue(&msg),
+                                ));
+                            }
+                        }
+                    }
+                    "note" | "메모" | "メモ" => {
+                        let res = crate::workspace_anchor::update_workspace_note(
+                            &self.config_store.config_dir,
+                            None,
+                            rest,
+                            !self.smoke_mode,
+                        );
+                        match res {
+                            Ok(_) => self.show_workspace_hub_in_balloon(0),
+                            Err(e) => {
+                                let safe_e = crate::morning_briefing::escape_sakura_plain(&e);
+                                let msg = format!("\\_q\\0\\s[4]📌 {safe_e}\\_q\\e");
+                                let _ = self.proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                                    parse_dialogue(&msg),
+                                ));
+                            }
+                        }
+                    }
+                    "unpin" | "del" | "delete" | "rm" | "remove" | "해제" | "削除" => {
+                        let _ = crate::workspace_anchor::unpin_workspace(
+                            &self.config_store.config_dir,
+                            rest,
+                            !self.smoke_mode,
+                        );
+                        self.show_workspace_hub_in_balloon(0);
+                    }
+                    "scan" | "rescan" | "refresh" | "재스캔" => {
+                        let _ = crate::workspace_anchor::rescan_workspaces(
+                            &self.config_store.config_dir,
+                            None,
+                            !self.smoke_mode,
+                        );
+                        self.show_workspace_hub_in_balloon(0);
+                    }
+                    "export" | "md" | "markdown" | "내보내기" => {
+                        self.export_workspace_markdown_gui();
+                    }
+                    _ => {
+                        self.show_workspace_hub_in_balloon(0);
+                    }
+                }
+            }
             _ => self.show_slash_palette_in_balloon(),
         }
         true
@@ -9846,6 +10061,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowMemoryVault,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_workspace_hub.to_string(),
+                cmd: MenuCommand::ShowWorkspaceHub,
+            });
+            rows.push(MenuRow {
                 label: ui_s.menu_routines.to_string(),
                 cmd: MenuCommand::ShowRoutinesHub,
             });
@@ -10363,6 +10582,11 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_memory_vault.trim(),
             MenuCommand::ShowMemoryVault,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_workspace_hub.trim(),
+            MenuCommand::ShowWorkspaceHub,
         );
         add_item(
             &view_sub,
@@ -11390,6 +11614,9 @@ impl AppRuntime {
             }
             MenuCommand::ShowMemoryVault => {
                 self.show_memory_vault_in_balloon(0);
+            }
+            MenuCommand::ShowWorkspaceHub => {
+                self.show_workspace_hub_in_balloon(0);
             }
             MenuCommand::ShowRoutinesHub => {
                 self.show_routines_hub_in_balloon();
@@ -12825,6 +13052,65 @@ impl AppRuntime {
                                 );
                             }
                             self.show_memory_vault_in_balloon(0);
+                        } else if cid == "__workspace_hub__" || cid == "__slash_cmd_workspace__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_workspace_hub_in_balloon(0);
+                        } else if cid == "__workspace_list__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_workspace_hub_in_balloon(1);
+                        } else if cid == "__workspace_export_md__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.export_workspace_markdown_gui();
+                        } else if cid == "__workspace_rag_link__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.link_active_workspace_to_rag_gui();
+                        } else if cid == "__workspace_organize_active__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.organize_active_workspace_gui();
+                        } else if cid == "__workspace_scan__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let _ = crate::workspace_anchor::rescan_workspaces(
+                                &self.config_store.config_dir,
+                                None,
+                                !self.smoke_mode,
+                            );
+                            self.show_workspace_hub_in_balloon(0);
+                        } else if cid == "__workspace_pin_cwd__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            if let Ok(cwd) = std::env::current_dir() {
+                                if let Some(s) = cwd.to_str() {
+                                    let _ = crate::workspace_anchor::pin_workspace(
+                                        &self.config_store.config_dir,
+                                        s,
+                                        None,
+                                        None,
+                                        &[],
+                                        true,
+                                        !self.smoke_mode,
+                                    );
+                                }
+                            }
+                            self.show_workspace_hub_in_balloon(0);
+                        } else if let Some(wid) = cid
+                            .strip_prefix("__workspace_select_")
+                            .and_then(|s| s.strip_suffix("__"))
+                        {
+                            let wid_owned = wid.to_string();
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let _ = crate::workspace_anchor::select_workspace(
+                                &self.config_store.config_dir,
+                                &wid_owned,
+                                !self.smoke_mode,
+                            );
+                            self.show_workspace_hub_in_balloon(0);
                         } else if cid == "__prompt_more__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -14430,6 +14716,13 @@ impl AppRuntime {
                     let (_, tools_mem_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
                     let _ = tools_mem_bmp
                         .save_png(&proof_dir.join("proof-menu-tools-memory-ko.png"));
+                    m.hovered_idx = m
+                        .rows
+                        .iter()
+                        .position(|r| matches!(r.cmd, MenuCommand::ShowWorkspaceHub));
+                    let (_, tools_ws_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
+                    let _ = tools_ws_bmp
+                        .save_png(&proof_dir.join("proof-menu-tools-workspace-ko.png"));
                 }
                 self.expanded_menu_section = prev_sec;
 
@@ -14931,6 +15224,70 @@ impl AppRuntime {
                     let _ = sb
                         .last_render_bmp
                         .save_png(&proof_dir.join("proof-memory-vault-interests-ko.png"));
+                }
+
+                // SPEC-AI-12: In-memory Local Workspace Context Anchor Hub proofs (page 0 & page 1)
+                let demo_ws_active = crate::workspace_anchor::WorkspaceAnchor {
+                    id: "nanikaai".to_string(),
+                    name: "NanikaAi".to_string(),
+                    path: "/demo/nanikaai".to_string(),
+                    display_path: "~/nanikaai".to_string(),
+                    note: "Safe Rust AI 비서 · v0.1.37 워크스페이스".to_string(),
+                    tags: vec!["rust".to_string(), "mcp".to_string()],
+                    git_branch: Some("main".to_string()),
+                    tech_stack: vec!["Rust".to_string(), "Docs".to_string()],
+                    file_count: 84,
+                    doc_count: 14,
+                    pinned_at: "2026-12-30T01:00:00Z".to_string(),
+                    last_used_at: "2026-12-30T01:05:00Z".to_string(),
+                };
+                let demo_ws_notes = crate::workspace_anchor::WorkspaceAnchor {
+                    id: "daily-notes".to_string(),
+                    name: "DailyNotes".to_string(),
+                    path: "/demo/notes".to_string(),
+                    display_path: "~/Documents/Notes".to_string(),
+                    note: "아침 브리핑·기술 메모 지식고".to_string(),
+                    tags: vec!["docs".to_string()],
+                    git_branch: None,
+                    tech_stack: vec!["Docs".to_string()],
+                    file_count: 42,
+                    doc_count: 38,
+                    pinned_at: "2026-12-28T09:00:00Z".to_string(),
+                    last_used_at: "2026-12-29T18:30:00Z".to_string(),
+                };
+                let demo_ws_snap = crate::workspace_anchor::WorkspaceSnapshot {
+                    active_id: Some("nanikaai".to_string()),
+                    active: Some(demo_ws_active.clone()),
+                    anchors: vec![demo_ws_active, demo_ws_notes],
+                    max_anchors: crate::workspace_anchor::MAX_WORKSPACE_ANCHORS,
+                    rag_linked_ids: vec!["nanikaai".to_string()],
+                    storage_file: crate::workspace_anchor::WORKSPACE_ANCHORS_FILENAME.to_string(),
+                };
+                let ws_hub_p0 = crate::workspace_anchor::build_workspace_hub_script_from_snapshot(
+                    &demo_ws_snap,
+                    0,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&ws_hub_p0));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-workspace-hub-ko.png"));
+                }
+                let ws_hub_p1 = crate::workspace_anchor::build_workspace_hub_script_from_snapshot(
+                    &demo_ws_snap,
+                    1,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&ws_hub_p1));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-workspace-list-ko.png"));
                 }
 
                 if let Some(ref gpu) = self.gpu {
@@ -16024,6 +16381,51 @@ impl AppRuntime {
                 .contains("\"secret_guard\"")
             {
                 return Err(format!("MCP nanikaai://memory 응답 이상: {mcp_mem_res}"));
+            }
+
+            // SPEC-AI-12 Live HTTP /api/workspace & MCP nanikaai_workspace + nanikaai://workspace check
+            let ws_get: Value = client
+                .get(format!("http://127.0.0.1:{}/api/workspace", srv.http_port))
+                .send()
+                .map_err(|e| format!("HTTP GET /api/workspace 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("HTTP GET /api/workspace JSON 오류: {e}"))?;
+            if ws_get["ok"] != true || ws_get["sensitive_path_guard"] != true {
+                return Err(format!("GET /api/workspace 응답 이상: {ws_get}"));
+            }
+            let ws_bad_status = client
+                .post(format!("http://127.0.0.1:{}/api/workspace", srv.http_port))
+                .json(&json!({
+                    "action": "pin",
+                    "path": "~/.ssh",
+                    "name": "BlockedSSH"
+                }))
+                .send()
+                .map_err(|e| format!("POST /api/workspace 민감경로 차단 검증 실패: {e}"))?
+                .status();
+            if ws_bad_status != reqwest::StatusCode::BAD_REQUEST {
+                return Err(format!(
+                    "POST /api/workspace 민감경로 400 차단 실패: {ws_bad_status}"
+                ));
+            }
+            let mcp_ws_res: Value = client
+                .post(format!("http://127.0.0.1:{}/mcp", srv.http_port))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9906,
+                    "method": "resources/read",
+                    "params": { "uri": "nanikaai://workspace" }
+                }))
+                .send()
+                .map_err(|e| format!("MCP nanikaai://workspace 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("MCP nanikaai://workspace JSON 오류: {e}"))?;
+            if !mcp_ws_res["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("\"sensitive_path_guard\"")
+            {
+                return Err(format!("MCP nanikaai://workspace 응답 이상: {mcp_ws_res}"));
             }
 
             // TCP SSTP/1.4 test

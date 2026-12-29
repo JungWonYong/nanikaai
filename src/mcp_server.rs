@@ -1277,6 +1277,64 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_workspace",
+            "description": "Pin, list, switch, annotate, rescan, unpin, or Markdown-export local project folders as active Workspace Context Anchors (auto-detecting Git branch, tech stack, and file counts without shell spawning; blocks sensitive directories like .ssh/.env and secrets).",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "hub", "active", "pin", "select", "note", "unpin", "scan", "clear", "export_markdown"],
+                        "description": "Workspace anchor action (default: 'list')."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Anchor id or name for 'select', 'note', 'unpin', or 'scan'."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Display name when pinning a workspace folder."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Local directory path for 'pin' (sensitive/system dirs are rejected)."
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "Context note attached to the anchor (secrets are rejected)."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional short tags (up to 6)."
+                    },
+                    "set_active": {
+                        "type": "boolean",
+                        "description": "When true (default), sets the pinned workspace as active."
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Hub page index (0 = active anchor, 1 = pinned list)."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, opens the compact Workspace Context Anchor Hub in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1412,6 +1470,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://memory",
             "name": "Inspectable Persistent Memory & Interest Vault",
             "description": "Per-shell persistent memories and conversation interests with automatic secret redaction and capacity metadata.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://workspace",
+            "name": "Local Workspace Context Anchors",
+            "description": "Pinned local project context anchors (privacy-safe display paths, Git branches, tech stacks, RAG linkage, and redacted notes).",
             "mimeType": "application/json"
         }),
     ]
@@ -2614,7 +2678,57 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_workspace" => {
+            let tags = args.get("tags").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            });
+            let req = crate::sstp_server::WorkspaceActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .to_string(),
+                id: args.get("id").and_then(Value::as_str).map(String::from),
+                name: args.get("name").and_then(Value::as_str).map(String::from),
+                path: args.get("path").and_then(Value::as_str).map(String::from),
+                note: args.get("note").and_then(Value::as_str).map(String::from),
+                tags,
+                set_active: args.get("set_active").and_then(Value::as_bool),
+                page: args
+                    .get("page")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_workspace_action(req) {
+                Ok(mut val) => {
+                    redact_workspace_raw_paths(&mut val);
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
+    }
+}
+
+fn redact_workspace_raw_paths(val: &mut Value) {
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(active) = obj.get_mut("active").and_then(Value::as_object_mut) {
+            active.remove("path");
+        }
+        if let Some(anchors) = obj.get_mut("anchors").and_then(Value::as_array_mut) {
+            for item in anchors {
+                if let Some(m) = item.as_object_mut() {
+                    m.remove("path");
+                }
+            }
+        }
     }
 }
 
@@ -2672,6 +2786,11 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://agent/security" => backend.get_agent_security(),
         "nanikaai://prompts" => backend.get_prompts(),
         "nanikaai://memory" => backend.get_memory(),
+        "nanikaai://workspace" => {
+            let mut ws = backend.get_workspace();
+            redact_workspace_raw_paths(&mut ws);
+            ws
+        }
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

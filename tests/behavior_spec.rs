@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 29);
-    assert_eq!(disc["resource_count"], 21);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 30);
+    assert_eq!(disc["resource_count"], 22);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 21);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 22);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 22);
+    assert_eq!(SLASH_COMMANDS.len(), 23);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 22);
+    assert_eq!(cat["count"], 23);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -10240,6 +10240,314 @@ fn spec_ai_11_inspectable_memory_and_interest_vault_api_slash_and_mcp() {
     assert_eq!(del_res["ok"], true);
     assert_eq!(del_res["deleted"], true);
     assert_eq!(del_res["memory_count"], 2);
+
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+/// SPEC-AI-12: Local Workspace Context Anchor & Project Pin Hub
+/// (Safe dir/secret guards, Git/stack detection, AI prompt injection, 2-page balloon hub,
+/// /workspace slash command, HTTP GET/POST /api/workspace, MCP nanikaai_workspace & nanikaai://workspace).
+#[test]
+fn spec_ai_12_workspace_context_anchor_hub_api_slash_and_mcp() {
+    use nanikaai::config_store::ConfigStore;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::slash_commands::{autocomplete_slash_input, parse_slash_command, SLASH_COMMANDS};
+    use nanikaai::sstp_server::{
+        execute_workspace_action_with_dir, start_dual_server, ServerBackend, WorkspaceActionReq,
+    };
+    use nanikaai::workspace_anchor::{
+        active_workspace_prompt_context, build_workspace_hub_script_from_snapshot,
+        export_workspace_markdown, pin_workspace, select_workspace, snapshot_workspaces,
+        unpin_workspace, workspace_status_json, MAX_WORKSPACE_ANCHORS,
+    };
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanikaai_spec_ai_12_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let cfg_dir = tmp_dir.join("cfg");
+    let proj_a = tmp_dir.join("rust-companion");
+    let proj_b = tmp_dir.join("notes-hub");
+    let ssh_dir = tmp_dir.join(".ssh");
+    let env_dir = tmp_dir.join(".env");
+    fs::create_dir_all(proj_a.join(".git")).unwrap();
+    fs::write(proj_a.join(".git/HEAD"), "ref: refs/heads/feat/v0137\n").unwrap();
+    fs::write(proj_a.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(proj_a.join("README.md"), "# Demo\n").unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    fs::write(proj_b.join("guide.md"), "# Guide\n").unwrap();
+    fs::create_dir_all(&ssh_dir).unwrap();
+    fs::create_dir_all(&env_dir).unwrap();
+
+    // 1. Sensitive path & secret guards
+    assert!(pin_workspace(&cfg_dir, ssh_dir.to_str().unwrap(), None, None, &[], true, true).is_err());
+    assert!(pin_workspace(&cfg_dir, env_dir.to_str().unwrap(), None, None, &[], true, true).is_err());
+    let fake_tok = ["ghp", "_1234567890abcdefghijklmnopqrstuvwx"].concat();
+    assert!(pin_workspace(
+        &cfg_dir,
+        proj_a.to_str().unwrap(),
+        Some("Rust Companion"),
+        Some(&fake_tok),
+        &[],
+        true,
+        true
+    )
+    .is_err());
+
+    // 2. Pin two workspaces, verify Git/tech-stack/prompt context/RAG linkage/hub guardrails
+    let a = pin_workspace(
+        &cfg_dir,
+        proj_a.to_str().unwrap(),
+        Some("Rust Companion"),
+        Some("100% Safe Rust desktop agent"),
+        &["rust".to_string(), "mcp".to_string()],
+        true,
+        true,
+    )
+    .expect("pin proj_a");
+    assert_eq!(a.git_branch.as_deref(), Some("feat/v0137"));
+    assert!(a.tech_stack.iter().any(|s| s == "Rust"));
+    assert!(a.tech_stack.iter().any(|s| s == "Docs"));
+    assert!(a.file_count >= 2 && a.doc_count >= 1);
+
+    let b = pin_workspace(
+        &cfg_dir,
+        proj_b.to_str().unwrap(),
+        Some("Notes Hub"),
+        Some("Daily markdown notes"),
+        &["docs".to_string()],
+        false,
+        true,
+    )
+    .expect("pin proj_b");
+    assert_eq!(b.id, "notes-hub");
+
+    let prompt_ctx = active_workspace_prompt_context(&cfg_dir).expect("active prompt ctx");
+    assert!(prompt_ctx.contains("Rust Companion"));
+    assert!(prompt_ctx.contains("git:feat/v0137"));
+    assert!(prompt_ctx.contains("100% Safe Rust desktop agent"));
+
+    let snap = snapshot_workspaces(&cfg_dir, &[a.path.clone()]);
+    assert_eq!(snap.max_anchors, MAX_WORKSPACE_ANCHORS);
+    assert_eq!(snap.anchors.len(), 2);
+    assert_eq!(snap.rag_linked_ids, vec![a.id.clone()]);
+
+    for lang in [UiLang::Ko, UiLang::Ja, UiLang::En] {
+        for page in [0usize, 1usize] {
+            let hub = build_workspace_hub_script_from_snapshot(&snap, page, lang);
+            assert!(!hub.contains('\u{2715}'), "U+2715 forbidden in balloon hub");
+            assert!(!hub.contains("]\\n\\q["), "No \\n between \\q buttons");
+        }
+    }
+    let md = export_workspace_markdown(&snap, UiLang::Ko);
+    assert!(md.contains("Rust Companion") && md.contains("Notes Hub"));
+
+    // Select & switch active workspace
+    let switched = select_workspace(&cfg_dir, "notes-hub", true).unwrap();
+    assert_eq!(switched.id, "notes-hub");
+    let _ = select_workspace(&cfg_dir, "rust-companion", true).unwrap();
+
+    // 3. Slash command /workspace registration & autocomplete
+    assert!(SLASH_COMMANDS.len() >= 23);
+    assert_eq!(
+        autocomplete_slash_input("/ws"),
+        Some("/workspace ".to_string())
+    );
+    let parsed_ko = parse_slash_command("/워크스페이스 list").unwrap();
+    assert!(parsed_ko.known && parsed_ko.command == "workspace" && parsed_ko.args == "list");
+
+    // 4. Live HTTP /api/workspace, /api/commands, MCP nanikaai_workspace & nanikaai://workspace
+    struct WsBackend {
+        cfg_dir: PathBuf,
+        store: ConfigStore,
+    }
+    impl ServerBackend for WsBackend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({})
+        }
+        fn get_providers(&self) -> Value {
+            json!({})
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_workspace(&self) -> Value {
+            let folders = self.store.get().knowledge_folders;
+            workspace_status_json(&self.cfg_dir, &folders, UiLang::Ko, false)
+        }
+        fn on_workspace_action(&self, req: WorkspaceActionReq) -> Result<Value, String> {
+            let folders = self.store.get().knowledge_folders;
+            execute_workspace_action_with_dir(&self.cfg_dir, &folders, UiLang::Ko, req, true)
+                .map(|(v, _)| v)
+        }
+    }
+
+    let backend = Arc::new(WsBackend {
+        cfg_dir: cfg_dir.clone(),
+        store: ConfigStore::new(Some(cfg_dir.clone())),
+    });
+    let mut handle = start_dual_server(backend, 0, 0).expect("start test server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/workspace
+    let ws_get: Value = client
+        .get(format!("{base}/api/workspace"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(ws_get["ok"], true);
+    assert_eq!(ws_get["count"], 2);
+    assert_eq!(ws_get["active_id"], "rust-companion");
+    assert_eq!(ws_get["sensitive_path_guard"], true);
+
+    // POST /api/workspace sensitive path blocked -> 400
+    let bad_dir_status = client
+        .post(format!("{base}/api/workspace"))
+        .json(&json!({ "action": "pin", "path": ssh_dir.to_str().unwrap() }))
+        .send()
+        .unwrap()
+        .status();
+    assert_eq!(bad_dir_status, reqwest::StatusCode::BAD_REQUEST);
+
+    // POST /api/workspace secret note blocked -> 400
+    let bad_note_status = client
+        .post(format!("{base}/api/workspace"))
+        .json(&json!({ "action": "note", "note": fake_tok }))
+        .send()
+        .unwrap()
+        .status();
+    assert_eq!(bad_note_status, reqwest::StatusCode::BAD_REQUEST);
+
+    // POST /api/workspace note update & export_markdown -> 200
+    let note_res: Value = client
+        .post(format!("{base}/api/workspace"))
+        .json(&json!({ "action": "note", "note": "Nightly v0.1.37 focus" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(note_res["ok"], true);
+    assert_eq!(note_res["updated_note"], "Nightly v0.1.37 focus");
+
+    let exp_res: Value = client
+        .post(format!("{base}/api/workspace"))
+        .json(&json!({ "action": "export_markdown", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(exp_res["ok"], true);
+    assert!(exp_res["markdown"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Rust Companion"));
+
+    // Slash command via POST /api/commands
+    let cmd_res: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/workspace use notes-hub", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(cmd_res["ok"], true);
+    assert_eq!(cmd_res["command"], "workspace");
+    assert_eq!(cmd_res["result"]["active_id"], "notes-hub");
+
+    // MCP tools/list >= 30, resources/list >= 22, nanikaai_workspace & nanikaai://workspace (raw path redacted!)
+    let mcp_tools: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 401, "method": "tools/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let tools_arr = mcp_tools["result"]["tools"].as_array().unwrap();
+    assert!(tools_arr.len() >= 30);
+    assert!(tools_arr.iter().any(|t| t["name"] == "nanikaai_workspace"));
+
+    let mcp_call: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 402,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_workspace",
+                "arguments": { "action": "select", "id": "rust-companion" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let call_txt = mcp_call["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(call_txt.contains("rust-companion"));
+    assert!(!call_txt.contains("\"path\":"));
+
+    let mcp_res_list: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 403, "method": "resources/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_arr = mcp_res_list["result"]["resources"].as_array().unwrap();
+    assert!(res_arr.len() >= 22);
+    assert!(res_arr.iter().any(|r| r["uri"] == "nanikaai://workspace"));
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 404,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://workspace" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_res["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(res_txt.contains("Rust Companion"));
+    assert!(!res_txt.contains("\"path\":"));
+
+    // Unpin clean-up
+    assert!(unpin_workspace(&cfg_dir, "notes-hub", true).unwrap());
+    assert!(unpin_workspace(&cfg_dir, "rust-companion", true).unwrap());
 
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_dir);

@@ -1626,6 +1626,12 @@ impl AgentEngine {
             let wrapped_int = wrap_untrusted_data("interest_store", &int_lines.join("\n"));
             parts.push(format!("\nユーザーの関心事 ({shell_id}):\n{wrapped_int}"));
         }
+        if let Some(ws_ctx) =
+            crate::workspace_anchor::active_workspace_prompt_context(&self.config_store.config_dir)
+        {
+            let wrapped_ws = wrap_untrusted_data("workspace_anchor", &ws_ctx);
+            parts.push(format!("\nアクティブワークスペース ({shell_id}):\n{wrapped_ws}"));
+        }
         parts.join("\n")
     }
 
