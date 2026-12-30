@@ -152,7 +152,7 @@ impl DiaryTaskStatus {
             DiaryTaskStatus::Pending => "[ ]",
             DiaryTaskStatus::Running => "[▶]",
             DiaryTaskStatus::Done => "[✓]",
-            DiaryTaskStatus::Failed => "[✗]",
+            DiaryTaskStatus::Failed => "[×]",
         }
     }
 

@@ -134,7 +134,7 @@ impl StepStatus {
             StepStatus::WaitingApproval => "[!]",
             StepStatus::Done => "[✓]",
             StepStatus::Skipped => "[-]",
-            StepStatus::Failed => "[✗]",
+            StepStatus::Failed => "[×]",
         }
     }
 
@@ -258,6 +258,154 @@ pub struct MissionStep {
     pub result: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRiskLevel {
+    Low,
+    Medium,
+    High,
+}
+
+impl ApprovalRiskLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalRiskLevel::Low => "low",
+            ApprovalRiskLevel::Medium => "medium",
+            ApprovalRiskLevel::High => "high",
+        }
+    }
+
+    pub fn short_code(self) -> &'static str {
+        match self {
+            ApprovalRiskLevel::Low => "LOW",
+            ApprovalRiskLevel::Medium => "MED",
+            ApprovalRiskLevel::High => "HIGH",
+        }
+    }
+
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match (self, lang) {
+            (ApprovalRiskLevel::Low, UiLang::Ko) => "안전·LOW",
+            (ApprovalRiskLevel::Low, UiLang::Ja) => "低リスク·LOW",
+            (ApprovalRiskLevel::Low, UiLang::En) => "LOW RISK",
+            (ApprovalRiskLevel::Medium, UiLang::Ko) => "주의·MED",
+            (ApprovalRiskLevel::Medium, UiLang::Ja) => "中リスク·MED",
+            (ApprovalRiskLevel::Medium, UiLang::En) => "MED RISK",
+            (ApprovalRiskLevel::High, UiLang::Ko) => "고위험·HIGH",
+            (ApprovalRiskLevel::High, UiLang::Ja) => "高リスク·HIGH",
+            (ApprovalRiskLevel::High, UiLang::En) => "HIGH RISK",
+        }
+    }
+
+    pub fn pill_colors(self) -> ([u8; 4], [u8; 4]) {
+        match self {
+            ApprovalRiskLevel::Low => ([34, 122, 78, 245], [234, 255, 242, 255]),
+            ApprovalRiskLevel::Medium => ([172, 110, 32, 245], [255, 248, 228, 255]),
+            ApprovalRiskLevel::High => ([178, 48, 52, 245], [255, 238, 238, 255]),
+        }
+    }
+
+    pub fn card_colors(self) -> ([u8; 4], [u8; 4]) {
+        match self {
+            ApprovalRiskLevel::Low => ([34, 60, 48, 224], [142, 236, 178, 215]),
+            ApprovalRiskLevel::Medium => ([60, 48, 32, 228], [255, 198, 126, 220]),
+            ApprovalRiskLevel::High => ([68, 34, 38, 234], [255, 134, 134, 232]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDiffKind {
+    Add,
+    Modify,
+    External,
+    Context,
+}
+
+impl ApprovalDiffKind {
+    pub fn prefix(self) -> char {
+        match self {
+            ApprovalDiffKind::Add => '+',
+            ApprovalDiffKind::Modify => '~',
+            ApprovalDiffKind::External => '!',
+            ApprovalDiffKind::Context => '=',
+        }
+    }
+
+    pub fn chalk_color(self) -> [u8; 4] {
+        match self {
+            ApprovalDiffKind::Add => [156, 242, 184, 250],
+            ApprovalDiffKind::Modify => [152, 224, 255, 250],
+            ApprovalDiffKind::External => [255, 174, 148, 250],
+            ApprovalDiffKind::Context => [216, 230, 220, 235],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalDiffLine {
+    pub kind: ApprovalDiffKind,
+    pub text: String,
+}
+
+impl ApprovalDiffLine {
+    pub fn new(kind: ApprovalDiffKind, raw: &str) -> Self {
+        Self {
+            kind,
+            text: redact_agent_secrets(&clean_line(raw, 88)),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (kind, body) = if let Some(rest) = trimmed.strip_prefix("+ ") {
+            (ApprovalDiffKind::Add, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('+') {
+            (ApprovalDiffKind::Add, rest.trim_start())
+        } else if let Some(rest) = trimmed.strip_prefix("~ ") {
+            (ApprovalDiffKind::Modify, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('~') {
+            (ApprovalDiffKind::Modify, rest.trim_start())
+        } else if let Some(rest) = trimmed.strip_prefix("! ") {
+            (ApprovalDiffKind::External, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('!') {
+            (ApprovalDiffKind::External, rest.trim_start())
+        } else if let Some(rest) = trimmed.strip_prefix("= ") {
+            (ApprovalDiffKind::Context, rest)
+        } else if let Some(rest) = trimmed.strip_prefix('=') {
+            (ApprovalDiffKind::Context, rest.trim_start())
+        } else if trimmed.contains("->") || trimmed.contains("→") {
+            (ApprovalDiffKind::Modify, trimmed)
+        } else {
+            (ApprovalDiffKind::Add, trimmed)
+        };
+        let clean = redact_agent_secrets(&clean_line(body, 88));
+        if clean.is_empty() {
+            return None;
+        }
+        Some(Self { kind, text: clean })
+    }
+
+    pub fn formatted(&self) -> String {
+        format!("{} {}", self.kind.prefix(), self.text)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalRiskAssessment {
+    pub level: ApprovalRiskLevel,
+    pub trust_score: u8,
+    pub reversible: bool,
+    pub scope_badge: String,
+    pub reason: String,
+    pub secret_redacted: bool,
+    pub diff_lines: Vec<ApprovalDiffLine>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingApproval {
     pub step_id: usize,
@@ -267,6 +415,197 @@ pub struct PendingApproval {
     pub permission: StepPermission,
     #[serde(default)]
     pub payload_preview: String,
+    #[serde(default)]
+    pub preview_lines: Vec<ApprovalDiffLine>,
+    #[serde(default)]
+    pub reversible: bool,
+    #[serde(default)]
+    pub target_scope: String,
+}
+
+/// Deterministic 100% Safe Rust Sentinel risk & inline diff preview assessor (`SPEC-AGT-07`).
+pub fn assess_pending_approval(pend: &PendingApproval, lang: UiLang) -> ApprovalRiskAssessment {
+    let key_low = pend.action_key.to_ascii_lowercase();
+    let scope_low = pend.target_scope.to_ascii_lowercase();
+    let mut diff_lines: Vec<ApprovalDiffLine> = pend
+        .preview_lines
+        .iter()
+        .take(6)
+        .map(|l| ApprovalDiffLine::new(l.kind, &l.text))
+        .filter(|l| !l.text.is_empty())
+        .collect();
+
+    if diff_lines.is_empty() && !pend.payload_preview.trim().is_empty() {
+        let raw_payload = redact_agent_secrets(pend.payload_preview.trim());
+        let sep = if raw_payload.contains('\n') {
+            '\n'
+        } else if raw_payload.contains(" / ") {
+            '/'
+        } else {
+            '\n'
+        };
+        if sep == '/' {
+            for part in raw_payload.split(" / ").take(4) {
+                let p = part.trim();
+                if !p.is_empty() {
+                    let kind = match pend.permission {
+                        StepPermission::ExternalCall => ApprovalDiffKind::External,
+                        StepPermission::ReadOnly => ApprovalDiffKind::Context,
+                        StepPermission::WriteLocal => {
+                            if p.contains("->") || p.contains("→") {
+                                ApprovalDiffKind::Modify
+                            } else {
+                                ApprovalDiffKind::Add
+                            }
+                        }
+                    };
+                    diff_lines.push(ApprovalDiffLine::new(kind, p));
+                }
+            }
+        } else {
+            for line in raw_payload.lines().take(4) {
+                if let Some(parsed) = ApprovalDiffLine::parse(line) {
+                    let kind = if pend.permission == StepPermission::ExternalCall
+                        && parsed.kind == ApprovalDiffKind::Add
+                    {
+                        ApprovalDiffKind::External
+                    } else {
+                        parsed.kind
+                    };
+                    diff_lines.push(ApprovalDiffLine {
+                        kind,
+                        text: parsed.text,
+                    });
+                }
+            }
+        }
+    }
+    if diff_lines.is_empty() {
+        let fallback_kind = match pend.permission {
+            StepPermission::ExternalCall => ApprovalDiffKind::External,
+            StepPermission::WriteLocal => ApprovalDiffKind::Modify,
+            StepPermission::ReadOnly => ApprovalDiffKind::Context,
+        };
+        diff_lines.push(ApprovalDiffLine::new(
+            fallback_kind,
+            &format!("{}: {}", pend.action_key, pend.title),
+        ));
+    }
+
+    let secret_redacted = pend.payload_preview.contains("[REDACTED]")
+        || pend.summary.contains("[REDACTED]")
+        || diff_lines.iter().any(|l| l.text.contains("[REDACTED]"));
+
+    let is_destructive_key = key_low.contains("delete")
+        || key_low.contains("remove")
+        || key_low.contains("rm_")
+        || key_low.contains("shell")
+        || key_low.contains("exec");
+    let is_external = pend.permission == StepPermission::ExternalCall
+        || key_low.contains("mcp")
+        || key_low.contains("external")
+        || key_low.contains("http")
+        || scope_low.contains("external")
+        || scope_low.contains("mcp");
+    let is_clipboard_only =
+        key_low == "daily_wrapup_export" || scope_low == "clipboard";
+    let reversible = pend.reversible
+        || key_low == "folder_organize"
+        || key_low == "daily_wrapup_export"
+        || key_low == "morning_prep_diary";
+
+    let (mut level, mut trust_score): (ApprovalRiskLevel, i32) = if is_external || is_destructive_key
+    {
+        (ApprovalRiskLevel::High, if is_destructive_key { 38 } else { 48 })
+    } else if pend.permission == StepPermission::ReadOnly || is_clipboard_only {
+        (ApprovalRiskLevel::Low, 92)
+    } else if reversible {
+        (ApprovalRiskLevel::Medium, 80)
+    } else {
+        (ApprovalRiskLevel::Medium, 72)
+    };
+
+    if secret_redacted {
+        trust_score -= 12;
+        if level == ApprovalRiskLevel::Low {
+            level = ApprovalRiskLevel::Medium;
+        }
+    }
+    let trust_score = trust_score.clamp(15, 98) as u8;
+
+    let scope_badge = if is_external {
+        match lang {
+            UiLang::Ko => "🌐 127.0.0.1 MCP".to_string(),
+            UiLang::Ja => "🌐 127.0.0.1 MCP".to_string(),
+            UiLang::En => "🌐 Local MCP".to_string(),
+        }
+    } else if is_clipboard_only {
+        match lang {
+            UiLang::Ko => "📋 클립보드만".to_string(),
+            UiLang::Ja => "📋 クリップボード".to_string(),
+            UiLang::En => "📋 Clipboard".to_string(),
+        }
+    } else if reversible {
+        match lang {
+            UiLang::Ko => "↩ Undo 가능".to_string(),
+            UiLang::Ja => "↩ Undo可能".to_string(),
+            UiLang::En => "↩ Reversible".to_string(),
+        }
+    } else {
+        match lang {
+            UiLang::Ko => "💾 로컬 쓰기".to_string(),
+            UiLang::Ja => "💾 ローカル書込".to_string(),
+            UiLang::En => "💾 Local Write".to_string(),
+        }
+    };
+
+    let reason = if is_destructive_key {
+        match lang {
+            UiLang::Ko => "삭제·실행 계열 작업: 승인 전 대상 항목을 반드시 확인하세요.".to_string(),
+            UiLang::Ja => "削除・実行系操作のため承認前に対象を必ず確認してください。".to_string(),
+            UiLang::En => "Destructive or execution action: inspect target carefully before allowing.".to_string(),
+        }
+    } else if is_external {
+        match lang {
+            UiLang::Ko => "외부 로컬 MCP(127.0.0.1) 도구 호출: 인자와 허용 목록을 확인하세요.".to_string(),
+            UiLang::Ja => "外部ローカルMCP(127.0.0.1)呼出：引数と許可リストを確認してください。".to_string(),
+            UiLang::En => "External loopback MCP tool call: verify arguments and whitelist boundary.".to_string(),
+        }
+    } else if secret_redacted {
+        match lang {
+            UiLang::Ko => "민감 토큰이 [REDACTED]로 자동 마스킹되었습니다. 안전 확인 후 승인하세요.".to_string(),
+            UiLang::Ja => "機密トークンを[REDACTED]へ自動マスク済み。内容確認後に承認してください。".to_string(),
+            UiLang::En => "Sensitive tokens were auto-masked to [REDACTED]; review diff before approving.".to_string(),
+        }
+    } else if is_clipboard_only {
+        match lang {
+            UiLang::Ko => "디스크 파일 변경 없이 클립보드 출력만 수행하는 저위험 작업입니다.".to_string(),
+            UiLang::Ja => "ディスク書込なしでクリップボード出力のみ行う低リスク操作です。".to_string(),
+            UiLang::En => "Low-risk clipboard export with zero disk mutation.".to_string(),
+        }
+    } else if reversible {
+        match lang {
+            UiLang::Ko => "로컬 변경 후에도 감사 기록과 되돌리기(Undo)로 안전 복원 가능합니다.".to_string(),
+            UiLang::Ja => "ローカル変更後も監査ログ・Undo履歴から安全に復元できます。".to_string(),
+            UiLang::En => "Reversible local change backed by audit trail / 1-click Undo.".to_string(),
+        }
+    } else {
+        match lang {
+            UiLang::Ko => "로컬 저장소에 기록되며 모든 내역이 감사 로그에 남습니다.".to_string(),
+            UiLang::Ja => "ローカル保存先へ記録され、全操作が監査ログへ保存されます。".to_string(),
+            UiLang::En => "Writes to local store with full secret-masked audit logging.".to_string(),
+        }
+    };
+
+    ApprovalRiskAssessment {
+        level,
+        trust_score,
+        reversible,
+        scope_badge,
+        reason,
+        secret_redacted,
+        diff_lines,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1349,6 +1688,20 @@ pub fn start_custom_mission(
                             },
                             permission: permission_for_last,
                             payload_preview: final_title.clone(),
+                            preview_lines: vec![ApprovalDiffLine::new(
+                                if permission_for_last == StepPermission::ExternalCall {
+                                    ApprovalDiffKind::External
+                                } else {
+                                    ApprovalDiffKind::Modify
+                                },
+                                &format!("{key}: {final_title}"),
+                            )],
+                            reversible: false,
+                            target_scope: if permission_for_last == StepPermission::ExternalCall {
+                                "external".to_string()
+                            } else {
+                                "local".to_string()
+                            },
                         });
                         deferred = Some(DeferredWriteOp::GenericAck {
                             ok_note: match lang {
@@ -1440,6 +1793,30 @@ pub fn request_step_approval(
     permission: StepPermission,
     payload_preview: Option<&str>,
 ) -> Result<AgentBoardSnapshot, String> {
+    request_step_approval_with_preview(
+        step_id,
+        action_key,
+        summary,
+        permission,
+        payload_preview,
+        Vec::new(),
+        false,
+        None,
+    )
+}
+
+/// Request explicit user approval with structured inline diff/impact preview metadata (`SPEC-AGT-07`).
+#[allow(clippy::too_many_arguments)]
+pub fn request_step_approval_with_preview(
+    step_id: usize,
+    action_key: &str,
+    summary: &str,
+    permission: StepPermission,
+    payload_preview: Option<&str>,
+    preview_lines: Vec<ApprovalDiffLine>,
+    reversible: bool,
+    target_scope: Option<&str>,
+) -> Result<AgentBoardSnapshot, String> {
     let snap = {
         let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
         let clean_key = clean_line(action_key, 48);
@@ -1468,6 +1845,12 @@ pub fn request_step_approval(
             step.status = StepStatus::WaitingApproval;
             g.mission.status = MissionStatus::WaitingApproval;
             g.mission.updated_at = now_stamp();
+            let clean_preview_lines: Vec<ApprovalDiffLine> = preview_lines
+                .into_iter()
+                .take(6)
+                .map(|l| ApprovalDiffLine::new(l.kind, &l.text))
+                .filter(|l| !l.text.is_empty())
+                .collect();
             g.mission.pending_approval = Some(PendingApproval {
                 step_id,
                 action_key: clean_key.clone(),
@@ -1478,6 +1861,11 @@ pub fn request_step_approval(
                     payload_preview.unwrap_or(""),
                     120,
                 )),
+                preview_lines: clean_preview_lines,
+                reversible,
+                target_scope: target_scope
+                    .map(|s| clean_line(s, 36))
+                    .unwrap_or_default(),
             });
             g.deferred_op = Some(DeferredWriteOp::GenericAck {
                 ok_note: redact_agent_secrets(&clean_line(summary, 90)),
@@ -1617,6 +2005,17 @@ pub fn run_secretary_preset(
                 steps[3].result = format!("Saved {} tasks", diary_tasks.len());
                 (MissionStatus::Completed, None, None)
             } else {
+                let mut diff_lines: Vec<ApprovalDiffLine> = diary_tasks
+                    .iter()
+                    .take(3)
+                    .map(|t| ApprovalDiffLine::new(ApprovalDiffKind::Add, &format!("[Task Diary] {t}")))
+                    .collect();
+                if diary_tasks.len() > 3 {
+                    diff_lines.push(ApprovalDiffLine::new(
+                        ApprovalDiffKind::Context,
+                        &format!("... +{} more items -> ~/.nanikaai/diary_history.json", diary_tasks.len() - 3),
+                    ));
+                }
                 (
                     MissionStatus::WaitingApproval,
                     Some(PendingApproval {
@@ -1639,6 +2038,9 @@ pub fn run_secretary_preset(
                         },
                         permission: StepPermission::WriteLocal,
                         payload_preview: diary_tasks.join(" / "),
+                        preview_lines: diff_lines,
+                        reversible: true,
+                        target_scope: "task_diary".to_string(),
                     }),
                     Some(DeferredWriteOp::CommitDiary {
                         title: title.clone(),
@@ -1746,6 +2148,25 @@ pub fn run_secretary_preset(
                         steps[2].result = format!("Committed {task_n} tasks / {memo_n} memos");
                         (MissionStatus::Completed, None, None)
                     } else {
+                        let mut clip_diffs = Vec::new();
+                        for t in plan.diary_tasks.iter().take(2) {
+                            clip_diffs.push(ApprovalDiffLine::new(
+                                ApprovalDiffKind::Add,
+                                &format!("[Diary] {t}"),
+                            ));
+                        }
+                        for m_item in plan.memo_items.iter().take(2) {
+                            clip_diffs.push(ApprovalDiffLine::new(
+                                ApprovalDiffKind::Add,
+                                &format!("[Memo] {m_item}"),
+                            ));
+                        }
+                        if secret_n > 0 {
+                            clip_diffs.push(ApprovalDiffLine::new(
+                                ApprovalDiffKind::External,
+                                &format!("[Sentinel] {secret_n} secret line(s) auto-masked [REDACTED]"),
+                            ));
+                        }
                         (
                             MissionStatus::WaitingApproval,
                             Some(PendingApproval {
@@ -1768,6 +2189,9 @@ pub fn run_secretary_preset(
                                 },
                                 permission: StepPermission::WriteLocal,
                                 payload_preview: clean_line(&redacted, 100),
+                                preview_lines: clip_diffs,
+                                reversible: false,
+                                target_scope: "diary_and_memos".to_string(),
                             }),
                             Some(DeferredWriteOp::CommitQuickCapture {
                                 raw_text: redacted,
@@ -1999,6 +2423,10 @@ pub fn run_secretary_preset(
                 steps[3].result = "Ready for clipboard".to_string();
                 (MissionStatus::Completed, None, None)
             } else {
+                let wrapup_preview = format!(
+                    "Focus {}m · Wellness {} · Tasks {}/{}",
+                    focus.today_focus_mins, wellness.today_total, done_tasks, total_tasks
+                );
                 (
                     MissionStatus::WaitingApproval,
                     Some(PendingApproval {
@@ -2011,10 +2439,19 @@ pub fn run_secretary_preset(
                             UiLang::En => "Export daily wrap-up Markdown to clipboard?".to_string(),
                         },
                         permission: StepPermission::WriteLocal,
-                        payload_preview: format!(
-                            "Focus {}m · Wellness {} · Tasks {}/{}",
-                            focus.today_focus_mins, wellness.today_total, done_tasks, total_tasks
-                        ),
+                        payload_preview: wrapup_preview.clone(),
+                        preview_lines: vec![
+                            ApprovalDiffLine::new(
+                                ApprovalDiffKind::Add,
+                                &format!("[Clipboard] Daily Wrap-Up Markdown ({wrapup_preview})"),
+                            ),
+                            ApprovalDiffLine::new(
+                                ApprovalDiffKind::Context,
+                                "Zero disk files modified · secret-redacted output",
+                            ),
+                        ],
+                        reversible: true,
+                        target_scope: "clipboard".to_string(),
                     }),
                     Some(DeferredWriteOp::ExportWrapupMarkdown {
                         markdown: wrapup_md,
@@ -2246,6 +2683,27 @@ pub fn export_mission_markdown(snap: &AgentBoardSnapshot, lang: UiLang) -> Strin
             ));
         }
     }
+    if let Some(ref pend) = m.pending_approval {
+        let assess = assess_pending_approval(pend, UiLang::En);
+        out.push_str("\n## Pending Approval & Risk Preview\n");
+        out.push_str(&format!(
+            "- Risk: **{}** (Trust {}/100, Reversible: {}, Scope: {})\n",
+            assess.level.short_code(),
+            assess.trust_score,
+            if assess.reversible { "yes" } else { "no" },
+            assess.scope_badge
+        ));
+        out.push_str(&format!("- Action: `{}` — {}\n", pend.action_key, pend.summary));
+        out.push_str(&format!("- Reason: {}\n", assess.reason));
+        if !assess.diff_lines.is_empty() {
+            out.push_str("\n```diff\n");
+            for dl in &assess.diff_lines {
+                out.push_str(&dl.formatted());
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
+    }
     if !m.summary_lines.is_empty() {
         out.push_str("\n## Summary\n");
         for line in &m.summary_lines {
@@ -2255,9 +2713,89 @@ pub fn export_mission_markdown(snap: &AgentBoardSnapshot, lang: UiLang) -> Strin
     redact_agent_secrets(&out)
 }
 
+/// JSON payload for `nanikaai://agent/approval` MCP resource & `inspect_approval` API action (`SPEC-AGT-07`).
+pub fn pending_approval_json(snap: &AgentBoardSnapshot, lang: UiLang) -> Value {
+    if let Some(ref pend) = snap.mission.pending_approval {
+        let assess = assess_pending_approval(pend, lang);
+        json!({
+            "ok": true,
+            "has_pending": true,
+            "mission_id": snap.mission.id,
+            "mission_title": snap.mission.title,
+            "pending_approval": pend,
+            "risk_assessment": assess,
+        })
+    } else {
+        json!({
+            "ok": true,
+            "has_pending": false,
+            "mission_id": snap.mission.id,
+            "mission_title": snap.mission.title,
+            "pending_approval": Value::Null,
+            "risk_assessment": Value::Null,
+        })
+    }
+}
+
+/// Zero-scroll balloon inspection card for `/do risk` (`SPEC-AGT-07`).
+pub fn build_approval_inspect_balloon_script(snap: &AgentBoardSnapshot, lang: UiLang) -> String {
+    let esc = |s: &str| morning_briefing::escape_sakura_plain(s);
+    if let Some(ref pend) = snap.mission.pending_approval {
+        let assess = assess_pending_approval(pend, lang);
+        let diff_summary: String = assess
+            .diff_lines
+            .iter()
+            .take(3)
+            .map(|l| esc(&truncate_chars(&l.formatted(), 56)))
+            .collect::<Vec<_>>()
+            .join("\\n");
+        match lang {
+            UiLang::Ko => format!(
+                "\\_q\\0\\s[20]🛡 Sentinel 승인 위험 진단 [{} · 신뢰 {}/100 | {}]\\n대상: {}\\n{}\\n{}\\q[✓ 허용,__agent_approve_once__]\\q[× 거절,__agent_reject__]\\q[🖍 칠판 열기,__agent_open_board__]\\_q\\e",
+                assess.level.label(lang),
+                assess.trust_score,
+                esc(&assess.scope_badge),
+                esc(&truncate_chars(&pend.summary, 52)),
+                diff_summary,
+                esc(&assess.reason),
+            ),
+            UiLang::Ja => format!(
+                "\\_q\\0\\s[20]🛡 Sentinel 承認リスク診断 [{} · 信頼 {}/100 | {}]\\n対象: {}\\n{}\\n{}\\q[✓ 許可,__agent_approve_once__]\\q[× 却下,__agent_reject__]\\q[🖍 黒板を開く,__agent_open_board__]\\_q\\e",
+                assess.level.label(lang),
+                assess.trust_score,
+                esc(&assess.scope_badge),
+                esc(&truncate_chars(&pend.summary, 52)),
+                diff_summary,
+                esc(&assess.reason),
+            ),
+            UiLang::En => format!(
+                "\\_q\\0\\s[20]🛡 Sentinel Approval Risk [{} · Trust {}/100 | {}]\\nTarget: {}\\n{}\\n{}\\q[✓ Allow,__agent_approve_once__]\\q[× Reject,__agent_reject__]\\q[🖍 Open Chalkboard,__agent_open_board__]\\_q\\e",
+                assess.level.label(lang),
+                assess.trust_score,
+                esc(&assess.scope_badge),
+                esc(&truncate_chars(&pend.summary, 52)),
+                diff_summary,
+                esc(&assess.reason),
+            ),
+        }
+    } else {
+        match lang {
+            UiLang::Ko => "\\_q\\0\\s[20]🛡 현재 승인 대기 중인 작업이 없어요. 안전하게 대기 중입니다!\\q[🖍 칠판 열기,__agent_open_board__]\\q[🛡 보안 정책,__agent_open_security__]\\_q\\e".to_string(),
+            UiLang::Ja => "\\_q\\0\\s[20]🛡 現在、承認待ちの作業はありません。安全に待機中です！\\q[🖍 黒板を開く,__agent_open_board__]\\q[🛡 セキュリティ方針,__agent_open_security__]\\_q\\e".to_string(),
+            UiLang::En => "\\_q\\0\\s[20]🛡 No pending approvals right now — everything is clean!\\q[🖍 Open Chalkboard,__agent_open_board__]\\q[🛡 Security Policy,__agent_open_security__]\\_q\\e".to_string(),
+        }
+    }
+}
+
 pub fn agent_snapshot_json(snap: &AgentBoardSnapshot) -> Value {
+    let pending_risk = snap
+        .mission
+        .pending_approval
+        .as_ref()
+        .map(|p| assess_pending_approval(p, UiLang::En));
     json!({
         "mission": snap.mission,
+        "pending_risk_assessment": pending_risk,
         "engineer_mode_auto": snap.engineer_mode_auto,
         "progress_pct": snap.mission.progress_pct(),
         "completed_steps": snap.mission.completed_count(),
@@ -2289,24 +2827,39 @@ pub fn build_mission_report_script(snap: &AgentBoardSnapshot, lang: UiLang) -> S
     let m = &snap.mission;
     let esc = |s: &str| morning_briefing::escape_sakura_plain(s);
     if let Some(ref pend) = m.pending_approval {
+        let assess = assess_pending_approval(pend, lang);
+        let preview_line = assess
+            .diff_lines
+            .first()
+            .map(|l| esc(&truncate_chars(&l.formatted(), 30)))
+            .unwrap_or_else(|| esc(&truncate_chars(&pend.summary, 30)));
         return match lang {
             UiLang::Ko => format!(
-                "\\_q\\0\\s[20]⛑ 칠판에 진척을 적었어요! ({}/{} 완료)\\n[승인 요청] {}\\q[✓ 허용,__agent_approve_once__]\\q[✓ 항상 허용,__agent_approve_always__]\\q[✗ 거절,__agent_reject__]\\q[🖍 칠판 열기,__agent_open_board__]\\_q\\1\\s[14]확인해 주면 바로 마무리할게요!\\e",
+                "\\_q\\0\\s[20]⛑ [{} · {} | {}] ({}/{})\\n{}\\q[✓ 허용,__agent_approve_once__]\\q[✓ 항상 허용,__agent_approve_always__]\\q[× 거절,__agent_reject__]\\q[🖍 칠판 열기,__agent_open_board__]\\_q\\1\\s[14]위험도와 변경 내역을 확인해 주세요!\\e",
+                assess.level.label(lang),
+                assess.trust_score,
+                esc(&assess.scope_badge),
                 m.completed_count(),
                 m.steps.len(),
-                esc(&pend.summary),
+                preview_line,
             ),
             UiLang::Ja => format!(
-                "\\_q\\0\\s[20]⛑ 黒板に進捗をまとめました！（{}/{} 完了）\\n【承認待ち】{}\\q[✓ 許可,__agent_approve_once__]\\q[✓ 常に許可,__agent_approve_always__]\\q[✗ 却下,__agent_reject__]\\q[🖍 黒板を開く,__agent_open_board__]\\_q\\1\\s[14]確認してもらえたらすぐ仕上げるよ！\\e",
+                "\\_q\\0\\s[20]⛑ [{} · {} | {}] ({}/{})\\n{}\\q[✓ 許可,__agent_approve_once__]\\q[✓ 常に許可,__agent_approve_always__]\\q[× 却下,__agent_reject__]\\q[🖍 黒板を開く,__agent_open_board__]\\_q\\1\\s[14]リスクと変更プレビューを確認してね！\\e",
+                assess.level.label(lang),
+                assess.trust_score,
+                esc(&assess.scope_badge),
                 m.completed_count(),
                 m.steps.len(),
-                esc(&pend.summary),
+                preview_line,
             ),
             UiLang::En => format!(
-                "\\_q\\0\\s[20]⛑ Updated the Chalkboard! ({}/{} done)\\n[Approval] {}\\q[✓ Allow,__agent_approve_once__]\\q[✓ Always Allow,__agent_approve_always__]\\q[✗ Reject,__agent_reject__]\\q[🖍 Open Chalkboard,__agent_open_board__]\\_q\\1\\s[14]Ready to finish as soon as you approve!\\e",
+                "\\_q\\0\\s[20]⛑ [{} · {} | {}] ({}/{})\\n{}\\q[✓ Allow,__agent_approve_once__]\\q[✓ Always Allow,__agent_approve_always__]\\q[× Reject,__agent_reject__]\\q[🖍 Open Chalkboard,__agent_open_board__]\\_q\\1\\s[14]Check the risk badge and diff preview first!\\e",
+                assess.level.label(lang),
+                assess.trust_score,
+                esc(&assess.scope_badge),
                 m.completed_count(),
                 m.steps.len(),
-                esc(&pend.summary),
+                preview_line,
             ),
         };
     }
@@ -3248,13 +3801,17 @@ pub fn render_chalkboard_into(
 
     // 7. Mission Steps Checklist (Chalk Typography)
     let approval_h = if mission.pending_approval.is_some() {
-        92.0
+        138.0
     } else {
         56.0
     };
-    let bottom_zone_y = presets_y - approval_h - 10.0;
+    let bottom_zone_y = presets_y - approval_h - 8.0;
     let steps_start_y = board_y + 98.0;
-    let step_row_h = 34.0;
+    let step_row_h = if mission.pending_approval.is_some() {
+        32.0
+    } else {
+        34.0
+    };
     let max_steps = (((bottom_zone_y - steps_start_y) / step_row_h).floor() as usize).clamp(1, 7);
 
     if mission.steps.is_empty() {
@@ -3288,7 +3845,27 @@ pub fn render_chalkboard_into(
             );
         }
     } else {
-        for (idx, step) in mission.steps.iter().take(max_steps).enumerate() {
+        // When space is tight (e.g., min height 400px with active approval card), keep the active/waiting step in view.
+        let step_window_start = if mission.steps.len() > max_steps {
+            if let Some(focus_idx) = mission
+                .steps
+                .iter()
+                .position(|st| matches!(st.status, StepStatus::WaitingApproval | StepStatus::Running))
+            {
+                focus_idx.saturating_add(1).saturating_sub(max_steps)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        for (idx, step) in mission
+            .steps
+            .iter()
+            .skip(step_window_start)
+            .take(max_steps)
+            .enumerate()
+        {
             let ry = steps_start_y + idx as f32 * step_row_h;
             if matches!(step.status, StepStatus::Running | StepStatus::WaitingApproval) {
                 let hi_col = if step.status == StepStatus::WaitingApproval {
@@ -3342,8 +3919,12 @@ pub fn render_chalkboard_into(
         }
     }
 
-    // 8. Approval Callout Box (with clickable inline Chalk Buttons) OR Summary & Recent Audit Box
+    // 8. Sentinel Approval Callout Box (Risk/Trust Badges + Inline Diff Preview + Clickable Chalk Buttons)
+    //    OR Summary & Recent Audit Box (`SPEC-AGT-07`)
     if let Some(ref pend) = mission.pending_approval {
+        let assess = assess_pending_approval(pend, lang);
+        let (card_bg, card_accent) = assess.level.card_colors();
+        let (risk_bg, risk_fg) = assess.level.pill_colors();
         fill_rounded_rect(
             &mut canvas.data,
             w,
@@ -3353,7 +3934,7 @@ pub fn render_chalkboard_into(
             sc(inner_w + 8.0),
             sc(approval_h),
             sc(8.0),
-            [56, 46, 34, 215],
+            card_bg,
         );
         draw_chalk_dashed_line(
             &mut canvas.data,
@@ -3363,56 +3944,168 @@ pub fn render_chalkboard_into(
             sc(bottom_zone_y + 2.0),
             sc(inner_w - 8.0),
             sc(1.5).max(1),
-            [255, 198, 134, 210],
+            card_accent,
         );
-        let warn_hdr = match lang {
-            UiLang::Ko => format!("⚠ 승인 대기 [{}]: {}", pend.permission.badge(lang), truncate_chars(&pend.summary, 42)),
-            UiLang::Ja => format!("⚠ 承認待ち [{}]: {}", pend.permission.badge(lang), truncate_chars(&pend.summary, 42)),
-            UiLang::En => format!("⚠ Approval [{}]: {}", pend.permission.badge(lang), truncate_chars(&pend.summary, 42)),
-        };
+
+        // Row 1: Risk & Trust Score Pill + Reversibility/Scope Pill + Summary
+        let badge_y = bottom_zone_y + 7.0;
+        let risk_pill_w = 86.0;
+        let risk_pill_h = 20.0;
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(inner_x + 4.0),
+            sc(badge_y),
+            sc(risk_pill_w),
+            sc(risk_pill_h),
+            sc(5.0),
+            risk_bg,
+        );
+        let risk_pill_txt = format!("{} · {}", assess.level.short_code(), assess.trust_score);
         draw_chalk_text(
             canvas,
             text_renderer,
-            &warn_hdr,
-            sc(inner_x + 6.0),
-            sc(bottom_zone_y + 8.0),
-            (inner_w - 12.0) * s,
-            12.5 * s,
-            [255, 212, 146, 255],
+            &risk_pill_txt,
+            sc(inner_x + 11.0),
+            sc(badge_y + 3.0),
+            (risk_pill_w - 10.0) * s,
+            10.8 * s,
+            risk_fg,
         );
-        if !pend.payload_preview.is_empty() {
+
+        let scope_x = inner_x + 4.0 + risk_pill_w + 6.0;
+        let scope_w = if inner_w >= 540.0 { 128.0 } else { 112.0 };
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(scope_x),
+            sc(badge_y),
+            sc(scope_w),
+            sc(risk_pill_h),
+            sc(5.0),
+            [30, 56, 46, 225],
+        );
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            &truncate_chars(&assess.scope_badge, 18),
+            sc(scope_x + 6.0),
+            sc(badge_y + 3.0),
+            (scope_w - 8.0) * s,
+            10.0 * s,
+            [216, 240, 228, 245],
+        );
+
+        let sum_x = scope_x + scope_w + 8.0;
+        let sum_w = (inner_x + inner_w - sum_x - 2.0).max(120.0);
+        let max_sum_chars = if inner_w >= 560.0 { 52 } else { 26 };
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            &truncate_chars(&pend.summary, max_sum_chars),
+            sc(sum_x),
+            sc(badge_y + 2.5),
+            sum_w * s,
+            11.2 * s,
+            [255, 226, 174, 255],
+        );
+
+        // Row 2: Dark Inline Diff / Impact Preview Box (up to 3 secret-redacted lines)
+        let diff_box_y = bottom_zone_y + 32.0;
+        let diff_box_h = 62.0;
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(inner_x + 4.0),
+            sc(diff_box_y),
+            sc(inner_w - 8.0),
+            sc(diff_box_h),
+            sc(6.0),
+            [20, 34, 28, 225],
+        );
+        let max_diff_chars = if inner_w >= 560.0 { 72 } else { 50 };
+        for (idx, dl) in assess.diff_lines.iter().take(3).enumerate() {
+            let line_y = diff_box_y + 4.0 + idx as f32 * 18.5;
             draw_chalk_text(
                 canvas,
                 text_renderer,
-                &truncate_chars(&pend.payload_preview, 62),
-                sc(inner_x + 6.0),
-                sc(bottom_zone_y + 29.0),
-                (inner_w - 12.0) * s,
-                11.0 * s,
-                [222, 232, 224, 225],
+                &truncate_chars(&dl.formatted(), max_diff_chars),
+                sc(inner_x + 11.0),
+                sc(line_y),
+                (inner_w - 22.0) * s,
+                10.5 * s,
+                dl.kind.chalk_color(),
             );
         }
 
-        let btn_y = bottom_zone_y + 54.0;
+        // Row 3: Clickable Chalk Action Buttons (+ Right Safety Hint when wide enough)
+        let btn_y = bottom_zone_y + 101.0;
         let btn_h = 28.0;
         let btn_w1 = 112.0;
         let btn_w2 = 138.0;
         let btn_w3 = 104.0;
-        let r1 = LogicalRect { x: inner_x + 6.0, y: btn_y, w: btn_w1, h: btn_h };
-        let r2 = LogicalRect { x: r1.x + btn_w1 + 10.0, y: btn_y, w: btn_w2, h: btn_h };
-        let r3 = LogicalRect { x: r2.x + btn_w2 + 10.0, y: btn_y, w: btn_w3, h: btn_h };
+        let r1 = LogicalRect { x: inner_x + 4.0, y: btn_y, w: btn_w1, h: btn_h };
+        let r2 = LogicalRect { x: r1.x + btn_w1 + 8.0, y: btn_y, w: btn_w2, h: btn_h };
+        let r3 = LogicalRect { x: r2.x + btn_w2 + 8.0, y: btn_y, w: btn_w3, h: btn_h };
         hit.approve_once = Some(r1);
         hit.approve_always = Some(r2);
         hit.reject = Some(r3);
 
         let (lbl_ok, lbl_always, lbl_no) = match lang {
-            UiLang::Ko => ("✓ 허용", "✓ 항상 허용", "✗ 거절"),
-            UiLang::Ja => ("✓ 許可", "✓ 常に許可", "✗ 却下"),
-            UiLang::En => ("✓ Allow", "✓ Always OK", "✗ Reject"),
+            UiLang::Ko => ("✓ 허용", "✓ 항상 허용", "× 거절"),
+            UiLang::Ja => ("✓ 許可", "✓ 常に許可", "× 却下"),
+            UiLang::En => ("✓ Allow", "✓ Always OK", "× Reject"),
+        };
+        let always_bg = if assess.level == ApprovalRiskLevel::High {
+            [68, 82, 98, 225]
+        } else {
+            [48, 108, 148, 240]
         };
         draw_chalk_button(canvas, text_renderer, r1, lbl_ok, [42, 128, 84, 240], [244, 255, 246, 255], s);
-        draw_chalk_button(canvas, text_renderer, r2, lbl_always, [48, 108, 148, 240], [240, 250, 255, 255], s);
+        draw_chalk_button(canvas, text_renderer, r2, lbl_always, always_bg, [240, 250, 255, 255], s);
         draw_chalk_button(canvas, text_renderer, r3, lbl_no, [148, 62, 62, 240], [255, 242, 242, 255], s);
+
+        let hint_x = r3.x + r3.w + 10.0;
+        let hint_w = inner_x + inner_w - hint_x - 2.0;
+        if hint_w >= 120.0 {
+            let safety_note = if assess.secret_redacted {
+                match lang {
+                    UiLang::Ko => "🛡 시크릿 자동 마스킹됨",
+                    UiLang::Ja => "🛡 機密自動マスク済",
+                    UiLang::En => "🛡 Secrets redacted",
+                }
+            } else if assess.level == ApprovalRiskLevel::High {
+                match lang {
+                    UiLang::Ko => "⚠ 1회 허용 권장",
+                    UiLang::Ja => "⚠ 1回許可を推奨",
+                    UiLang::En => "⚠ Prefer Allow Once",
+                }
+            } else {
+                match lang {
+                    UiLang::Ko => "🛡 감사 로그 자동 기록",
+                    UiLang::Ja => "🛡 監査ログ自動記録",
+                    UiLang::En => "🛡 Audit log recorded",
+                }
+            };
+            let note_col = if assess.level == ApprovalRiskLevel::High {
+                [255, 178, 152, 235]
+            } else {
+                [186, 214, 198, 225]
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                safety_note,
+                sc(hint_x),
+                sc(btn_y + 7.0),
+                hint_w * s,
+                10.2 * s,
+                note_col,
+            );
+        }
     } else {
         fill_rounded_rect(
             &mut canvas.data,
@@ -3949,6 +4642,134 @@ mod tests {
 
         let _ = set_security_view(false);
         let _ = clear_audit_log();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_risk_assessment_and_inline_diff_preview_rendering() {
+        let _lock = acquire_test_lock();
+        let dir = fresh_dir("risk_preview");
+        set_agent_storage_dir(dir.clone());
+        let _ = clear_always_allowed_policy(None);
+
+        // 1. Low-risk clipboard wrap-up export
+        let wrap_pend = PendingApproval {
+            step_id: 4,
+            action_key: "daily_wrapup_export".to_string(),
+            title: "Export wrap-up".to_string(),
+            summary: "Export daily Markdown to clipboard?".to_string(),
+            permission: StepPermission::WriteLocal,
+            payload_preview: "Focus 50m".to_string(),
+            preview_lines: vec![ApprovalDiffLine::new(
+                ApprovalDiffKind::Add,
+                "[Clipboard] Daily Wrap-Up Markdown",
+            )],
+            reversible: true,
+            target_scope: "clipboard".to_string(),
+        };
+        let low = assess_pending_approval(&wrap_pend, UiLang::Ko);
+        assert_eq!(low.level, ApprovalRiskLevel::Low);
+        assert!(low.trust_score >= 85);
+        assert!(low.reversible);
+
+        // 2. Medium-risk reversible folder organize with file move diffs
+        let org_pend = PendingApproval {
+            step_id: 3,
+            action_key: "folder_organize".to_string(),
+            title: "Move files".to_string(),
+            summary: "Move 2 files safely".to_string(),
+            permission: StepPermission::WriteLocal,
+            payload_preview: "Documents: 1, Images: 1".to_string(),
+            preview_lines: vec![
+                ApprovalDiffLine::new(ApprovalDiffKind::Modify, "report.pdf -> Documents/report.pdf"),
+                ApprovalDiffLine::new(ApprovalDiffKind::Modify, "photo.png -> Images/photo.png"),
+            ],
+            reversible: true,
+            target_scope: "local_folder".to_string(),
+        };
+        let med = assess_pending_approval(&org_pend, UiLang::Ko);
+        assert_eq!(med.level, ApprovalRiskLevel::Medium);
+        assert!(med.reversible);
+        assert_eq!(med.diff_lines.len(), 2);
+        assert_eq!(med.diff_lines[0].formatted(), "~ report.pdf -> Documents/report.pdf");
+
+        // 3. High-risk external MCP call with synthetic secret auto-redacted
+        let syn_tok = ["ghp", "_riskpreview0123456789abcdef"].concat();
+        let mcp_pend = PendingApproval {
+            step_id: 3,
+            action_key: "mcp_hub_call".to_string(),
+            title: "Call external MCP".to_string(),
+            summary: "Run local-notes/create_note".to_string(),
+            permission: StepPermission::ExternalCall,
+            payload_preview: redact_agent_secrets(&format!("{{\"token\":\"{syn_tok}\"}}")),
+            preview_lines: vec![
+                ApprovalDiffLine::new(ApprovalDiffKind::External, "[127.0.0.1] local-notes/create_note"),
+                ApprovalDiffLine::new(ApprovalDiffKind::Add, &format!("args: token={syn_tok}")),
+            ],
+            reversible: false,
+            target_scope: "external_mcp_127.0.0.1".to_string(),
+        };
+        let high = assess_pending_approval(&mcp_pend, UiLang::Ko);
+        assert_eq!(high.level, ApprovalRiskLevel::High);
+        assert!(high.secret_redacted);
+        assert!(high.trust_score < 50);
+        assert!(!high.diff_lines.iter().any(|l| l.text.contains(&syn_tok)));
+        assert!(high.diff_lines.iter().any(|l| l.text.contains("[REDACTED]")));
+
+        // 4. Render Chalkboard with approval card at minimum 520x400 size and verify non-overlapping action buttons
+        let _ = start_custom_mission(
+            "MCP External Call",
+            &["Check boundary".to_string(), "Invoke tool".to_string()],
+            StepPermission::ReadOnly,
+            None,
+            UiLang::Ko,
+        );
+        let snap = request_step_approval_with_preview(
+            2,
+            "mcp_hub_call",
+            "Run local-notes/create_note",
+            StepPermission::ExternalCall,
+            Some("{\"title\":\"Demo\"}"),
+            mcp_pend.preview_lines.clone(),
+            false,
+            Some("external_mcp_127.0.0.1"),
+        )
+        .expect("stage approval with preview");
+        let mut tr = TextRenderer::new();
+        let mut bmp = RgbaBitmap::new_transparent(16, 16);
+        let hit = render_chalkboard_into(
+            &mut bmp,
+            &snap,
+            &mut tr,
+            CHALKBOARD_MIN_W,
+            CHALKBOARD_MIN_H,
+            1.0,
+            UiLang::Ko,
+            false,
+        );
+        let r1 = hit.approve_once.expect("approve_once rect");
+        let r2 = hit.approve_always.expect("approve_always rect");
+        let r3 = hit.reject.expect("reject rect");
+        assert!(r1.x + r1.w <= r2.x);
+        assert!(r2.x + r2.w <= r3.x);
+        assert!(r3.y + r3.h < hit.presets[0].1.y);
+        assert_eq!(
+            hit.hit_test((r1.x + 10.0) as f64, (r1.y + 10.0) as f64),
+            ChalkboardClickAction::ApproveOnce
+        );
+
+        // 5. Balloon inspect script and Markdown export must stay zero-scroll and secret-free
+        let inspect_sc = build_approval_inspect_balloon_script(&snap, UiLang::Ko);
+        assert!(inspect_sc.contains("HIGH"));
+        assert!(!inspect_sc.contains(&syn_tok));
+        assert!(!inspect_sc.contains("]\\n\\q["));
+        assert!(!inspect_sc.contains('\u{2715}'));
+        let md = export_mission_markdown(&snap, UiLang::Ko);
+        assert!(md.contains("Pending Approval & Risk Preview"));
+        assert!(md.contains("```diff"));
+        assert!(!md.contains(&syn_tok));
+
+        let _ = cancel_active_mission(UiLang::Ko);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4751,7 +4751,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
     assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 30);
-    assert_eq!(disc["resource_count"], 22);
+    assert_eq!(disc["resource_count"], 23);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 22);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 23);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -10549,6 +10549,260 @@ fn spec_ai_12_workspace_context_anchor_hub_api_slash_and_mcp() {
     assert!(unpin_workspace(&cfg_dir, "notes-hub", true).unwrap());
     assert!(unpin_workspace(&cfg_dir, "rust-companion", true).unwrap());
 
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+/// SPEC-AGT-07: Chalkboard Sentinel Approval Risk & Trust Badges + Inline Diff/Impact Preview
+/// (LOW/MED/HIGH tier, trust score, reversibility, secret redaction, folder organizer diff,
+/// min-width 520x400 Chalkboard rendering, /do risk, HTTP /api/agent & MCP nanikaai://agent/approval).
+fn spec_agt_07_chalkboard_approval_risk_badge_and_inline_diff_preview() {
+    use nanikaai::agent_secretary::{
+        assess_pending_approval, build_approval_inspect_balloon_script,
+        build_mission_report_script, cancel_active_mission, clear_always_allowed_policy,
+        export_mission_markdown, render_chalkboard_into, set_agent_storage_dir,
+        ApprovalRiskLevel, ChalkboardClickAction, CHALKBOARD_LOGICAL_H, CHALKBOARD_LOGICAL_W,
+        CHALKBOARD_MIN_H, CHALKBOARD_MIN_W,
+    };
+    use nanikaai::folder_organizer::{stage_dry_run_on_chalkboard, OrganizeMode};
+    use nanikaai::gui::TextRenderer;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::shell_parser::RgbaBitmap;
+    use nanikaai::sstp_server::start_dual_server;
+    use serde_json::{json, Value};
+
+    let _agent_guard = nanikaai::agent_secretary::acquire_test_lock();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanikaai_spec_agt07_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let org_dir = tmp_dir.join("downloads_sample");
+    fs::create_dir_all(&org_dir).unwrap();
+    fs::write(org_dir.join("report_q4.pdf"), b"pdf").unwrap();
+    fs::write(org_dir.join("mockup_ui.png"), b"png").unwrap();
+
+    set_agent_storage_dir(tmp_dir.clone());
+    let _ = clear_always_allowed_policy(None);
+
+    // 1. Folder Organizer dry-run automatically populates reversible MED-risk file-move diff lines
+    let (plan, _) = stage_dry_run_on_chalkboard(&org_dir, OrganizeMode::Category, UiLang::Ko)
+        .expect("stage dry run");
+    assert_eq!(plan.moves.len(), 2);
+
+    let snap = nanikaai::agent_secretary::current_agent_snapshot();
+    let pend = snap
+        .mission
+        .pending_approval
+        .as_ref()
+        .expect("pending approval staged");
+    let med_assess = assess_pending_approval(pend, UiLang::Ko);
+    assert_eq!(med_assess.level, ApprovalRiskLevel::Medium);
+    assert!(med_assess.reversible);
+    assert!(med_assess.trust_score >= 70);
+    assert!(
+        med_assess
+            .diff_lines
+            .iter()
+            .any(|l| l.formatted().contains("->")),
+        "expected file move diff preview line, got {:?}",
+        med_assess.diff_lines
+    );
+
+    // 2. Render Chalkboard at both default 680x500 and minimum 520x400 with zero overlap
+    let mut tr = TextRenderer::new();
+    for (cw, ch, scale) in [
+        (CHALKBOARD_LOGICAL_W, CHALKBOARD_LOGICAL_H, 2.0f32),
+        (CHALKBOARD_MIN_W, CHALKBOARD_MIN_H, 1.0f32),
+    ] {
+        let mut bmp = RgbaBitmap::new_transparent(16, 16);
+        let hit = render_chalkboard_into(&mut bmp, &snap, &mut tr, cw, ch, scale, UiLang::Ko, false);
+        let r1 = hit.approve_once.expect("approve_once");
+        let r2 = hit.approve_always.expect("approve_always");
+        let r3 = hit.reject.expect("reject");
+        assert!(r1.x + r1.w <= r2.x);
+        assert!(r2.x + r2.w <= r3.x);
+        assert!(r3.y + r3.h < hit.presets[0].1.y);
+        assert_eq!(
+            hit.hit_test((r1.x + 12.0) as f64, (r1.y + 12.0) as f64),
+            ChalkboardClickAction::ApproveOnce
+        );
+    }
+
+    // 3. Balloon script and Markdown export stay zero-scroll & U+2715-free
+    let report_sc = build_mission_report_script(&snap, UiLang::Ko);
+    assert!(report_sc.contains("MED") || report_sc.contains("주의"));
+    assert!(!report_sc.contains("]\\n\\q["));
+    assert!(!report_sc.contains('\u{2715}'));
+    let inspect_sc = build_approval_inspect_balloon_script(&snap, UiLang::Ko);
+    assert!(inspect_sc.contains("->"));
+    assert!(!inspect_sc.contains("]\\n\\q["));
+    let md = export_mission_markdown(&snap, UiLang::Ko);
+    assert!(md.contains("Pending Approval & Risk Preview"));
+    assert!(md.contains("```diff"));
+
+    // 4. Live HTTP /api/agent, /api/commands (/do risk), MCP nanikaai_agent_mission & nanikaai://agent/approval
+    struct Agt07Backend;
+    impl ServerBackend for Agt07Backend {
+        fn get_health(&self) -> Value {
+            json!({ "status": "ok" })
+        }
+        fn get_skins(&self) -> Value {
+            json!({})
+        }
+        fn get_providers(&self) -> Value {
+            json!({})
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+    }
+    let mut handle = start_dual_server(Arc::new(Agt07Backend), 0, 0).expect("dual server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // Stage HIGH-risk external approval with a synthetic secret via HTTP POST /api/agent
+    let syn_tok = ["sk-", "live-agt07-secret-99887766"].concat();
+    let _: Value = client
+        .post(format!("{base}/api/agent"))
+        .json(&json!({
+            "action": "start",
+            "title": "External MCP Write",
+            "steps": ["Validate whitelist", "Invoke external tool"],
+            "permission": "read_only"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let staged_http: Value = client
+        .post(format!("{base}/api/agent"))
+        .json(&json!({
+            "action": "request_approval",
+            "step_id": 2,
+            "action_key": "mcp_hub_call",
+            "summary": "Invoke local-notes/create_note",
+            "permission": "external_call",
+            "reversible": false,
+            "target_scope": "external_mcp_127.0.0.1",
+            "preview_lines": [
+                "! [127.0.0.1] local-notes/create_note",
+                format!("+ args: token={syn_tok}")
+            ]
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(staged_http["ok"], true);
+    assert_eq!(staged_http["pending_risk_assessment"]["level"], "high");
+    assert_eq!(staged_http["pending_risk_assessment"]["secret_redacted"], true);
+    assert!(!staged_http.to_string().contains(&syn_tok));
+
+    // HTTP POST /api/agent inspect_approval + /do risk slash command
+    let inspected: Value = client
+        .post(format!("{base}/api/agent"))
+        .json(&json!({ "action": "inspect_approval", "lang": "ko", "speak": true }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(inspected["has_pending"], true);
+    assert_eq!(inspected["risk_assessment"]["level"], "high");
+    assert!(!inspected.to_string().contains(&syn_tok));
+
+    let slash_risk: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/do risk", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(slash_risk["ok"], true);
+    assert_eq!(slash_risk["result"]["action"], "inspect_approval");
+    assert_eq!(slash_risk["result"]["has_pending"], true);
+
+    // Invalid action still returns HTTP 400
+    let bad_resp = client
+        .post(format!("{base}/api/agent"))
+        .json(&json!({ "action": "not_a_real_action" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_resp.status().as_u16(), 400);
+
+    // MCP nanikaai_agent_mission inspect_approval & 23rd resource nanikaai://agent/approval
+    let mcp_call: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 501,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_agent_mission",
+                "arguments": { "action": "inspect_approval", "lang": "en" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let call_txt = mcp_call["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(call_txt.contains("\"high\""));
+    assert!(!call_txt.contains(&syn_tok));
+
+    let mcp_res_list: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 502, "method": "resources/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_arr = mcp_res_list["result"]["resources"].as_array().unwrap();
+    assert!(res_arr.len() >= 23);
+    assert!(res_arr.iter().any(|r| r["uri"] == "nanikaai://agent/approval"));
+
+    let mcp_res: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 503,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://agent/approval" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_res["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(res_txt.contains("\"has_pending\": true"));
+    assert!(res_txt.contains("[REDACTED]"));
+    assert!(!res_txt.contains(&syn_tok));
+
+    let _ = cancel_active_mission(UiLang::Ko);
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_dir);
 }

@@ -314,6 +314,10 @@ pub trait ServerBackend: Send + Sync + 'static {
     fn get_agent_security(&self) -> Value {
         crate::agent_secretary::security_status_json(20, None, crate::i18n::UiLang::En)
     }
+    fn get_agent_approval(&self) -> Value {
+        let snap = crate::agent_secretary::current_agent_snapshot();
+        crate::agent_secretary::pending_approval_json(&snap, crate::i18n::UiLang::En)
+    }
     fn on_agent_security_action(&self, req: AgentSecurityActionReq) -> Result<Value, String> {
         execute_agent_security_action_offline(crate::i18n::UiLang::En, req)
             .map(|(val, _, _)| val)
@@ -1769,14 +1773,40 @@ pub fn execute_agent_action_with_dir(
                 "external" | "external_call" => crate::agent_secretary::StepPermission::ExternalCall,
                 _ => crate::agent_secretary::StepPermission::WriteLocal,
             };
-            let snap = crate::agent_secretary::request_step_approval(
+            let parsed_preview_lines: Vec<crate::agent_secretary::ApprovalDiffLine> = req
+                .preview_lines
+                .iter()
+                .filter_map(|raw| crate::agent_secretary::ApprovalDiffLine::parse(raw))
+                .collect();
+            let snap = crate::agent_secretary::request_step_approval_with_preview(
                 step_id,
                 key,
                 summary,
                 perm,
                 req.result.as_deref(),
+                parsed_preview_lines,
+                req.reversible.unwrap_or(false),
+                req.target_scope.as_deref(),
             )?;
             (snap, true)
+        }
+        "inspect_approval" => {
+            let snap = crate::agent_secretary::current_agent_snapshot();
+            let mut val = crate::agent_secretary::pending_approval_json(&snap, lang);
+            let script_opt = if req.speak {
+                let script =
+                    crate::agent_secretary::build_approval_inspect_balloon_script(&snap, lang);
+                if let Some(m) = val.as_object_mut() {
+                    m.insert("script".to_string(), json!(script));
+                }
+                Some(script)
+            } else {
+                None
+            };
+            if let Some(m) = val.as_object_mut() {
+                m.insert("action".to_string(), json!("inspect_approval"));
+            }
+            return Ok((val, script_opt));
         }
         "approve" => {
             let snap = crate::agent_secretary::resolve_pending_approval(
@@ -1845,7 +1875,7 @@ pub fn execute_agent_action_with_dir(
         }
         other => {
             return Err(format!(
-                "Invalid agent action '{other}' (expected status|preset|start|update_step|request_approval|approve|approve_always|reject|cancel|clear_policy|history|select_history|step_history|clear_history|open_board|close_board|toggle_board|engineer_mode)"
+                "Invalid agent action '{other}' (expected status|preset|start|update_step|request_approval|inspect_approval|approve|approve_always|reject|cancel|clear_policy|history|select_history|step_history|clear_history|open_board|close_board|toggle_board|engineer_mode)"
             ));
         }
     };
@@ -2243,6 +2273,16 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
                         ..Default::default()
                     })?,
                 }));
+            } else if matches!(
+                first_tok.as_str(),
+                "risk" | "preview" | "diff" | "위험" | "미리보기" | "リスク" | "プレビュー"
+            ) {
+                AgentActionReq {
+                    action: "inspect_approval".to_string(),
+                    lang: req.lang.clone(),
+                    speak: true,
+                    ..Default::default()
+                }
             } else if matches!(first_tok.as_str(), "history" | "hist" | "log" | "이력" | "履歴") {
                 AgentActionReq {
                     action: "history".to_string(),
@@ -3145,6 +3185,12 @@ pub struct AgentActionReq {
     pub summary: Option<String>,
     #[serde(default)]
     pub permission: Option<String>,
+    #[serde(default)]
+    pub preview_lines: Vec<String>,
+    #[serde(default)]
+    pub reversible: Option<bool>,
+    #[serde(default)]
+    pub target_scope: Option<String>,
     #[serde(default)]
     pub clipboard_text: Option<String>,
     #[serde(default)]

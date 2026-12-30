@@ -1,7 +1,7 @@
 # 何か藍 (`NanikaAi`) — 現行動作仕様および自動検証基準 (`BEHAVIOR_SPEC`)
 
-- **Document Version**: `v1.41.0`
-- **Target Software**: `nanikaai` `v0.1.37+`
+- **Document Version**: `v1.42.0`
+- **Target Software**: `nanikaai` `v0.1.38+`
 - **Purpose**: テスト実行前の機密・個人情報・AI指示配置境界検査（Phase 0）、改修後の自動動作確認テスト（`cargo test` / `--smoke-test` / 静的監査）における合否基準、変更内容に応じた検証ティアおよび結果報告様式を定義する。
 
 ---
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 現行動作仕様および判定基準一覧（74 項目）
+## 2. 現行動作仕様および判定基準一覧（75 項目）
 
 | 仕様 ID | 領域 | 期待される現行動作（仕様） | 合格基準（パス条件） | 検証手段 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -97,6 +97,7 @@
 | `SPEC-AI-10` | 再利用プロンプトテンプレート＆ローカルワークフローマクロハブ＋MCP ネイティブ `prompts/list`・`prompts/get`（`src/prompt_templates.rs`） | 100% Safe Rust の完全オフラインモジュールで 6 種の内蔵プリセット（`summarize`・`translate`・`code_review`・`commit_msg`・`polish_email`・`meeting_actions`）と最大 64 件のユーザーカスタムテンプレート（`~/.nanikaai/prompt_templates.json` 原子的保存）を管理し、`{{input}}`（空時クリップボード自動フォールバック）・`{{clipboard}}`・`{{lang}}` 変数展開とプレビューのシークレット自動マスク（`[REDACTED]`）、内蔵 ID 上書き・削除の厳格 `400` 拒否、無スクロール 2 ページ吹き出しハブ（`__prompt_hub__`）、21 種目 `/prompt` スラッシュコマンド（`Tab` 自動補完）、右クリック/トレイメニュー、HTTP `GET/POST /api/prompts`、および MCP `initialize` `capabilities.prompts` 宣言・ネイティブ `prompts/list`・`prompts/get`・28 ツール目 `nanikaai_prompt_templates`・20 リソース目 `nanikaai://prompts` を提供すること | 内蔵 6 種＋カスタム CRUD 原子永続化・内蔵保護 `400` 拒否・クリップボードフォールバック＆シークレット `[REDACTED]` マスク、無スクロール吹き出し（`\q` 間改行ゼロ・`U+2715` ゼロ）、`/prompt` 解析＆`Tab` 補完、HTTP `GET/POST /api/prompts`（正常 `200`・不正 `400`）および MCP `prompts/list`・`prompts/get`・28 ツール・20 リソース全件が PASS すること | `behavior_spec` (`spec_ai_10_reusable_prompt_templates_and_mcp_prompts_protocol`) / unit tests |
 | `SPEC-AI-11` | 透明な長期記憶・関心事保管ボックス（Inspectable Persistent Memory & Interest Vault、`src/memory_vault.rs`） | 100% Safe Rust の完全オフラインモジュールおよび `ConfigStore` 拡張により、シェル（ゴースト）別の長期記憶（上限 128 件/シェル）および会話関心事（上限 16 件/シェル）を一覧・キーワード検索・追加/更新・個別削除・2 段階確認付き全消去・GFM Markdown 出力できること。保存時の API キー・トークン・秘密鍵混入を事前 `400` 遮断し、読取・プレビュー・Markdown・MCP 応答では既存データを含め常に `[REDACTED]` 自動マスクを保証すること。無スクロール 2 ページ吹き出しハブ（`__memory_hub__` / `__memory_hub_interests__`）、22 種目 `/memory` スラッシュコマンド（`Tab` 自動補完）、右クリック/トレイツールメニュー、HTTP `GET/POST /api/memory`、および MCP 29 ツール目 `nanikaai_memory`・21 リソース目 `nanikaai://memory` を提供すること | シークレット保存事前 `400` 遮断・既存機密 `[REDACTED]` マスク・シェル別完全分離・Markdown 出力、無スクロール吹き出し（`\q` 間改行ゼロ・`U+2715` ゼロ）、`/memory` 解析＆`Tab` 補完、HTTP `GET/POST /api/memory`（正常 `200`・不正/機密 `400`）および MCP 29 ツール・21 リソース全件が PASS すること | `behavior_spec` (`spec_ai_11_inspectable_memory_and_interest_vault_api_slash_and_mcp`) / unit tests |
 | `SPEC-AI-12` | ローカルワークスペース コンテキストアンカー＆プロジェクトピン固定ハブ（`src/workspace_anchor.rs`） | 100% Safe Rust・外部プロセス起動ゼロの完全オフラインモジュールで、よく作業するローカル Git/文書プロジェクトフォルダを最大 16 件まで `~/.nanikaai/workspace_anchors.json` へ原子的保存し、安全ファイル I/O のみで Git ブランチ・技術スタック・ファイル/文書数を自動検出すること。アクティブアンカーの要約を `<untrusted_data source="workspace_anchor">` 隔離で AI システムプロンプトへ自動注入し、オフライン RAG 連携およびフォルダ整理ドライランと 1 クリック連動する。機密ディレクトリ（`.ssh`/`.aws`/`.env`/OS システム領域）およびシークレット含有メモ/タグを `400` 遮断し、UI/Markdown/MCP 応答ではホーム短縮 `display_path` のみ露出する。無スクロール 2 ページ吹き出しハブ（`__workspace_hub__` / `__workspace_list__`）、23 種目 `/workspace` スラッシュコマンド（`Tab` 自動補完）、右クリック/トレイツールメニュー、HTTP `GET/POST /api/workspace`、および MCP 30 ツール目 `nanikaai_workspace`・22 リソース目 `nanikaai://workspace` を提供すること | 機密パス/シークレット `400` 遮断、Git ブランチ/スタック/ファイル数検出、AI システムプロンプト注入、MCP 生パス非露出、無スクロール吹き出し（`\q` 間改行ゼロ・`U+2715` ゼロ）、`/workspace` 解析＆`Tab` 補完、HTTP `GET/POST /api/workspace` および MCP 30 ツール・22 リソース全件が PASS すること | `behavior_spec` (`spec_ai_12_workspace_context_anchor_hub_api_slash_and_mcp`) / unit tests |
+| `SPEC-AGT-07` | 黒板 Sentinel 承認カード危険度・信頼度バッジ＆インライン変更プレビュー（`Diff/Impact Preview`、`src/agent_secretary.rs`） | 100% Safe Rust の決定論的評価器（`assess_pending_approval`）により、すべての黒板 Sentinel 承認待機ステップ（朝準備・クリップボード整理・日次締め・フォルダ整理・外部ローカル MCP 呼出・カスタム依頼）へ危険度等級（`LOW`/`MED`/`HIGH`）・信頼度スコア（`0-100`）・復元可否/影響範囲バッジ（`↩ Undo可能`/`💾 ローカル書込`/`🌐 127.0.0.1 MCP`/`📋 クリップボード`）およびシークレット自動マスク済み（`[REDACTED]`）のインライン構造化 Diff プレビュー行（`+`/`~`/`!`/`=`）を付与すること。作業黒板承認カード（最小幅 `520x400` 非重畳）へ危険度カラーバッジとダーク Diff プレビュー枠を描画し、吹き出し承認案内（`\q` 間改行ゼロ・`U+2715` ゼロ）・Markdown `diff` ブロック出力・`/do risk` オフライン診断・HTTP `GET/POST /api/agent`（`inspect_approval`・`request_approval` の `preview_lines`/`reversible`/`target_scope` 拡張）・MCP `nanikaai_agent_mission` 拡張および 23 リソース目 `nanikaai://agent/approval` を提供すること | `LOW`/`MED`/`HIGH` 判定・シークレット検出時の信頼度減点＆ `[REDACTED]` 保護、フォルダ整理の `~ src -> bucket/dest` 自動プレビュー、黒板最小 `520x400` 非重畳ヒット判定、無スクロール吹き出し、`/do risk`、HTTP `/api/agent`（正常 `200`・不正 `400`）および MCP `nanikaai_agent_mission`・`nanikaai://agent/approval`（23 リソース）全件が PASS すること | `behavior_spec` (`spec_agt_07_chalkboard_approval_risk_badge_and_inline_diff_preview`) / unit tests |
 
 ---
 

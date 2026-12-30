@@ -791,6 +791,7 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                             "start",
                             "update_step",
                             "request_approval",
+                            "inspect_approval",
                             "approve",
                             "approve_always",
                             "reject",
@@ -847,6 +848,19 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                         "type": "string",
                         "enum": ["read_only", "write_local", "external_call"],
                         "description": "Permission tier for the step."
+                    },
+                    "preview_lines": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional structured inline diff/impact lines for request_approval (prefixes: '+ ', '~ ', '! ', '= '; secrets auto-redacted)."
+                    },
+                    "reversible": {
+                        "type": "boolean",
+                        "description": "Whether the gated action supports safe 1-click Undo/rollback."
+                    },
+                    "target_scope": {
+                        "type": "string",
+                        "description": "Short impact scope tag (e.g., 'local_folder', 'clipboard', 'external_mcp_127.0.0.1')."
                     },
                     "clipboard_text": {
                         "type": "string",
@@ -1458,6 +1472,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://agent/security",
             "name": "Sentinel Always-Allow Policies & Secret-Masked Audit Log",
             "description": "Active Sentinel Always-Allow rules (agent_policy.json), secret-redacted audit entries (agent_audit.json), and redaction statistics.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://agent/approval",
+            "name": "Sentinel Pending Approval Risk & Inline Diff Preview",
+            "description": "Live Chalkboard Sentinel pending approval card with deterministic risk level (low/medium/high), trust score, reversibility badge, and secret-redacted inline diff preview lines.",
             "mimeType": "application/json"
         }),
         json!({
@@ -2388,6 +2408,15 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            let preview_lines = args
+                .get("preview_lines")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let req = crate::sstp_server::AgentActionReq {
                 action: args
                     .get("action")
@@ -2413,6 +2442,12 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                     .map(String::from),
                 permission: args
                     .get("permission")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                preview_lines,
+                reversible: args.get("reversible").and_then(Value::as_bool),
+                target_scope: args
+                    .get("target_scope")
                     .and_then(Value::as_str)
                     .map(String::from),
                 clipboard_text: args
@@ -2784,6 +2819,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         "nanikaai://mcp-hub" => backend.get_mcp_hub(),
         "nanikaai://models/advisor" => backend.get_model_advisor(),
         "nanikaai://agent/security" => backend.get_agent_security(),
+        "nanikaai://agent/approval" => backend.get_agent_approval(),
         "nanikaai://prompts" => backend.get_prompts(),
         "nanikaai://memory" => backend.get_memory(),
         "nanikaai://workspace" => {

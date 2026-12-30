@@ -494,19 +494,19 @@ pub fn build_routine_fired_script(
         let sum = esc(&pend.summary);
         match lang {
             UiLang::Ko => format!(
-                "\\0\\s[20]⏰ {} 루틴 「{}」 실행 완료 — 칠판에 승인 대기 1건이 있어요!\\n{}\\n\\q[✓ 허용,__agent_approve_once__]\\n\\q[✓ 항상 허용,__agent_approve_always__]\\n\\q[✗ 거절,__agent_reject__]\\n\\q[🖍 칠판 열기,__agent_open_board__]\\1\\s[14]칠판에 깔끔하게 정리해 두었어요!\\e",
+                "\\0\\s[20]⏰ {} 루틴 「{}」 실행 완료 — 칠판에 승인 대기 1건이 있어요!\\n{}\\n\\q[✓ 허용,__agent_approve_once__]\\n\\q[✓ 항상 허용,__agent_approve_always__]\\n\\q[× 거절,__agent_reject__]\\n\\q[🖍 칠판 열기,__agent_open_board__]\\1\\s[14]칠판에 깔끔하게 정리해 두었어요!\\e",
                 if is_auto { "예약" } else { "수동" },
                 rtitle,
                 sum
             ),
             UiLang::Ja => format!(
-                "\\0\\s[20]⏰ {}ルーチン「{}」を実行しました — 黒板に承認待ちが1件あります！\\n{}\\n\\q[✓ 許可,__agent_approve_once__]\\n\\q[✓ 常に許可,__agent_approve_always__]\\n\\q[✗ 却下,__agent_reject__]\\n\\q[🖍 黒板を開く,__agent_open_board__]\\1\\s[14]黒板にまとめておいたよ！\\e",
+                "\\0\\s[20]⏰ {}ルーチン「{}」を実行しました — 黒板に承認待ちが1件あります！\\n{}\\n\\q[✓ 許可,__agent_approve_once__]\\n\\q[✓ 常に許可,__agent_approve_always__]\\n\\q[× 却下,__agent_reject__]\\n\\q[🖍 黒板を開く,__agent_open_board__]\\1\\s[14]黒板にまとめておいたよ！\\e",
                 if is_auto { "予約" } else { "手動" },
                 rtitle,
                 sum
             ),
             UiLang::En => format!(
-                "\\0\\s[20]⏰ {} routine '{}' ran — 1 approval waiting on Chalkboard!\\n{}\\n\\q[✓ Allow,__agent_approve_once__]\\n\\q[✓ Always Allow,__agent_approve_always__]\\n\\q[✗ Reject,__agent_reject__]\\n\\q[🖍 Open Chalkboard,__agent_open_board__]\\1\\s[14]All neatly written on the board!\\e",
+                "\\0\\s[20]⏰ {} routine '{}' ran — 1 approval waiting on Chalkboard!\\n{}\\n\\q[✓ Allow,__agent_approve_once__]\\n\\q[✓ Always Allow,__agent_approve_always__]\\n\\q[× Reject,__agent_reject__]\\n\\q[🖍 Open Chalkboard,__agent_open_board__]\\1\\s[14]All neatly written on the board!\\e",
                 if is_auto { "Scheduled" } else { "Manual" },
                 rtitle,
                 sum

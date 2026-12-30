@@ -780,12 +780,29 @@ pub fn call_or_stage_tool(
                 server.name, clean_tool, args_preview
             ),
         };
-        let _ = agent_secretary::request_step_approval(
+        let mcp_diff_lines = vec![
+            agent_secretary::ApprovalDiffLine::new(
+                agent_secretary::ApprovalDiffKind::External,
+                &format!("[127.0.0.1] {}/{}", server.id, clean_tool),
+            ),
+            agent_secretary::ApprovalDiffLine::new(
+                agent_secretary::ApprovalDiffKind::Add,
+                &format!("args: {args_preview}"),
+            ),
+            agent_secretary::ApprovalDiffLine::new(
+                agent_secretary::ApprovalDiffKind::Context,
+                "Boundary: loopback whitelist verified · audit logged",
+            ),
+        ];
+        let _ = agent_secretary::request_step_approval_with_preview(
             3,
             "mcp_hub_call",
             &approve_sum,
             StepPermission::ExternalCall,
             Some(&args_preview),
+            mcp_diff_lines,
+            false,
+            Some("external_mcp_127.0.0.1"),
         );
         let script = build_staged_call_balloon_script(&staged, lang);
         return Ok((
@@ -1008,15 +1025,15 @@ pub fn build_staged_call_balloon_script(staged: &StagedMcpCall, lang: UiLang) ->
     let preview = esc(&truncate_utf8_bytes(&staged.arguments_preview, 70));
     match lang {
         UiLang::Ko => format!(
-            "\\_q\\0\\s[20]🛡 로컬 MCP 승인 대기: {}/{}\\n인자: {}\\q[✓ 1클릭 승인 실행,__mcp_hub_approve__]\\q[✗ 호출 취소,__mcp_hub_cancel__]\\q[🖍 칠판 열기,__agent_open_board__]\\_q\\1\\s[14]쓰기·외부 호출은 승인 버튼을 누를 때만 실행돼요!\\e",
+            "\\_q\\0\\s[20]🛡 로컬 MCP 승인 대기: {}/{}\\n인자: {}\\q[✓ 1클릭 승인 실행,__mcp_hub_approve__]\\q[× 호출 취소,__mcp_hub_cancel__]\\q[🖍 칠판 열기,__agent_open_board__]\\_q\\1\\s[14]쓰기·외부 호출은 승인 버튼을 누를 때만 실행돼요!\\e",
             srv, tool, preview
         ),
         UiLang::Ja => format!(
-            "\\_q\\0\\s[20]🛡 ローカルMCP承認待ち: {}/{}\\n引数: {}\\q[✓ 1クリック承認実行,__mcp_hub_approve__]\\q[✗ 呼出を中止,__mcp_hub_cancel__]\\q[🖍 黒板を開く,__agent_open_board__]\\_q\\1\\s[14]書込・外部呼出は承認ボタンを押した時だけ実行するよ！\\e",
+            "\\_q\\0\\s[20]🛡 ローカルMCP承認待ち: {}/{}\\n引数: {}\\q[✓ 1クリック承認実行,__mcp_hub_approve__]\\q[× 呼出を中止,__mcp_hub_cancel__]\\q[🖍 黒板を開く,__agent_open_board__]\\_q\\1\\s[14]書込・外部呼出は承認ボタンを押した時だけ実行するよ！\\e",
             srv, tool, preview
         ),
         UiLang::En => format!(
-            "\\_q\\0\\s[20]🛡 Local MCP Approval Needed: {}/{}\\nArgs: {}\\q[✓ Approve & Run,__mcp_hub_approve__]\\q[✗ Cancel Call,__mcp_hub_cancel__]\\q[🖍 Open Chalkboard,__agent_open_board__]\\_q\\1\\s[14]Write/external MCP calls run only after your 1-click approval!\\e",
+            "\\_q\\0\\s[20]🛡 Local MCP Approval Needed: {}/{}\\nArgs: {}\\q[✓ Approve & Run,__mcp_hub_approve__]\\q[× Cancel Call,__mcp_hub_cancel__]\\q[🖍 Open Chalkboard,__agent_open_board__]\\_q\\1\\s[14]Write/external MCP calls run only after your 1-click approval!\\e",
             srv, tool, preview
         ),
     }

@@ -519,12 +519,32 @@ pub fn stage_dry_run_on_chalkboard(
                 move_n, plan.root_label
             ),
         };
-        let _ = agent_secretary::request_step_approval(
+        let mut diff_lines: Vec<agent_secretary::ApprovalDiffLine> = plan
+            .moves
+            .iter()
+            .take(4)
+            .map(|mv| {
+                agent_secretary::ApprovalDiffLine::new(
+                    agent_secretary::ApprovalDiffKind::Modify,
+                    &format!("{} -> {}/{}", mv.file_name, mv.bucket, mv.file_name),
+                )
+            })
+            .collect();
+        if move_n > 4 {
+            diff_lines.push(agent_secretary::ApprovalDiffLine::new(
+                agent_secretary::ApprovalDiffKind::Context,
+                &format!("... +{} more files · 1-click Undo saved", move_n - 4),
+            ));
+        }
+        let _ = agent_secretary::request_step_approval_with_preview(
             3,
             "folder_organize",
             &approve_sum,
             StepPermission::WriteLocal,
             Some(&bucket_summary),
+            diff_lines,
+            true,
+            Some("local_folder"),
         );
     }
 
@@ -847,19 +867,19 @@ pub fn build_dry_run_balloon_script(plan: &DryRunPlan, lang: UiLang) -> String {
     }
     match lang {
         UiLang::Ko => format!(
-            "\\_q\\0\\s[20]🗂 드라이런 미리보기 · 「{}」 ({}건)\\n분류 예정: {}\\n\\q[✓ 승인 후 안전 이동,__org_apply__]\\n\\q[✗ 취소,__org_cancel__]  \\q[🖍 칠판 보기,__agent_open_board__]\\_q\\1\\s[14]덮어쓰기 없이 옮기고 Undo 기록도 남길게요!\\e",
+            "\\_q\\0\\s[20]🗂 드라이런 미리보기 · 「{}」 ({}건)\\n분류 예정: {}\\n\\q[✓ 승인 후 안전 이동,__org_apply__]\\n\\q[× 취소,__org_cancel__]  \\q[🖍 칠판 보기,__agent_open_board__]\\_q\\1\\s[14]덮어쓰기 없이 옮기고 Undo 기록도 남길게요!\\e",
             lbl,
             plan.moves.len(),
             summary
         ),
         UiLang::Ja => format!(
-            "\\_q\\0\\s[20]🗂 ドライラン確認 · 「{}」（{}件）\\n分類予定: {}\\n\\q[✓ 承認して安全移動,__org_apply__]\\n\\q[✗ キャンセル,__org_cancel__]  \\q[🖍 黒板を見る,__agent_open_board__]\\_q\\1\\s[14]上書きなしで移動してUndo履歴も保存するよ！\\e",
+            "\\_q\\0\\s[20]🗂 ドライラン確認 · 「{}」（{}件）\\n分類予定: {}\\n\\q[✓ 承認して安全移動,__org_apply__]\\n\\q[× キャンセル,__org_cancel__]  \\q[🖍 黒板を見る,__agent_open_board__]\\_q\\1\\s[14]上書きなしで移動してUndo履歴も保存するよ！\\e",
             lbl,
             plan.moves.len(),
             summary
         ),
         UiLang::En => format!(
-            "\\_q\\0\\s[20]🗂 Dry-Run Preview · '{}' ({} files)\\nBuckets: {}\\n\\q[✓ Approve & Move Safely,__org_apply__]\\n\\q[✗ Cancel,__org_cancel__]  \\q[🖍 Chalkboard,__agent_open_board__]\\_q\\1\\s[14]No overwrites and full 1-click Undo saved!\\e",
+            "\\_q\\0\\s[20]🗂 Dry-Run Preview · '{}' ({} files)\\nBuckets: {}\\n\\q[✓ Approve & Move Safely,__org_apply__]\\n\\q[× Cancel,__org_cancel__]  \\q[🖍 Chalkboard,__agent_open_board__]\\_q\\1\\s[14]No overwrites and full 1-click Undo saved!\\e",
             lbl,
             plan.moves.len(),
             summary

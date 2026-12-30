@@ -1781,6 +1781,10 @@ impl CharacterWindowState {
         }
     }
 
+    fn base_or_composited(&self) -> &RgbaBitmap {
+        self.base_bmp.as_ref().unwrap_or(&self.composited)
+    }
+
     fn reload_sidecar_rig(
         &mut self,
         manifest: &ShellManifest,
@@ -1796,12 +1800,13 @@ impl CharacterWindowState {
         );
         if let (Some(ref target), Some(ref existing)) = (&target_dir, &self.rig_parts) {
             if existing.sidecar_dir == *target {
-                self.sync_rig_with_current_surface(gpu);
+                // Defer GPU sync to the immediately following `set_surface` call (avoids duplicate uploads).
                 return;
             }
         }
-        // Release prior CPU rig buffers before decoding the next rig to avoid double peak memory.
+        // Release prior CPU & GPU rig buffers before decoding the next rig to avoid double peak memory.
         self.rig_parts = None;
+        self.ws.sync_part_rig(gpu, None);
         self.rig_parts = target_dir.and_then(|dir| {
             match crate::live2d_rig::load_character_rig_lazy(&dir, self.scope) {
                 Ok(opt) => opt,
@@ -1811,7 +1816,6 @@ impl CharacterWindowState {
                 }
             }
         });
-        self.sync_rig_with_current_surface(gpu);
     }
     fn sync_pos_from_window(&mut self) {
         if let Ok(pos) = self.ws.window.outer_position() {
@@ -1873,7 +1877,10 @@ impl CharacterWindowState {
             .compose_surface_rgba(resolved, &self.active_binds)
             .unwrap_or_else(|| RgbaBitmap::from_solid(180, 260, 120, 140, 200, 220));
         self.surface_id = resolved;
-        self.base_bmp = Some(base);
+        // Move decoded surface directly into `composited` and keep `base_bmp = None` until a
+        // SERIKO overlay actually activates (eliminates ~4.5 MB duplicate RAM + memcpy per switch).
+        self.composited = base;
+        self.base_bmp = None;
         self.overlays.clear();
         self.active_run = None;
         self.lip_on = false;
@@ -1948,6 +1955,9 @@ impl CharacterWindowState {
                     if let Some((method, sid, ox, oy)) = talk_pat {
                         if let Some(ov_bmp) = manifest.compose_base_rgba(sid) {
                             let replace = method == "replace";
+                            if self.base_bmp.is_none() {
+                                self.base_bmp = Some(self.composited.clone());
+                            }
                             self.overlays.insert(LIP_OVERLAY_PID, (ox, oy, replace, ov_bmp));
                             dirty = true;
                         }
@@ -1974,6 +1984,9 @@ impl CharacterWindowState {
                                 self.overlays.remove(&step.aid);
                             } else if let Some(ov_bmp) = manifest.compose_base_rgba(step.surface_id) {
                                 let replace = step.method == "replace";
+                                if self.base_bmp.is_none() {
+                                    self.base_bmp = Some(self.composited.clone());
+                                }
                                 self.overlays.insert(
                                     step.aid,
                                     (step.offset_x, step.offset_y, replace, ov_bmp),
@@ -2092,12 +2105,13 @@ impl CharacterWindowState {
     }
 
     fn rebuild_composited(&mut self, gpu: &GpuContext, skip_anchor: bool) {
-        let Some(base) = self.base_bmp.as_ref() else {
-            return;
-        };
-        // Reuse `self.composited` heap capacity in-place (eliminating transient ~3MB clone per frame).
-        self.composited.copy_from(base);
-        if !self.overlays.is_empty() {
+        if self.overlays.is_empty() {
+            if let Some(base) = self.base_bmp.take() {
+                self.composited = base;
+            }
+        } else if let Some(base) = self.base_bmp.as_ref() {
+            // Reuse `self.composited` heap capacity in-place (eliminating transient ~3MB clone per frame).
+            self.composited.copy_from(base);
             let mut keys: Vec<i32> = self.overlays.keys().copied().collect();
             keys.sort_unstable();
             for k in keys {
@@ -5341,6 +5355,13 @@ impl ServerBackend for GuiServerBackend {
         crate::agent_secretary::security_status_json(20, None, lang)
     }
 
+    fn get_agent_approval(&self) -> Value {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let snap = crate::agent_secretary::current_agent_snapshot();
+        crate::agent_secretary::pending_approval_json(&snap, lang)
+    }
+
     fn on_agent_security_action(
         &self,
         req: crate::sstp_server::AgentSecurityActionReq,
@@ -8384,6 +8405,17 @@ impl AppRuntime {
                     self.execute_menu_command_inner(None, MenuCommand::ToggleEngineerMode);
                 } else if matches!(low.as_str(), "policy" | "audit" | "security" | "정책" | "보안" | "감사" | "ポリシー" | "監査") {
                     self.show_sentinel_security_hub_in_balloon();
+                } else if matches!(
+                    low.as_str(),
+                    "risk" | "preview" | "diff" | "위험" | "미리보기" | "リスク" | "プレビュー"
+                ) {
+                    let snap = crate::agent_secretary::current_agent_snapshot();
+                    let script = crate::agent_secretary::build_approval_inspect_balloon_script(
+                        &snap, lang,
+                    );
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
                 } else if matches!(low.as_str(), "history" | "hist" | "log" | "이력" | "履歴") {
                     let script =
                         crate::agent_secretary::build_mission_history_balloon_script(lang);
@@ -12602,9 +12634,13 @@ impl AppRuntime {
                                         let ix = (lx * ds).floor() as i32;
                                         let iy = (ly * ds).floor() as i32;
                                         let m = self.manifest.lock().expect("manifest mutex poisoned");
-                                        let col = c.base_bmp.as_ref().and_then(|bb| {
-                                            m.hit_collision(c.surface_id, sc, bb, ix, iy)
-                                        });
+                                        let col = m.hit_collision(
+                                            c.surface_id,
+                                            sc,
+                                            c.base_or_composited(),
+                                            ix,
+                                            iy,
+                                        );
                                         if let Some(col) = col {
                                             touch_region = Some(col.name);
                                         } else if sc == Scope::Sakura {
@@ -14383,10 +14419,13 @@ impl AppRuntime {
                             cw.last_hittest = Some(opaque);
                         }
                     }
-                    let hit_col: Option<CollisionRect> = cw
-                        .base_bmp
-                        .as_ref()
-                        .and_then(|bb| m_guard.hit_collision(cw.surface_id, scope, bb, ix, iy));
+                    let hit_col: Option<CollisionRect> = m_guard.hit_collision(
+                        cw.surface_id,
+                        scope,
+                        cw.base_or_composited(),
+                        ix,
+                        iy,
+                    );
                     if let Some(region) = cw.stroke_detector.update_at((lx, ly), hit_col.as_ref(), now) {
                         stroke_hit = Some((scope, region));
                     }
@@ -14999,6 +15038,22 @@ impl AppRuntime {
                                 .to_string(),
                             permission: crate::agent_secretary::StepPermission::ExternalCall,
                             payload_preview: "{\"title\":\"Sprint Review\"}".to_string(),
+                            preview_lines: vec![
+                                crate::agent_secretary::ApprovalDiffLine::new(
+                                    crate::agent_secretary::ApprovalDiffKind::External,
+                                    "[127.0.0.1] local-notes/create_note",
+                                ),
+                                crate::agent_secretary::ApprovalDiffLine::new(
+                                    crate::agent_secretary::ApprovalDiffKind::Add,
+                                    "args: {\"title\":\"Sprint Review\",\"folder\":\"weekly\"}",
+                                ),
+                                crate::agent_secretary::ApprovalDiffLine::new(
+                                    crate::agent_secretary::ApprovalDiffKind::Context,
+                                    "Boundary: loopback whitelist verified · audit logged",
+                                ),
+                            ],
+                            reversible: false,
+                            target_scope: "external_mcp_127.0.0.1".to_string(),
                         }),
                         summary_lines: vec![
                             "127.0.0.1 루프백 전용 · Deny-by-Default 화이트리스트 통과".to_string(),
@@ -15028,6 +15083,94 @@ impl AppRuntime {
                     false,
                 );
                 let _ = mcp_cb_bmp.save_png(&proof_dir.join("proof-mcp-approval-chalkboard-ko.png"));
+
+                // SPEC-AGT-07: In-memory Chalkboard preview showing a Folder Organizer MED-risk reversible file-move diff
+                let demo_org_cb_snap = crate::agent_secretary::AgentBoardSnapshot {
+                    mission: crate::agent_secretary::AgentMission {
+                        id: "org-diff-demo".to_string(),
+                        preset_id: None,
+                        title: "폴더 정리 드라이런 · Downloads (카테고리별)".to_string(),
+                        status: crate::agent_secretary::MissionStatus::WaitingApproval,
+                        started_at: "01:15:05".to_string(),
+                        updated_at: "01:15:06".to_string(),
+                        steps: vec![
+                            crate::agent_secretary::MissionStep {
+                                id: 1,
+                                title: "대상 폴더 보안 경계·민감 파일 제외 점검".to_string(),
+                                detail: String::new(),
+                                permission: crate::agent_secretary::StepPermission::ReadOnly,
+                                status: crate::agent_secretary::StepStatus::Done,
+                                result: "OK (skipped 1 sensitive)".to_string(),
+                            },
+                            crate::agent_secretary::MissionStep {
+                                id: 2,
+                                title: "드라이런 분류 계획 수립 (3건)".to_string(),
+                                detail: String::new(),
+                                permission: crate::agent_secretary::StepPermission::ReadOnly,
+                                status: crate::agent_secretary::StepStatus::Done,
+                                result: "Documents: 1, Images: 1, Notes: 1".to_string(),
+                            },
+                            crate::agent_secretary::MissionStep {
+                                id: 3,
+                                title: "1클릭 승인 후 안전 이동 & Undo 저널 기록".to_string(),
+                                detail: String::new(),
+                                permission: crate::agent_secretary::StepPermission::WriteLocal,
+                                status: crate::agent_secretary::StepStatus::WaitingApproval,
+                                result: String::new(),
+                            },
+                        ],
+                        pending_approval: Some(crate::agent_secretary::PendingApproval {
+                            step_id: 3,
+                            action_key: "folder_organize".to_string(),
+                            title: "1클릭 승인 후 안전 이동 & Undo 저널 기록".to_string(),
+                            summary: "'Downloads' 폴더의 3개 파일을 분류 이동할까요?".to_string(),
+                            permission: crate::agent_secretary::StepPermission::WriteLocal,
+                            payload_preview: "Documents: 1, Images: 1, Notes: 1".to_string(),
+                            preview_lines: vec![
+                                crate::agent_secretary::ApprovalDiffLine::new(
+                                    crate::agent_secretary::ApprovalDiffKind::Modify,
+                                    "report_q4.pdf -> Documents/report_q4.pdf",
+                                ),
+                                crate::agent_secretary::ApprovalDiffLine::new(
+                                    crate::agent_secretary::ApprovalDiffKind::Modify,
+                                    "mockup_ui.png -> Images/mockup_ui.png",
+                                ),
+                                crate::agent_secretary::ApprovalDiffLine::new(
+                                    crate::agent_secretary::ApprovalDiffKind::Modify,
+                                    "meeting_notes.md -> Notes/meeting_notes.md",
+                                ),
+                            ],
+                            reversible: true,
+                            target_scope: "local_folder".to_string(),
+                        }),
+                        summary_lines: vec![
+                            "덮어쓰기 방지 연번 이동 · ~/.nanikaai/agent_undo.json 1클릭 복원".to_string(),
+                        ],
+                    },
+                    engineer_mode_auto: true,
+                    recent_audit: Vec::new(),
+                    always_allowed: Vec::new(),
+                    history_count: 0,
+                    history_index: None,
+                    viewing_history: false,
+                    history_pos: 0,
+                    history_total: 0,
+                    security_view: false,
+                    audit_total: 0,
+                    redacted_audit_count: 0,
+                };
+                let mut org_cb_bmp = RgbaBitmap::new_transparent(16, 16);
+                let _ = crate::agent_secretary::render_chalkboard_into(
+                    &mut org_cb_bmp,
+                    &demo_org_cb_snap,
+                    &mut self.text_renderer,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+                    2.0,
+                    crate::i18n::UiLang::Ko,
+                    false,
+                );
+                let _ = org_cb_bmp.save_png(&proof_dir.join("proof-organizer-approval-chalkboard-ko.png"));
 
                 // SPEC-AGT-06: In-memory Sentinel Policy & Audit Inspector Chalkboard + Zero-Scroll Balloon Hub proofs
                 let demo_sec_cb_snap = crate::agent_secretary::AgentBoardSnapshot {
@@ -16493,26 +16636,26 @@ impl ApplicationHandler<UserEvent> for AppRuntime {
         self.initialized = true;
 
         let cfg = self.config_store.get();
-        let (init_ds, init_binds, sak_init, kero_init) = {
-            let m = self.manifest.lock().expect("manifest mutex poisoned");
+        let (init_ds, init_binds, sak_dims, kero_dims) = {
+            let mut m = self.manifest.lock().expect("manifest mutex poisoned");
             let ds = m.descript.display_scale.clamp(0.5, 4.0);
             let binds = self
                 .config_store
                 .get_active_binds(&cfg.active_shell_id, &m.default_bind_ids());
-            let s = m
-                .compose_surface_rgba(0, &binds)
-                .unwrap_or_else(|| RgbaBitmap::from_solid(560, 960, 120, 150, 220, 220));
-            let k = m
-                .compose_surface_rgba(10, &binds)
-                .unwrap_or_else(|| RgbaBitmap::from_solid(400, 500, 150, 180, 230, 220));
-            (ds, binds, s, k)
+            // Probe PNG headers only (zero full PNG decode / ~4.5MB RGBA alloc) since `set_surface`
+            // immediately loads the authoritative surface once GPU surfaces are ready.
+            let sd = m.surface_size(0).unwrap_or((560, 960));
+            let kd = m.surface_size(10).unwrap_or((400, 500));
+            (ds, binds, sd, kd)
         };
         let init_user_scale = (cfg.character_scale as f64).clamp(0.50, 1.50);
         let init_eff_ds = (init_ds / init_user_scale).clamp(0.25, 8.0);
-        let sak_lw = ((sak_init.width as f64) / init_eff_ds).round().max(40.0) as u32;
-        let sak_lh = ((sak_init.height as f64) / init_eff_ds).round().max(40.0) as u32;
-        let kero_lw = ((kero_init.width as f64) / init_eff_ds).round().max(40.0) as u32;
-        let kero_lh = ((kero_init.height as f64) / init_eff_ds).round().max(40.0) as u32;
+        let sak_lw = ((sak_dims.0 as f64) / init_eff_ds).round().max(40.0) as u32;
+        let sak_lh = ((sak_dims.1 as f64) / init_eff_ds).round().max(40.0) as u32;
+        let kero_lw = ((kero_dims.0 as f64) / init_eff_ds).round().max(40.0) as u32;
+        let kero_lh = ((kero_dims.1 as f64) / init_eff_ds).round().max(40.0) as u32;
+        let sak_init = RgbaBitmap::new_transparent(1, 1);
+        let kero_init = RgbaBitmap::new_transparent(1, 1);
 
         let char_shadow = {
             #[cfg(target_os = "macos")]

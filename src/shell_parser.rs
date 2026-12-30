@@ -2296,13 +2296,14 @@ impl ShellManager {
                 dirs.sort();
                 for sub in dirs {
                     let has_desc = sub.join("descript.txt").is_file();
-                    let has_surface = fs::read_dir(&sub).ok().is_some_and(|rd| {
-                        rd.filter_map(|e| e.ok()).any(|e| {
-                            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-                            n.starts_with("surface") && n.ends_with(".png")
-                        })
-                    });
-                    if has_desc || has_surface {
+                    let has_surface = has_desc
+                        || fs::read_dir(&sub).ok().is_some_and(|rd| {
+                            rd.filter_map(|e| e.ok()).any(|e| {
+                                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                                n.starts_with("surface") && n.ends_with(".png")
+                            })
+                        });
+                    if has_surface {
                         if let Some(name) = sub.file_name().map(|s| s.to_string_lossy().to_string()) {
                             found.insert(name, sub);
                         }
@@ -2340,27 +2341,49 @@ impl ShellManager {
         out
     }
 
-    pub fn load_shell(&self, shell_id: &str) -> Result<ShellManifest, String> {
-        let list = self.list_shells();
-        if list.is_empty() {
-            return Err(format!("No valid Ukagaka shells found in {:?}", self.shell_roots));
+    fn resolve_direct_shell_dir(&self, shell_id: &str) -> Option<(String, PathBuf)> {
+        if shell_id.is_empty()
+            || shell_id.contains('/')
+            || shell_id.contains('\\')
+            || shell_id.contains("..")
+        {
+            return None;
         }
-        let chosen = list
-            .iter()
-            .find(|s| s.id == shell_id)
-            .or_else(|| {
-                if shell_id == "akari_default" {
-                    list.iter().find(|s| s.id == "neo_default")
-                } else {
-                    None
-                }
-            })
-            .or_else(|| list.iter().find(|s| s.id == "neo_default"))
-            .or_else(|| list.iter().find(|s| s.id == "akari_default"))
-            .or_else(|| list.iter().find(|s| s.id == "master"))
-            .unwrap_or(&list[0]);
+        // Check roots in priority order (first root wins, matching `list_shells` reverse insertion).
+        for root in &self.shell_roots {
+            let cand = root.join(shell_id);
+            if cand.is_dir() && cand.join("descript.txt").is_file() {
+                return Some((shell_id.to_string(), cand));
+            }
+        }
+        None
+    }
 
-        let sdir = chosen.path.clone();
+    pub fn load_shell(&self, shell_id: &str) -> Result<ShellManifest, String> {
+        let (chosen_id, sdir) = if let Some(direct) = self.resolve_direct_shell_dir(shell_id) {
+            direct
+        } else {
+            let list = self.list_shells();
+            if list.is_empty() {
+                return Err(format!("No valid Ukagaka shells found in {:?}", self.shell_roots));
+            }
+            let chosen = list
+                .iter()
+                .find(|s| s.id == shell_id)
+                .or_else(|| {
+                    if shell_id == "akari_default" {
+                        list.iter().find(|s| s.id == "neo_default")
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| list.iter().find(|s| s.id == "neo_default"))
+                .or_else(|| list.iter().find(|s| s.id == "akari_default"))
+                .or_else(|| list.iter().find(|s| s.id == "master"))
+                .unwrap_or(&list[0]);
+            (chosen.id.clone(), chosen.path.clone())
+        };
+
         let desc = fs::read(sdir.join("descript.txt"))
             .map(|b| parse_descript_txt(&decode_ukagaka_bytes(&b)))
             .unwrap_or_default();
@@ -2378,70 +2401,75 @@ impl ShellManager {
             kero_aliases.extend(extra_k);
         }
 
-        static LEGACY_TXT_RE: OnceLock<Regex> = OnceLock::new();
-        static PNA_RE: OnceLock<Regex> = OnceLock::new();
-        static PNG_RE: OnceLock<Regex> = OnceLock::new();
-        let legacy_re = LEGACY_TXT_RE.get_or_init(|| Regex::new(r"(?i)^surface(\d+)[sa]\.txt$").unwrap());
-        let pna_re = PNA_RE.get_or_init(|| Regex::new(r"(?i)^surface(\d+)\.pna$").unwrap());
-        let png_re = PNG_RE.get_or_init(|| Regex::new(r"(?i)^surface(\d+)\.png$").unwrap());
-
-        let mut dir_files: Vec<PathBuf> = fs::read_dir(&sdir)
-            .map(|rd| rd.filter_map(|e| e.ok().map(|x| x.path())).collect())
-            .unwrap_or_default();
-        dir_files.sort();
-
-        for p in &dir_files {
-            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                if let Some(c) = legacy_re.captures(fname) {
-                    if let Ok(sid) = c[1].parse::<i32>() {
-                        if let Ok(b) = fs::read(p) {
-                            let sdef = surfaces.entry(sid).or_insert_with(|| SurfaceDef::new(sid));
-                            for raw in decode_ukagaka_bytes(&b).lines() {
-                                let trimmed = raw.trim();
-                                if !trimmed.is_empty() && !trimmed.starts_with("//") {
-                                    apply_surface_line(sdef, trimmed);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        // Single-pass zero-Regex directory classification (replaces 4 passes + 3 regex captures per file).
+        let mut legacy_txts: Vec<(i32, PathBuf)> = Vec::new();
         let mut pna_map: HashMap<i32, PathBuf> = HashMap::new();
-        for p in &dir_files {
-            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                if let Some(c) = pna_re.captures(fname) {
-                    if let Ok(sid) = c[1].parse::<i32>() {
-                        pna_map.insert(sid, p.clone());
+        let mut png_entries: Vec<(i32, PathBuf)> = Vec::new();
+        let mut has_pna_files = false;
+
+        if let Ok(rd) = fs::read_dir(&sdir) {
+            for ent in rd.filter_map(|e| e.ok()) {
+                let fname_os = ent.file_name();
+                let Some(fname) = fname_os.to_str() else {
+                    continue;
+                };
+                let b = fname.as_bytes();
+                let len = b.len();
+                if len >= 4 && b[len - 4..].eq_ignore_ascii_case(b".pna") {
+                    has_pna_files = true;
+                    if len > 11 && b[..7].eq_ignore_ascii_case(b"surface") {
+                        if let Ok(sid) = fname[7..len - 4].parse::<i32>() {
+                            pna_map.insert(sid, ent.path());
+                        }
+                    }
+                    continue;
+                }
+                if len > 11
+                    && b[..7].eq_ignore_ascii_case(b"surface")
+                    && b[len - 4..].eq_ignore_ascii_case(b".png")
+                {
+                    if let Ok(sid) = fname[7..len - 4].parse::<i32>() {
+                        png_entries.push((sid, ent.path()));
+                    }
+                    continue;
+                }
+                if len > 12
+                    && b[..7].eq_ignore_ascii_case(b"surface")
+                    && b[len - 4..].eq_ignore_ascii_case(b".txt")
+                    && matches!(b[len - 5], b's' | b'S' | b'a' | b'A')
+                {
+                    if let Ok(sid) = fname[7..len - 5].parse::<i32>() {
+                        legacy_txts.push((sid, ent.path()));
                     }
                 }
             }
         }
 
-        for p in &dir_files {
-            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                if let Some(c) = png_re.captures(fname) {
-                    if let Ok(sid) = c[1].parse::<i32>() {
-                        let sdef = surfaces.entry(sid).or_insert_with(|| SurfaceDef::new(sid));
-                        sdef.image_path = Some(p.clone());
-                        if let Some(pna) = pna_map.get(&sid) {
-                            sdef.pna_path = Some(pna.clone());
+        if !legacy_txts.is_empty() {
+            legacy_txts.sort_by(|a, b| a.1.cmp(&b.1));
+            for (sid, p) in legacy_txts {
+                if let Ok(b) = fs::read(&p) {
+                    let sdef = surfaces.entry(sid).or_insert_with(|| SurfaceDef::new(sid));
+                    for raw in decode_ukagaka_bytes(&b).lines() {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                            apply_surface_line(sdef, trimmed);
                         }
                     }
                 }
             }
         }
 
-        let has_pna_files = !pna_map.is_empty()
-            || dir_files.iter().any(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("pna"))
-            });
+        for (sid, p) in png_entries {
+            let sdef = surfaces.entry(sid).or_insert_with(|| SurfaceDef::new(sid));
+            sdef.image_path = Some(p);
+            if let Some(pna) = pna_map.get(&sid) {
+                sdef.pna_path = Some(pna.clone());
+            }
+        }
 
         Ok(ShellManifest {
-            shell_id: chosen.id.clone(),
+            shell_id: chosen_id,
             dir_path: sdir,
             descript: desc,
             surfaces,
@@ -2597,22 +2625,43 @@ impl BalloonManager {
         out
     }
 
-    pub fn load_balloon(&self, balloon_id: &str) -> Result<BalloonSkin, String> {
-        let list = self.list_balloons();
-        if list.is_empty() {
-            return Err(format!("No valid balloons found in {:?}", self.balloon_roots));
+    fn resolve_direct_balloon_dir(&self, balloon_id: &str) -> Option<(String, PathBuf)> {
+        if balloon_id.is_empty()
+            || balloon_id.contains('/')
+            || balloon_id.contains('\\')
+            || balloon_id.contains("..")
+        {
+            return None;
         }
-        let chosen = list
-            .iter()
-            .find(|b| b.id == balloon_id)
-            .or_else(|| list.iter().find(|b| b.id == "clean_default"))
-            .or_else(|| list.iter().find(|b| b.id == "twin tail"))
-            .unwrap_or(&list[0]);
+        for root in &self.balloon_roots {
+            let cand = root.join(balloon_id);
+            if cand.is_dir() && cand.join("descript.txt").is_file() {
+                return Some((balloon_id.to_string(), cand));
+            }
+        }
+        None
+    }
 
-        let bdir = chosen.path.clone();
+    pub fn load_balloon(&self, balloon_id: &str) -> Result<BalloonSkin, String> {
+        let (chosen_id, bdir) = if let Some(direct) = self.resolve_direct_balloon_dir(balloon_id) {
+            direct
+        } else {
+            let list = self.list_balloons();
+            if list.is_empty() {
+                return Err(format!("No valid balloons found in {:?}", self.balloon_roots));
+            }
+            let chosen = list
+                .iter()
+                .find(|b| b.id == balloon_id)
+                .or_else(|| list.iter().find(|b| b.id == "clean_default"))
+                .or_else(|| list.iter().find(|b| b.id == "twin tail"))
+                .unwrap_or(&list[0]);
+            (chosen.id.clone(), chosen.path.clone())
+        };
+
         let mut skin = BalloonSkin {
-            balloon_id: chosen.id.clone(),
-            name: chosen.id.clone(),
+            balloon_id: chosen_id.clone(),
+            name: chosen_id,
             dir_path: bdir.clone(),
             font_height: 12,
             font_rgb: (212, 213, 216),
