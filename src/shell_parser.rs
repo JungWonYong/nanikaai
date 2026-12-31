@@ -950,8 +950,13 @@ pub fn decode_ukagaka_bytes(buf: &[u8]) -> String {
 }
 
 fn open_image_guessed(path: &Path) -> Option<image::DynamicImage> {
-    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    reader.decode().ok()
+    let file = fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    image::ImageReader::new(reader)
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()
 }
 
 pub fn find_companion_pna(png_path: &Path, explicit_pna: Option<&Path>) -> Option<PathBuf> {

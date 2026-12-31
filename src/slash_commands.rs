@@ -408,6 +408,29 @@ pub const SLASH_COMMANDS: &[SlashCommandDef] = &[
         desc_en: "Pin local project folders as active AI/RAG/Organizer context anchors",
         icon: "📌",
     },
+    SlashCommandDef {
+        name: "inbox",
+        aliases: &[
+            "notifications",
+            "notif",
+            "alerts",
+            "digest",
+            "인박스",
+            "알림",
+            "다이제스트",
+            "インボックス",
+            "通知",
+            "ダイジェスト",
+        ],
+        takes_args: true,
+        usage_ja: "/inbox [hub|board|unread|pending|done|error|digest|read <id|all>|pin <id>|clear]",
+        usage_ko: "/inbox [hub|board|unread|pending|done|error|digest|read <id|all>|pin <id>|clear]",
+        usage_en: "/inbox [hub|board|unread|pending|done|error|digest|read <id|all>|pin <id>|clear]",
+        desc_ja: "バックグラウンド委任通知インボックス＆未確認ダイジェスト管理",
+        desc_ko: "백그라운드 위임 알림 통합 인박스 & 미확인 완료 다이제스트 관리",
+        desc_en: "Inspect background delegation alerts, unread digest & Chalkboard inbox",
+        icon: "📥",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

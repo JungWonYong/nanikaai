@@ -436,8 +436,9 @@ pub fn validate_safe_rel_asset_path(sidecar_dir: &Path, rel: &str) -> Result<Pat
 }
 
 fn load_rgba_file(path: &Path) -> Result<RgbaBitmap, String> {
-    let img = image::ImageReader::open(path)
-        .map_err(|e| format!("Failed opening {:?}: {e}", path))?
+    let file = fs::File::open(path).map_err(|e| format!("Failed opening {:?}: {e}", path))?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let img = image::ImageReader::new(reader)
         .with_guessed_format()
         .map_err(|e| format!("Image format guess failed {:?}: {e}", path))?
         .decode()
@@ -508,11 +509,28 @@ fn crop_rgba_roi(bmp: &RgbaBitmap, rect: [u32; 4]) -> RgbaBitmap {
 }
 
 pub fn load_sidecar_manifest_from_dir(sidecar_dir: &Path) -> Result<SidecarLive2dManifest, String> {
+    static MANIFEST_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(PathBuf, Option<std::time::SystemTime>, SidecarLive2dManifest)>>,
+    > = std::sync::OnceLock::new();
     let manifest_path = validate_safe_rel_asset_path(sidecar_dir, "live2d.json")?;
+    let mtime = fs::metadata(&manifest_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let cache = MANIFEST_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_path, cached_mtime, ref cached_manifest)) = *guard {
+            if *cached_path == manifest_path && cached_mtime == mtime {
+                return Ok(cached_manifest.clone());
+            }
+        }
+    }
     let raw = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("Cannot read live2d.json: {e}"))?;
     let manifest: SidecarLive2dManifest =
         serde_json::from_str(&raw).map_err(|e| format!("Invalid live2d.json schema: {e}"))?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((manifest_path, mtime, manifest.clone()));
+    }
     Ok(manifest)
 }
 

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use arboard::Clipboard;
 use chrono::{Datelike, Local, Timelike, Utc};
 use cosmic_text::{
-    Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
+    Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache,
+    SwashContent, Wrap,
 };
 use mouse_position::mouse_position::Mouse;
 use rand::seq::SliceRandom;
@@ -884,7 +885,7 @@ impl GpuContext {
 
 struct GpuPartLayer {
     texture: Option<wgpu::Texture>,
-    uniform_buffer: wgpu::Buffer,
+    uniform_buffer: Option<wgpu::Buffer>,
     bind_group: Option<wgpu::BindGroup>,
     tex_size: (u32, u32),
     last_uniform_bytes: [u8; 64],
@@ -907,7 +908,7 @@ struct WindowSurface {
     texture: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
     params_buffer: wgpu::Buffer,
-    present_params_buffer: wgpu::Buffer,
+    present_params_buffer: Option<wgpu::Buffer>,
     opacity: f32,
     last_params: ShaderParams,
     part_layers: Vec<GpuPartLayer>,
@@ -933,19 +934,14 @@ impl WindowSurface {
     ) -> Self {
         let size = window.inner_size();
         let config = gpu.make_surface_config(size.width, size.height);
-        // Defer `surface.configure` until first `render()` so initially hidden utility windows
-        // allocate zero Metal/GPU swapchain drawables while preserving OS `inner_size()`.
+        // Defer `surface.configure` and `present_params_buffer` until first use so utility
+        // windows allocate zero swapchain drawables or unused multipart Metal buffers.
         let mut init_params = ShaderParams::idle(gpu.premul);
         init_params.pad1 = gpu.surface_is_srgb;
         init_params.pad2 = 1.0;
         let params_buffer = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("window-shader-params"),
             contents: &as_bytes_shader_params(&init_params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let present_params_buffer = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("window-present-params"),
-            contents: &Self::encode_present_params(gpu, 1.0),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Self {
@@ -956,7 +952,7 @@ impl WindowSurface {
             texture: None,
             bind_group: None,
             params_buffer,
-            present_params_buffer,
+            present_params_buffer: None,
             opacity: 1.0,
             last_params: init_params,
             part_layers: Vec::new(),
@@ -991,8 +987,10 @@ impl WindowSurface {
         self.last_params.pad2 = op;
         gpu.queue
             .write_buffer(&self.params_buffer, 0, &as_bytes_shader_params(&self.last_params));
-        gpu.queue
-            .write_buffer(&self.present_params_buffer, 0, &Self::encode_present_params(gpu, op));
+        if let Some(ref pbuf) = self.present_params_buffer {
+            gpu.queue
+                .write_buffer(pbuf, 0, &Self::encode_present_params(gpu, op));
+        }
         self.window.request_redraw();
         true
     }
@@ -1027,20 +1025,14 @@ impl WindowSurface {
             self.part_layers.clear();
             for part in &mut rig.parts {
                 let part_visible = part.uniform.meta[0] >= 0.5;
-                // Defer GPU texture & bind-group allocation until a part is actually visible,
-                // avoiding throwaway 1x1 textures and never allocating VRAM for hidden parts.
-                let init_uniform_bytes = part.uniform.to_bytes();
-                let uniform_buffer = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("part-uniform-buf"),
-                    contents: &init_uniform_bytes,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                });
+                // Defer GPU texture, uniform buffer & bind-group allocation until a part is
+                // actually visible, avoiding VRAM/Metal buffer allocation for hidden layers.
                 self.part_layers.push(GpuPartLayer {
                     texture: None,
-                    uniform_buffer,
+                    uniform_buffer: None,
                     bind_group: None,
                     tex_size: (0, 0),
-                    last_uniform_bytes: init_uniform_bytes,
+                    last_uniform_bytes: part.uniform.to_bytes(),
                     visible: part_visible,
                 });
                 part.dirty_gpu = true;
@@ -1062,6 +1054,17 @@ impl WindowSurface {
                 // Losslessly crop 1:1 static part textures to exact non-zero alpha ROI (+1px border).
                 part.crop_static_to_opaque_roi(rig.canvas_size[0], rig.canvas_size[1]);
                 part.sync_crop_uniform();
+                let init_uniform_bytes = part.uniform.to_bytes();
+                if gpu_layer.uniform_buffer.is_none() {
+                    gpu_layer.uniform_buffer = Some(gpu.device.create_buffer_init(
+                        &wgpu::util::BufferInitDescriptor {
+                            label: Some("part-uniform-buf"),
+                            contents: &init_uniform_bytes,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        },
+                    ));
+                    gpu_layer.last_uniform_bytes = init_uniform_bytes;
+                }
                 let bw = part.current_bitmap.width.max(1);
                 let bh = part.current_bitmap.height.max(1);
                 if gpu_layer.texture.is_none() || gpu_layer.tex_size != (bw, bh) {
@@ -1080,22 +1083,24 @@ impl WindowSurface {
                         view_formats: &[],
                     });
                     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                    gpu_layer.bind_group = Some(gpu.device.create_bind_group(
-                        &wgpu::BindGroupDescriptor {
-                            label: Some("part-layer-bg"),
-                            layout: &gpu.part_bind_group_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(&view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: gpu_layer.uniform_buffer.as_entire_binding(),
-                                },
-                            ],
-                        },
-                    ));
+                    if let Some(ref ubuf) = gpu_layer.uniform_buffer {
+                        gpu_layer.bind_group = Some(gpu.device.create_bind_group(
+                            &wgpu::BindGroupDescriptor {
+                                label: Some("part-layer-bg"),
+                                layout: &gpu.part_bind_group_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(&view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: ubuf.as_entire_binding(),
+                                    },
+                                ],
+                            },
+                        ));
+                    }
                     gpu_layer.texture = Some(tex);
                     gpu_layer.tex_size = (bw, bh);
                 }
@@ -1123,11 +1128,12 @@ impl WindowSurface {
                 part.dirty_gpu = false;
                 part.release_static_cpu_bitmap();
             }
-            let next_uniform_bytes = part.uniform.to_bytes();
-            if next_uniform_bytes != gpu_layer.last_uniform_bytes {
-                gpu.queue
-                    .write_buffer(&gpu_layer.uniform_buffer, 0, &next_uniform_bytes);
-                gpu_layer.last_uniform_bytes = next_uniform_bytes;
+            if let Some(ref ubuf) = gpu_layer.uniform_buffer {
+                let next_uniform_bytes = part.uniform.to_bytes();
+                if next_uniform_bytes != gpu_layer.last_uniform_bytes {
+                    gpu.queue.write_buffer(ubuf, 0, &next_uniform_bytes);
+                    gpu_layer.last_uniform_bytes = next_uniform_bytes;
+                }
             }
         }
     }
@@ -1166,6 +1172,13 @@ impl WindowSurface {
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let pbuf = self.present_params_buffer.get_or_insert_with(|| {
+            gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("window-present-params"),
+                contents: &Self::encode_present_params(gpu, self.opacity),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
+        });
         let present_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present-offscreen-bg"),
             layout: &gpu.present_bind_group_layout,
@@ -1176,7 +1189,7 @@ impl WindowSurface {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.present_params_buffer.as_entire_binding(),
+                    resource: pbuf.as_entire_binding(),
                 },
             ],
         });
@@ -1533,24 +1546,23 @@ impl TextRenderer {
                 }
                 let gy_base = y + line_y + physical_glyph.y;
                 let glyph_color = glyph.color_opt.unwrap_or(color);
-                self.swash_cache.with_pixels(
-                    &mut self.font_system,
-                    physical_glyph.cache_key,
-                    glyph_color,
-                    |ox, oy, col| {
-                        let (r, g, b, a) = col.as_rgba_tuple();
-                        if a == 0 {
-                            return;
-                        }
-                        let px = gx_base + ox;
-                        let py = gy_base + oy;
-                        if px < eff_x0 || px >= eff_x1 || py < 0 || py >= bmp_h {
-                            return;
-                        }
-                        let didx = (py as usize) * stride + (px as usize) * 4;
-                        bmp.blend_at_offset(didx, r, g, b, a);
-                    },
-                );
+                if let Some(img) = self
+                    .swash_cache
+                    .get_image(&mut self.font_system, physical_glyph.cache_key)
+                {
+                    blit_swash_image(
+                        bmp,
+                        stride,
+                        img,
+                        gx_base,
+                        gy_base,
+                        eff_x0,
+                        eff_x1,
+                        0,
+                        bmp_h,
+                        glyph_color,
+                    );
+                }
             }
         }
     }
@@ -1568,6 +1580,9 @@ impl TextRenderer {
         rgb: (u8, u8, u8),
         scroll_px: f32,
     ) -> f32 {
+        if text.is_empty() {
+            return line_h;
+        }
         self.scratch_buf
             .set_metrics(&mut self.font_system, Metrics::new(font_px, line_h));
         self.scratch_buf
@@ -1613,30 +1628,100 @@ impl TextRenderer {
                 }
                 let gy_base = off_y + line_y + physical_glyph.y;
                 let glyph_color = glyph.color_opt.unwrap_or(color);
-                self.swash_cache.with_pixels(
-                    &mut self.font_system,
-                    physical_glyph.cache_key,
-                    glyph_color,
-                    |ox, oy, col| {
-                        let (r, g, b, a) = col.as_rgba_tuple();
-                        if a == 0 {
-                            return;
-                        }
-                        let py = gy_base + oy;
-                        if py < clip_top || py >= clip_bot {
-                            return;
-                        }
-                        let px = gx_base + ox;
-                        if px < 0 || px >= bmp_w {
-                            return;
-                        }
-                        let didx = (py as usize) * stride + (px as usize) * 4;
-                        bmp.blend_at_offset(didx, r, g, b, a);
-                    },
-                );
+                if let Some(img) = self
+                    .swash_cache
+                    .get_image(&mut self.font_system, physical_glyph.cache_key)
+                {
+                    blit_swash_image(
+                        bmp,
+                        stride,
+                        img,
+                        gx_base,
+                        gy_base,
+                        0,
+                        bmp_w,
+                        clip_top,
+                        clip_bot,
+                        glyph_color,
+                    );
+                }
             }
         }
         (total_lines.max(1) as f32) * line_h
+    }
+}
+
+/// Pre-clipped row-slice glyph blitter replacing per-pixel closure callbacks from `SwashCache::with_pixels`.
+/// Preserves exact coordinate placement (`left`, `-top`) while eliminating millions of per-pixel bounds checks.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn blit_swash_image(
+    bmp: &mut RgbaBitmap,
+    dst_stride: usize,
+    img: &cosmic_text::SwashImage,
+    gx_base: i32,
+    gy_base: i32,
+    clip_x0: i32,
+    clip_x1: i32,
+    clip_y0: i32,
+    clip_y1: i32,
+    color: TextColor,
+) {
+    let gw = img.placement.width as i32;
+    let gh = img.placement.height as i32;
+    if gw <= 0 || gh <= 0 {
+        return;
+    }
+    let dst_x0 = gx_base + img.placement.left;
+    let dst_y0 = gy_base - img.placement.top;
+    let sx0 = (clip_x0 - dst_x0).max(0);
+    let sy0 = (clip_y0 - dst_y0).max(0);
+    let sx1 = (clip_x1 - dst_x0).min(gw);
+    let sy1 = (clip_y1 - dst_y0).min(gh);
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return;
+    }
+    let gw_u = gw as usize;
+    let sx0_u = sx0 as usize;
+    let sx1_u = sx1 as usize;
+    match img.content {
+        SwashContent::Mask => {
+            let (r, g, b, _) = color.as_rgba_tuple();
+            for sy in sy0..sy1 {
+                let src_start = (sy as usize) * gw_u + sx0_u;
+                let src_end = (sy as usize) * gw_u + sx1_u;
+                if src_end > img.data.len() {
+                    break;
+                }
+                let dy = (dst_y0 + sy) as usize;
+                let mut didx = dy * dst_stride + ((dst_x0 + sx0) as usize) * 4;
+                for &alpha in &img.data[src_start..src_end] {
+                    if alpha != 0 {
+                        bmp.blend_at_offset(didx, r, g, b, alpha);
+                    }
+                    didx += 4;
+                }
+            }
+        }
+        SwashContent::Color => {
+            for sy in sy0..sy1 {
+                let src_start = ((sy as usize) * gw_u + sx0_u) * 4;
+                let src_end = ((sy as usize) * gw_u + sx1_u) * 4;
+                if src_end > img.data.len() {
+                    break;
+                }
+                let dy = (dst_y0 + sy) as usize;
+                let mut didx = dy * dst_stride + ((dst_x0 + sx0) as usize) * 4;
+                for px in img.data[src_start..src_end].chunks_exact(4) {
+                    let alpha = px[3];
+                    if alpha != 0 {
+                        bmp.blend_at_offset(didx, px[0], px[1], px[2], alpha);
+                    }
+                    didx += 4;
+                }
+            }
+        }
+        SwashContent::SubpixelMask => {}
     }
 }
 
@@ -3365,6 +3450,7 @@ enum MenuCommand {
     ShowPromptHub,
     ShowMemoryVault,
     ShowWorkspaceHub,
+    ShowDelegationInbox,
     ShowRoutinesHub,
     ShowOrganizerHub,
     ShowMcpHub,
@@ -5514,6 +5600,50 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_inbox(&self, filter: Option<&str>) -> Value {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let store = crate::agent_inbox::load_inbox_store(&self.config_store.config_dir);
+        let flt = filter
+            .map(crate::agent_inbox::InboxFilter::from_str_lossy)
+            .unwrap_or_default();
+        crate::agent_inbox::inbox_status_json(&store, flt, lang)
+    }
+
+    fn on_inbox_action(
+        &self,
+        req: crate::sstp_server::InboxActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let act = req.action.trim().to_ascii_lowercase();
+        let (val, script_opt) = crate::sstp_server::execute_inbox_action_with_dir(
+            &self.config_store.config_dir,
+            lang,
+            req,
+            true,
+        )?;
+        if speak || act == "hub" {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        if act == "open_chalkboard" || act == "board" {
+            let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                open: true,
+                close: false,
+                toggle_board: false,
+                toggle_engineer: None,
+            });
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -7103,6 +7233,47 @@ impl AppRuntime {
         let _ = crate::agent_secretary::set_security_view(true);
         self.open_chalkboard_window();
         self.redraw_chalkboard_window();
+    }
+
+    fn open_chalkboard_inbox_view(&mut self) {
+        let _ = crate::agent_secretary::set_inbox_view(true);
+        self.open_chalkboard_window();
+        self.redraw_chalkboard_window();
+    }
+
+    fn show_delegation_inbox_in_balloon(&mut self, filter: crate::agent_inbox::InboxFilter) {
+        let lang = self.effective_ui_lang();
+        let store = crate::agent_inbox::load_inbox_store(&self.config_store.config_dir);
+        let script = crate::agent_inbox::build_inbox_hub_script(&store, filter, lang);
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn copy_inbox_digest_markdown_gui(&mut self) {
+        let lang = self.effective_ui_lang();
+        let store = crate::agent_inbox::load_inbox_store(&self.config_store.config_dir);
+        let digest = crate::agent_inbox::build_inbox_digest(&store, lang);
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(digest.markdown);
+        }
+        let msg = match lang {
+            crate::i18n::UiLang::Ko => format!(
+                "\\_q\\0\\s[5]📋 위임 알림 다이제스트 Markdown 복사 완료! (미확인 {}건 · 시크릿 보호)\\q[📥 칠판 인박스,__inbox_open_board__]\\_q\\e",
+                digest.unread_count
+            ),
+            crate::i18n::UiLang::Ja => format!(
+                "\\_q\\0\\s[5]📋 委任通知ダイジェストの Markdown をコピーしたよ！（未確認 {}件・機密保護）\\q[📥 黒板インボックス,__inbox_open_board__]\\_q\\e",
+                digest.unread_count
+            ),
+            crate::i18n::UiLang::En => format!(
+                "\\_q\\0\\s[5]📋 Copied Delegation Digest Markdown! ({} unread · secret-redacted)\\q[📥 Chalkboard Inbox,__inbox_open_board__]\\_q\\e",
+                digest.unread_count
+            ),
+        };
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
     }
 
     fn apply_hw_advisor_preset_gui(&mut self) {
@@ -8994,6 +9165,92 @@ impl AppRuntime {
                     }
                 }
             }
+            "inbox" => {
+                let trimmed = parsed.args.trim();
+                let mut parts = trimmed.split_whitespace();
+                let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+                let rest = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, r)| r.trim())
+                    .unwrap_or("");
+                match sub.as_str() {
+                    "board" | "chalkboard" | "칠판" | "黒板" => {
+                        self.open_chalkboard_inbox_view();
+                    }
+                    "digest" | "summary" | "다이제스트" | "요약" | "ダイジェスト" => {
+                        let store =
+                            crate::agent_inbox::load_inbox_store(&self.config_store.config_dir);
+                        let script =
+                            crate::agent_inbox::build_inbox_digest_balloon_script(&store, lang);
+                        let _ = self.proxy.send_event(UserEvent::PlayActionsNoBacklog(
+                            parse_dialogue(&script),
+                        ));
+                    }
+                    "unread" | "미확인" | "未確認" => {
+                        self.show_delegation_inbox_in_balloon(crate::agent_inbox::InboxFilter::Unread);
+                    }
+                    "pending" | "승인대기" | "承認待ち" => {
+                        self.show_delegation_inbox_in_balloon(
+                            crate::agent_inbox::InboxFilter::Pending,
+                        );
+                    }
+                    "done" | "완료" | "完了" => {
+                        self.show_delegation_inbox_in_balloon(crate::agent_inbox::InboxFilter::Done);
+                    }
+                    "error" | "오류" | "エラー" => {
+                        self.show_delegation_inbox_in_balloon(crate::agent_inbox::InboxFilter::Error);
+                    }
+                    "pinned" | "핀" => {
+                        self.show_delegation_inbox_in_balloon(
+                            crate::agent_inbox::InboxFilter::Pinned,
+                        );
+                    }
+                    "read" | "읽음" | "既読" => {
+                        if rest.eq_ignore_ascii_case("all") || rest == "전체" || rest == "全て" {
+                            let _ = crate::agent_inbox::mark_all_inbox_read(
+                                &self.config_store.config_dir,
+                                !self.smoke_mode,
+                            );
+                        } else if let Ok(id) = rest.parse::<u64>() {
+                            let _ = crate::agent_inbox::mark_inbox_read(
+                                &self.config_store.config_dir,
+                                id,
+                                true,
+                                !self.smoke_mode,
+                            );
+                        }
+                        self.redraw_chalkboard_window();
+                        self.show_delegation_inbox_in_balloon(crate::agent_inbox::InboxFilter::All);
+                    }
+                    "pin" | "핀고정" | "ピン" => {
+                        if let Ok(id) = rest.parse::<u64>() {
+                            let _ = crate::agent_inbox::toggle_inbox_pin(
+                                &self.config_store.config_dir,
+                                id,
+                                !self.smoke_mode,
+                            );
+                        }
+                        self.redraw_chalkboard_window();
+                        self.show_delegation_inbox_in_balloon(crate::agent_inbox::InboxFilter::All);
+                    }
+                    "clear" | "정리" | "消去" => {
+                        let clear_all = rest.eq_ignore_ascii_case("all");
+                        let _ = crate::agent_inbox::clear_inbox_items(
+                            &self.config_store.config_dir,
+                            clear_all,
+                            !self.smoke_mode,
+                        );
+                        self.redraw_chalkboard_window();
+                        self.show_delegation_inbox_in_balloon(crate::agent_inbox::InboxFilter::All);
+                    }
+                    "copy" | "export" | "md" => {
+                        self.copy_inbox_digest_markdown_gui();
+                    }
+                    _ => {
+                        self.show_delegation_inbox_in_balloon(crate::agent_inbox::InboxFilter::All);
+                    }
+                }
+            }
             _ => self.show_slash_palette_in_balloon(),
         }
         true
@@ -10097,6 +10354,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowWorkspaceHub,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_delegation_inbox.to_string(),
+                cmd: MenuCommand::ShowDelegationInbox,
+            });
+            rows.push(MenuRow {
                 label: ui_s.menu_routines.to_string(),
                 cmd: MenuCommand::ShowRoutinesHub,
             });
@@ -10619,6 +10880,11 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_workspace_hub.trim(),
             MenuCommand::ShowWorkspaceHub,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_delegation_inbox.trim(),
+            MenuCommand::ShowDelegationInbox,
         );
         add_item(
             &view_sub,
@@ -11650,6 +11916,9 @@ impl AppRuntime {
             MenuCommand::ShowWorkspaceHub => {
                 self.show_workspace_hub_in_balloon(0);
             }
+            MenuCommand::ShowDelegationInbox => {
+                self.show_delegation_inbox_in_balloon(crate::agent_inbox::InboxFilter::All);
+            }
             MenuCommand::ShowRoutinesHub => {
                 self.show_routines_hub_in_balloon();
             }
@@ -12406,6 +12675,11 @@ impl AppRuntime {
                         crate::agent_secretary::ChalkboardClickAction::Close
                             | crate::agent_secretary::ChalkboardClickAction::CopyMarkdown
                             | crate::agent_secretary::ChalkboardClickAction::ToggleSecurityView
+                            | crate::agent_secretary::ChalkboardClickAction::ToggleInboxView
+                            | crate::agent_secretary::ChalkboardClickAction::InboxToggleUnreadFilter
+                            | crate::agent_secretary::ChalkboardClickAction::InboxMarkAllRead
+                            | crate::agent_secretary::ChalkboardClickAction::InboxMarkRead(_)
+                            | crate::agent_secretary::ChalkboardClickAction::InboxTogglePin(_)
                             | crate::agent_secretary::ChalkboardClickAction::ClearAllPolicies
                             | crate::agent_secretary::ChalkboardClickAction::RevokePolicy(_)
                             | crate::agent_secretary::ChalkboardClickAction::HistoryPrev
@@ -13092,6 +13366,45 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.show_workspace_hub_in_balloon(0);
+                        } else if cid == "__inbox_open_board__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.open_chalkboard_inbox_view();
+                        } else if cid == "__inbox_filter_unread__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_delegation_inbox_in_balloon(
+                                crate::agent_inbox::InboxFilter::Unread,
+                            );
+                        } else if cid == "__inbox_filter_pending__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_delegation_inbox_in_balloon(
+                                crate::agent_inbox::InboxFilter::Pending,
+                            );
+                        } else if cid == "__inbox_filter_all__" || cid == "__slash_cmd_inbox__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_delegation_inbox_in_balloon(
+                                crate::agent_inbox::InboxFilter::All,
+                            );
+                        } else if cid == "__inbox_mark_all_read__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            if !self.smoke_mode {
+                                let _ = crate::agent_inbox::mark_all_inbox_read(
+                                    &self.config_store.config_dir,
+                                    true,
+                                );
+                            }
+                            self.redraw_chalkboard_window();
+                            self.show_delegation_inbox_in_balloon(
+                                crate::agent_inbox::InboxFilter::All,
+                            );
+                        } else if cid == "__inbox_copy_digest__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.copy_inbox_digest_markdown_gui();
                         } else if cid == "__workspace_list__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -13833,7 +14146,12 @@ impl AppRuntime {
                                 }
                                 crate::agent_secretary::ChalkboardClickAction::CopyMarkdown => {
                                     let snap = crate::agent_secretary::current_agent_snapshot();
-                                    let md = if snap.security_view {
+                                    let md = if snap.inbox_view {
+                                        let store = crate::agent_inbox::current_global_inbox_snapshot();
+                                        crate::agent_inbox::export_inbox_digest_markdown(
+                                            &store, ui_lang,
+                                        )
+                                    } else if snap.security_view {
                                         crate::agent_secretary::export_security_audit_markdown_from_snapshot(
                                             &snap, ui_lang,
                                         )
@@ -13852,6 +14170,30 @@ impl AppRuntime {
                                 crate::agent_secretary::ChalkboardClickAction::ToggleSecurityView => {
                                     let _ = crate::agent_secretary::toggle_security_view();
                                     need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::ToggleInboxView => {
+                                    let _ = crate::agent_secretary::toggle_inbox_view();
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::InboxToggleUnreadFilter => {
+                                    let _ = crate::agent_secretary::toggle_inbox_unread_only();
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::InboxMarkAllRead => {
+                                    let _ = crate::agent_inbox::mark_all_global_inbox_read();
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::InboxMarkRead(idx) => {
+                                    if let Some((id, _)) = cw.last_hit_map.inbox_mark_read.get(idx) {
+                                        let _ = crate::agent_inbox::mark_global_inbox_read(*id);
+                                        need_redraw = true;
+                                    }
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::InboxTogglePin(idx) => {
+                                    if let Some((id, _)) = cw.last_hit_map.inbox_toggle_pin.get(idx) {
+                                        let _ = crate::agent_inbox::toggle_global_inbox_pin(*id);
+                                        need_redraw = true;
+                                    }
                                 }
                                 crate::agent_secretary::ChalkboardClickAction::ClearAllPolicies => {
                                     let _ = crate::agent_secretary::clear_always_allowed_policy(None);
@@ -14762,6 +15104,13 @@ impl AppRuntime {
                     let (_, tools_ws_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
                     let _ = tools_ws_bmp
                         .save_png(&proof_dir.join("proof-menu-tools-workspace-ko.png"));
+                    m.hovered_idx = m
+                        .rows
+                        .iter()
+                        .position(|r| matches!(r.cmd, MenuCommand::ShowDelegationInbox));
+                    let (_, tools_inbox_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
+                    let _ = tools_inbox_bmp
+                        .save_png(&proof_dir.join("proof-menu-tools-inbox-ko.png"));
                 }
                 self.expanded_menu_section = prev_sec;
 
@@ -15070,6 +15419,11 @@ impl AppRuntime {
                     security_view: false,
                     audit_total: 0,
                     redacted_audit_count: 0,
+                    inbox_view: false,
+                    inbox_unread_only: false,
+                    inbox_unread_count: 0,
+                    inbox_pending_count: 0,
+                    inbox_items: Vec::new(),
                 };
                 let mut mcp_cb_bmp = RgbaBitmap::new_transparent(16, 16);
                 let _ = crate::agent_secretary::render_chalkboard_into(
@@ -15158,6 +15512,11 @@ impl AppRuntime {
                     security_view: false,
                     audit_total: 0,
                     redacted_audit_count: 0,
+                    inbox_view: false,
+                    inbox_unread_only: false,
+                    inbox_unread_count: 0,
+                    inbox_pending_count: 0,
+                    inbox_items: Vec::new(),
                 };
                 let mut org_cb_bmp = RgbaBitmap::new_transparent(16, 16);
                 let _ = crate::agent_secretary::render_chalkboard_into(
@@ -15218,6 +15577,11 @@ impl AppRuntime {
                     security_view: true,
                     audit_total: 4,
                     redacted_audit_count: 2,
+                    inbox_view: false,
+                    inbox_unread_only: false,
+                    inbox_unread_count: 3,
+                    inbox_pending_count: 1,
+                    inbox_items: Vec::new(),
                 };
                 let mut sec_cb_bmp = RgbaBitmap::new_transparent(16, 16);
                 let _ = crate::agent_secretary::render_chalkboard_into(
@@ -15431,6 +15795,66 @@ impl AppRuntime {
                     let _ = sb
                         .last_render_bmp
                         .save_png(&proof_dir.join("proof-workspace-list-ko.png"));
+                }
+
+                // SPEC-AGT-08: In-memory Delegation Notification Inbox Chalkboard & Balloon Hub proofs
+                let demo_inbox_store = crate::agent_inbox::demo_inbox_store(crate::i18n::UiLang::Ko);
+                let demo_inbox_cb_snap = crate::agent_secretary::AgentBoardSnapshot {
+                    mission: demo_agent_snap.mission.clone(),
+                    engineer_mode_auto: true,
+                    recent_audit: Vec::new(),
+                    always_allowed: vec!["clipboard_triage_apply".to_string()],
+                    history_count: 2,
+                    history_index: None,
+                    viewing_history: false,
+                    history_pos: 1,
+                    history_total: 2,
+                    security_view: false,
+                    audit_total: 4,
+                    redacted_audit_count: 1,
+                    inbox_view: true,
+                    inbox_unread_only: false,
+                    inbox_unread_count: demo_inbox_store
+                        .items
+                        .iter()
+                        .filter(|i| !i.read)
+                        .count(),
+                    inbox_pending_count: demo_inbox_store
+                        .items
+                        .iter()
+                        .filter(|i| {
+                            !i.read
+                                && i.severity
+                                    == crate::agent_inbox::InboxSeverity::PendingApproval
+                        })
+                        .count(),
+                    inbox_items: demo_inbox_store.items.clone(),
+                };
+                let mut inbox_cb_bmp = RgbaBitmap::new_transparent(16, 16);
+                let _ = crate::agent_secretary::render_chalkboard_into(
+                    &mut inbox_cb_bmp,
+                    &demo_inbox_cb_snap,
+                    &mut self.text_renderer,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+                    2.0,
+                    crate::i18n::UiLang::Ko,
+                    false,
+                );
+                let _ = inbox_cb_bmp.save_png(&proof_dir.join("proof-chalkboard-inbox-ko.png"));
+
+                let inbox_hub_script = crate::agent_inbox::build_inbox_hub_script(
+                    &demo_inbox_store,
+                    crate::agent_inbox::InboxFilter::All,
+                    crate::i18n::UiLang::Ko,
+                );
+                self.playback.enqueue(parse_dialogue(&inbox_hub_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-inbox-hub-ko.png"));
                 }
 
                 if let Some(ref gpu) = self.gpu {
@@ -16569,6 +16993,50 @@ impl AppRuntime {
                 .contains("\"sensitive_path_guard\"")
             {
                 return Err(format!("MCP nanikaai://workspace 응답 이상: {mcp_ws_res}"));
+            }
+
+            // SPEC-AGT-08 Live HTTP /api/inbox & MCP nanikaai_inbox + nanikaai://inbox check
+            let inbox_get: Value = client
+                .get(format!("http://127.0.0.1:{}/api/inbox", srv.http_port))
+                .send()
+                .map_err(|e| format!("HTTP GET /api/inbox 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("HTTP GET /api/inbox JSON 오류: {e}"))?;
+            if inbox_get["ok"] != true || inbox_get["max_items"].as_u64() != Some(64) {
+                return Err(format!("GET /api/inbox 응답 이상: {inbox_get}"));
+            }
+            let inbox_bad_status = client
+                .post(format!("http://127.0.0.1:{}/api/inbox", srv.http_port))
+                .json(&json!({
+                    "action": "push",
+                    "title": ""
+                }))
+                .send()
+                .map_err(|e| format!("POST /api/inbox 빈 제목 400 검증 실패: {e}"))?
+                .status();
+            if inbox_bad_status != reqwest::StatusCode::BAD_REQUEST {
+                return Err(format!(
+                    "POST /api/inbox 빈 제목 400 차단 실패: {inbox_bad_status}"
+                ));
+            }
+            let mcp_inbox_res: Value = client
+                .post(format!("http://127.0.0.1:{}/mcp", srv.http_port))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9907,
+                    "method": "resources/read",
+                    "params": { "uri": "nanikaai://inbox" }
+                }))
+                .send()
+                .map_err(|e| format!("MCP nanikaai://inbox 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("MCP nanikaai://inbox JSON 오류: {e}"))?;
+            if !mcp_inbox_res["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("\"unread_count\"")
+            {
+                return Err(format!("MCP nanikaai://inbox 응답 이상: {mcp_inbox_res}"));
             }
 
             // TCP SSTP/1.4 test
@@ -18345,6 +18813,7 @@ pub fn run(smoke_test: bool) -> Result<(), String> {
     }));
     let agent_proxy = proxy.clone();
     crate::agent_secretary::set_agent_storage_dir(config_store.config_dir.clone());
+    crate::agent_inbox::init_inbox_storage(&config_store.config_dir);
     if !smoke_test {
         let _ = crate::agent_routines::load_routine_store(&config_store.config_dir);
     }

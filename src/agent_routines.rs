@@ -439,6 +439,22 @@ pub fn execute_routine_by_id(
     if persist {
         let _ = save_routine_store(config_dir, &store);
     }
+    let inbox_sev = match snap.mission.status {
+        MissionStatus::WaitingApproval => crate::agent_inbox::InboxSeverity::PendingApproval,
+        MissionStatus::Failed => crate::agent_inbox::InboxSeverity::Error,
+        _ => crate::agent_inbox::InboxSeverity::Completed,
+    };
+    let _ = crate::agent_inbox::push_global_inbox_item(
+        crate::agent_inbox::InboxSource::Routine,
+        inbox_sev,
+        &routine.display_title(lang),
+        &store
+            .recent_runs
+            .first()
+            .map(|r| r.summary.as_str())
+            .unwrap_or(""),
+        "/routines",
+    );
 
     let script = build_routine_fired_script(&routine, &snap, trigger, lang);
     Ok((store, snap, script))

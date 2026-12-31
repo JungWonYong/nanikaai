@@ -2,6 +2,7 @@
 
 pub mod accessory_utils;
 pub mod agent_engine;
+pub mod agent_inbox;
 pub mod agent_routines;
 pub mod agent_secretary;
 pub mod ambient_sound;

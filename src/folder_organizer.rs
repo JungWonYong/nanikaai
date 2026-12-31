@@ -672,6 +672,13 @@ pub fn execute_plan_moves(config_dir: &Path, plan: &DryRunPlan) -> Result<ApplyR
         );
         journal.batches.truncate(MAX_UNDO_BATCHES);
         save_undo_journal(config_dir, &journal)?;
+        let _ = crate::agent_inbox::push_global_inbox_item(
+            crate::agent_inbox::InboxSource::Organizer,
+            crate::agent_inbox::InboxSeverity::Completed,
+            &format!("{} ({moved_count} files)", plan.root_label),
+            &format!("Batch {batch_id} moved {moved_count} files (Undo supported)"),
+            "/organize undo",
+        );
     }
 
     Ok(ApplyResult {

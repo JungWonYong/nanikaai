@@ -375,6 +375,203 @@ pub trait ServerBackend: Send + Sync + 'static {
         execute_workspace_action_with_dir(&dir, &folders, crate::i18n::UiLang::En, req, true)
             .map(|(val, _)| val)
     }
+    fn get_inbox(&self, filter: Option<&str>) -> Value {
+        let dir = crate::config_store::default_user_data_dir();
+        let store = crate::agent_inbox::load_inbox_store(&dir);
+        let flt = filter
+            .map(crate::agent_inbox::InboxFilter::from_str_lossy)
+            .unwrap_or_default();
+        crate::agent_inbox::inbox_status_json(&store, flt, crate::i18n::UiLang::En)
+    }
+    fn on_inbox_action(&self, req: InboxActionReq) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        execute_inbox_action_with_dir(&dir, crate::i18n::UiLang::En, req, true)
+            .map(|(val, _)| val)
+    }
+}
+
+pub fn execute_inbox_action_with_dir(
+    config_dir: &std::path::Path,
+    default_lang: crate::i18n::UiLang,
+    req: InboxActionReq,
+    persist: bool,
+) -> Result<(Value, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+
+    let act = req.action.trim().to_ascii_lowercase();
+    let eff = if act.is_empty() { "list" } else { act.as_str() };
+    let filter = req
+        .filter
+        .as_deref()
+        .map(crate::agent_inbox::InboxFilter::from_str_lossy)
+        .unwrap_or_default();
+
+    match eff {
+        "list" | "status" | "hub" => {
+            let store = crate::agent_inbox::load_inbox_store(config_dir);
+            let mut val = crate::agent_inbox::inbox_status_json(&store, filter, lang);
+            let script = if req.speak || eff == "hub" {
+                Some(crate::agent_inbox::build_inbox_hub_script(&store, filter, lang))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!(eff));
+                if let Some(ref sc) = script {
+                    map.insert("hub_script".to_string(), json!(sc));
+                }
+            }
+            Ok((val, script))
+        }
+        "digest" | "export_markdown" => {
+            let store = crate::agent_inbox::load_inbox_store(config_dir);
+            let digest = crate::agent_inbox::build_inbox_digest(&store, lang);
+            let script = if req.speak {
+                Some(crate::agent_inbox::build_inbox_digest_balloon_script(&store, lang))
+            } else {
+                None
+            };
+            let mut val = json!({
+                "action": eff,
+                "total_count": digest.total_count,
+                "unread_count": digest.unread_count,
+                "pending_count": digest.pending_count,
+                "unread_pending_count": digest.unread_pending_count,
+                "unread_completed_count": digest.unread_completed_count,
+                "unread_error_count": digest.unread_error_count,
+                "pinned_count": digest.pinned_count,
+                "headline": digest.headline,
+                "highlights": digest.highlights,
+                "markdown": digest.markdown,
+            });
+            if let Some(ref sc) = script {
+                if let Some(map) = val.as_object_mut() {
+                    map.insert("hub_script".to_string(), json!(sc));
+                }
+            }
+            Ok((val, script))
+        }
+        "push" | "add" => {
+            let title = req.title.as_deref().unwrap_or("");
+            let summary = req.summary.as_deref().unwrap_or("");
+            let source = req
+                .source
+                .as_deref()
+                .map(crate::agent_inbox::InboxSource::from_str_lossy)
+                .unwrap_or(crate::agent_inbox::InboxSource::System);
+            let severity = req
+                .severity
+                .as_deref()
+                .map(crate::agent_inbox::InboxSeverity::from_str_lossy)
+                .unwrap_or(crate::agent_inbox::InboxSeverity::Info);
+            let hint = req.action_hint.as_deref().unwrap_or("");
+            let entry = crate::agent_inbox::push_inbox_item(
+                config_dir, source, severity, title, summary, hint, persist,
+            )?;
+            let store = crate::agent_inbox::load_inbox_store(config_dir);
+            let mut val = crate::agent_inbox::inbox_status_json(&store, filter, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("push"));
+                map.insert("entry".to_string(), json!(entry));
+            }
+            let script = if req.speak {
+                Some(crate::agent_inbox::build_inbox_hub_script(&store, filter, lang))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "mark_read" | "read" => {
+            let id = req.id.ok_or_else(|| "Missing 'id' for mark_read.".to_string())?;
+            let read_val = req.read.unwrap_or(true);
+            let entry = crate::agent_inbox::mark_inbox_read(config_dir, id, read_val, persist)?;
+            let store = crate::agent_inbox::load_inbox_store(config_dir);
+            let mut val = crate::agent_inbox::inbox_status_json(&store, filter, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("mark_read"));
+                map.insert("entry".to_string(), json!(entry));
+            }
+            Ok((val, None))
+        }
+        "mark_all_read" | "read_all" => {
+            let updated = crate::agent_inbox::mark_all_inbox_read(config_dir, persist)?;
+            let store = crate::agent_inbox::load_inbox_store(config_dir);
+            let mut val = crate::agent_inbox::inbox_status_json(&store, filter, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("mark_all_read"));
+                map.insert("updated_count".to_string(), json!(updated));
+            }
+            let script = if req.speak {
+                Some(crate::agent_inbox::build_inbox_hub_script(&store, filter, lang))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "toggle_pin" | "pin" => {
+            let id = req.id.ok_or_else(|| "Missing 'id' for toggle_pin.".to_string())?;
+            let entry = crate::agent_inbox::toggle_inbox_pin(config_dir, id, persist)?;
+            let store = crate::agent_inbox::load_inbox_store(config_dir);
+            let mut val = crate::agent_inbox::inbox_status_json(&store, filter, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("toggle_pin"));
+                map.insert("entry".to_string(), json!(entry));
+            }
+            Ok((val, None))
+        }
+        "dismiss" | "delete" | "remove" => {
+            let id = req.id.ok_or_else(|| "Missing 'id' for dismiss.".to_string())?;
+            let removed = crate::agent_inbox::dismiss_inbox_item(config_dir, id, persist)?;
+            let store = crate::agent_inbox::load_inbox_store(config_dir);
+            let mut val = crate::agent_inbox::inbox_status_json(&store, filter, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("dismiss"));
+                map.insert("removed".to_string(), json!(removed));
+            }
+            Ok((val, None))
+        }
+        "clear_read" | "clear" => {
+            let removed = crate::agent_inbox::clear_inbox_items(config_dir, false, persist)?;
+            let store = crate::agent_inbox::load_inbox_store(config_dir);
+            let mut val = crate::agent_inbox::inbox_status_json(&store, filter, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("clear_read"));
+                map.insert("removed_count".to_string(), json!(removed));
+            }
+            Ok((val, None))
+        }
+        "clear_all" => {
+            let removed = crate::agent_inbox::clear_inbox_items(config_dir, true, persist)?;
+            let store = crate::agent_inbox::load_inbox_store(config_dir);
+            let mut val = crate::agent_inbox::inbox_status_json(&store, filter, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("clear_all"));
+                map.insert("removed_count".to_string(), json!(removed));
+            }
+            Ok((val, None))
+        }
+        "open_chalkboard" | "board" => {
+            let _ = crate::agent_secretary::set_inbox_view(true);
+            let store = crate::agent_inbox::load_inbox_store(config_dir);
+            let mut val = crate::agent_inbox::inbox_status_json(&store, filter, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("open_chalkboard"));
+                map.insert("inbox_view".to_string(), json!(true));
+            }
+            Ok((val, None))
+        }
+        other => Err(format!(
+            "Unsupported inbox action '{other}'. Use: list, hub, digest, push, mark_read, mark_all_read, toggle_pin, dismiss, clear_read, clear_all, open_chalkboard."
+        )),
+    }
 }
 
 pub fn execute_workspace_action_with_dir(
@@ -2967,6 +3164,81 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_workspace_action(w_req)?
         }
+        "inbox" => {
+            let trimmed = parsed.args.trim();
+            let mut parts = trimmed.split_whitespace();
+            let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+            let rest = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            let i_req = match sub.as_str() {
+                "board" | "chalkboard" | "칠판" | "黒板" => InboxActionReq {
+                    action: "open_chalkboard".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "digest" | "summary" | "다이제스트" | "요약" | "ダイジェスト" => InboxActionReq {
+                    action: "digest".to_string(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "unread" | "pending" | "done" | "error" | "pinned" | "all" | "미확인"
+                | "승인대기" | "완료" | "오류" | "핀" => InboxActionReq {
+                    action: "hub".to_string(),
+                    filter: Some(sub),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "read" | "읽음" | "既読" => {
+                    if rest.eq_ignore_ascii_case("all") || rest == "전체" || rest == "全て" {
+                        InboxActionReq {
+                            action: "mark_all_read".to_string(),
+                            lang: req.lang.clone(),
+                            speak: req.speak,
+                            ..Default::default()
+                        }
+                    } else {
+                        InboxActionReq {
+                            action: "mark_read".to_string(),
+                            id: rest.parse::<u64>().ok(),
+                            read: Some(true),
+                            lang: req.lang.clone(),
+                            speak: req.speak,
+                            ..Default::default()
+                        }
+                    }
+                }
+                "pin" | "핀고정" | "ピン" => InboxActionReq {
+                    action: "toggle_pin".to_string(),
+                    id: rest.parse::<u64>().ok(),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                "clear" | "정리" | "消去" => InboxActionReq {
+                    action: if rest.eq_ignore_ascii_case("all") {
+                        "clear_all".to_string()
+                    } else {
+                        "clear_read".to_string()
+                    },
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+                _ => InboxActionReq {
+                    action: "hub".to_string(),
+                    filter: Some("all".to_string()),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                },
+            };
+            backend.on_inbox_action(i_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -3343,6 +3615,38 @@ struct MemoryQuery {
     q: Option<String>,
     #[serde(default)]
     shell_id: Option<String>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+struct InboxQuery {
+    #[serde(default)]
+    filter: Option<String>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct InboxActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub read: Option<bool>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub action_hint: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -4990,6 +5294,43 @@ async fn handle_post_workspace(
     }
 }
 
+async fn handle_get_inbox(
+    State(st): State<AppState>,
+    Query(q): Query<InboxQuery>,
+) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_inbox(q.filter.as_deref()))
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_inbox(
+    State(st): State<AppState>,
+    Json(req): Json<InboxActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_inbox_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_post_diary(
     State(st): State<AppState>,
     Json(req): Json<DiaryActionReq>,
@@ -5345,6 +5686,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/workspace",
                         get(handle_get_workspace).post(handle_post_workspace),
+                    )
+                    .route(
+                        "/api/inbox",
+                        get(handle_get_inbox).post(handle_post_inbox),
                     )
                     .route("/api/settings", get(handle_get_settings).post(handle_post_settings))
                     .route("/api/speak", post(handle_speak))

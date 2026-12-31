@@ -1349,6 +1349,70 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_inbox",
+            "description": "Inspect, filter, push, mark read, pin, dismiss, clear, or summarize background delegation alerts (routines, Chalkboard approvals, folder organizer, external MCP results) in the secret-redacted Delegation Notification Inbox & Unread Digest.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "hub", "digest", "push", "mark_read", "mark_all_read", "toggle_pin", "dismiss", "clear_read", "clear_all", "open_chalkboard"],
+                        "description": "Inbox action (default: 'list')."
+                    },
+                    "filter": {
+                        "type": "string",
+                        "enum": ["all", "unread", "pending", "done", "error", "pinned"],
+                        "description": "Optional view filter."
+                    },
+                    "id": {
+                        "type": "integer",
+                        "description": "Target notification ID for mark_read, toggle_pin, or dismiss."
+                    },
+                    "read": {
+                        "type": "boolean",
+                        "description": "Read state for mark_read (default: true)."
+                    },
+                    "source": {
+                        "type": "string",
+                        "enum": ["routine", "mission", "organizer", "mcp", "system"],
+                        "description": "Source category for 'push'."
+                    },
+                    "severity": {
+                        "type": "string",
+                        "enum": ["pending_approval", "completed", "error", "info"],
+                        "description": "Severity level for 'push'."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Short notification title for 'push' (auto secret-redacted)."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "1-line summary for 'push' (auto secret-redacted)."
+                    },
+                    "action_hint": {
+                        "type": "string",
+                        "description": "Optional follow-up slash command hint (e.g. '/do risk', '/organize undo')."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, displays the compact Inbox Hub or Unread Digest in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1496,6 +1560,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://workspace",
             "name": "Local Workspace Context Anchors",
             "description": "Pinned local project context anchors (privacy-safe display paths, Git branches, tech stacks, RAG linkage, and redacted notes).",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://inbox",
+            "name": "Delegation Notification Inbox & Unread Digest",
+            "description": "Unified secret-redacted inbox of background routine completions, Sentinel approval requests, folder organizer runs, and external MCP alerts with unread counters and Markdown digest.",
             "mimeType": "application/json"
         }),
     ]
@@ -2748,6 +2818,36 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_inbox" => {
+            let req = crate::sstp_server::InboxActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .to_string(),
+                filter: args.get("filter").and_then(Value::as_str).map(String::from),
+                id: args.get("id").and_then(Value::as_u64),
+                read: args.get("read").and_then(Value::as_bool),
+                source: args.get("source").and_then(Value::as_str).map(String::from),
+                severity: args.get("severity").and_then(Value::as_str).map(String::from),
+                title: args.get("title").and_then(Value::as_str).map(String::from),
+                summary: args.get("summary").and_then(Value::as_str).map(String::from),
+                action_hint: args
+                    .get("action_hint")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_inbox_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -2827,6 +2927,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
             redact_workspace_raw_paths(&mut ws);
             ws
         }
+        "nanikaai://inbox" => backend.get_inbox(None),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

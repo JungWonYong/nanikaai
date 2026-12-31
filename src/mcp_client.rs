@@ -929,6 +929,13 @@ fn execute_verified_mcp_call(
                 output_preview: preview,
             };
             let script = build_call_done_balloon_script(&exec_res, lang);
+            let _ = crate::agent_inbox::push_global_inbox_item(
+                crate::agent_inbox::InboxSource::Mcp,
+                crate::agent_inbox::InboxSeverity::Completed,
+                &format!("MCP {server_id}/{tool_name}"),
+                &exec_res.output_preview,
+                "/mcp",
+            );
             Ok((exec_res, script))
         }
         Err(err) => {
@@ -946,6 +953,13 @@ fn execute_verified_mcp_call(
                     approved_via_gate,
                     output_preview: truncate_utf8_bytes(&safe_err, 180),
                 },
+            );
+            let _ = crate::agent_inbox::push_global_inbox_item(
+                crate::agent_inbox::InboxSource::Mcp,
+                crate::agent_inbox::InboxSeverity::Error,
+                &format!("MCP {server_id}/{tool_name}"),
+                &safe_err,
+                "/mcp",
             );
             Err(safe_err)
         }

@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 30);
-    assert_eq!(disc["resource_count"], 23);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 31);
+    assert_eq!(disc["resource_count"], 24);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 23);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 24);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 23);
+    assert_eq!(SLASH_COMMANDS.len(), 24);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 23);
+    assert_eq!(cat["count"], 24);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -10803,6 +10803,349 @@ fn spec_agt_07_chalkboard_approval_risk_badge_and_inline_diff_preview() {
     assert!(!res_txt.contains(&syn_tok));
 
     let _ = cancel_active_mission(UiLang::Ko);
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+/// SPEC-AGT-08: Background Delegation Notification Inbox & Unread Digest
+#[test]
+fn spec_agt_08_delegation_notification_inbox_and_unread_digest() {
+    use nanikaai::agent_inbox::{
+        build_inbox_digest, build_inbox_hub_script, clear_inbox_items, demo_inbox_store,
+        inbox_status_json, load_inbox_store, mark_all_inbox_read, mark_inbox_read,
+        push_inbox_item, toggle_inbox_pin, InboxFilter, InboxSeverity, InboxSource,
+        MAX_INBOX_ITEMS,
+    };
+    use nanikaai::agent_secretary::{
+        acquire_test_lock, render_chalkboard_into, AgentBoardSnapshot, AgentMission,
+        ChalkboardClickAction, LogicalRect, CHALKBOARD_LOGICAL_H, CHALKBOARD_LOGICAL_W,
+        CHALKBOARD_MIN_H, CHALKBOARD_MIN_W,
+    };
+    use nanikaai::gui::TextRenderer;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::shell_parser::RgbaBitmap;
+    use nanikaai::slash_commands::{
+        autocomplete_slash_input, parse_slash_command, SLASH_COMMANDS,
+    };
+    use nanikaai::sstp_server::{
+        execute_inbox_action_with_dir, start_dual_server, InboxActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    let _guard = acquire_test_lock();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanikaai_spec_agt_08_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    // 1. Secret redaction + retention cap + pin preservation
+    let syn_tok = ["ghp", "_agt08SecretToken9876543210abcdef123456"].concat();
+    let pinned_entry = push_inbox_item(
+        &tmp_dir,
+        InboxSource::Organizer,
+        InboxSeverity::PendingApproval,
+        &format!("Downloads dry-run with {syn_tok}"),
+        &format!("Token {syn_tok} must be redacted"),
+        "/do risk",
+        true,
+    )
+    .expect("push pinned");
+    assert!(!pinned_entry.title.contains(&syn_tok));
+    assert!(!pinned_entry.summary.contains(&syn_tok));
+    assert!(pinned_entry.title.contains("[REDACTED") || pinned_entry.summary.contains("[REDACTED"));
+    let pinned_after = toggle_inbox_pin(&tmp_dir, pinned_entry.id, true).expect("pin");
+    assert!(pinned_after.pinned);
+
+    for i in 0..70 {
+        let e = push_inbox_item(
+            &tmp_dir,
+            InboxSource::Routine,
+            InboxSeverity::Completed,
+            &format!("Scheduled routine #{i}"),
+            "Completed silently",
+            "/routines",
+            true,
+        )
+        .expect("push routine");
+        let _ = mark_inbox_read(&tmp_dir, e.id, true, true).expect("mark read");
+    }
+    let store = load_inbox_store(&tmp_dir);
+    assert_eq!(store.items.len(), MAX_INBOX_ITEMS);
+    assert!(
+        store.items.iter().any(|i| i.id == pinned_entry.id && i.pinned),
+        "pinned item must survive 64-item retention cap"
+    );
+
+    // 2. Digest prioritization + zero-gap balloon hub script
+    let digest = build_inbox_digest(&store, UiLang::Ko);
+    assert_eq!(digest.unread_pending_count, 1);
+    assert_eq!(digest.highlights[0].severity, InboxSeverity::PendingApproval);
+    assert!(!digest.markdown.contains(&syn_tok));
+
+    let hub_script = build_inbox_hub_script(&store, InboxFilter::All, UiLang::Ko);
+    assert!(!hub_script.contains("]\\n\\q["), "must not put \\n between \\q tags");
+    assert!(!hub_script.contains('\u{2715}') && !hub_script.contains('\u{2717}'));
+
+    // 3. Slash command /inbox (24th command) + Tab autocomplete
+    assert!(SLASH_COMMANDS.len() >= 24);
+    assert_eq!(
+        autocomplete_slash_input("/inb").as_deref(),
+        Some("/inbox ")
+    );
+    let parsed = parse_slash_command("/inbox digest").expect("parse /inbox");
+    assert!(parsed.known);
+    assert_eq!(parsed.command, "inbox");
+    assert_eq!(parsed.args, "digest");
+
+    // 4. Chalkboard Inbox View rendering & zero-overlap hitboxes at BOTH 680x500 and 520x400
+    let rects_overlap = |a: LogicalRect, b: LogicalRect| -> bool {
+        a.w > 0.0
+            && a.h > 0.0
+            && b.w > 0.0
+            && b.h > 0.0
+            && a.x < b.x + b.w
+            && a.x + a.w > b.x
+            && a.y < b.y + b.h
+            && a.y + a.h > b.y
+    };
+    let demo_store = demo_inbox_store(UiLang::Ko);
+    let inbox_snap = AgentBoardSnapshot {
+        mission: AgentMission::default(),
+        engineer_mode_auto: false,
+        recent_audit: Vec::new(),
+        always_allowed: vec!["clipboard_triage_apply".to_string()],
+        history_count: 2,
+        history_index: None,
+        viewing_history: false,
+        history_pos: 1,
+        history_total: 2,
+        security_view: false,
+        audit_total: 2,
+        redacted_audit_count: 1,
+        inbox_view: true,
+        inbox_unread_only: false,
+        inbox_unread_count: demo_store.items.iter().filter(|i| !i.read).count(),
+        inbox_pending_count: demo_store
+            .items
+            .iter()
+            .filter(|i| !i.read && i.severity == InboxSeverity::PendingApproval)
+            .count(),
+        inbox_items: demo_store.items.clone(),
+    };
+    let mut tr = TextRenderer::new();
+    let mut bmp = RgbaBitmap::new_transparent(16, 16);
+    for (w, h) in [
+        (CHALKBOARD_LOGICAL_W, CHALKBOARD_LOGICAL_H),
+        (CHALKBOARD_MIN_W, CHALKBOARD_MIN_H),
+    ] {
+        let hit = render_chalkboard_into(&mut bmp, &inbox_snap, &mut tr, w, h, 1.0, UiLang::Ko, false);
+        assert_eq!(
+            hit.hit_test((hit.inbox_toggle.x + 10.0) as f64, (hit.inbox_toggle.y + 10.0) as f64),
+            ChalkboardClickAction::ToggleInboxView
+        );
+        let flt_r = hit.inbox_filter_toggle.expect("inbox filter rect");
+        let all_r = hit.inbox_mark_all_read.expect("inbox read all rect");
+        assert!(!rects_overlap(hit.inbox_toggle, hit.security_toggle));
+        assert!(!rects_overlap(hit.security_toggle, hit.md_copy));
+        assert!(!rects_overlap(hit.md_copy, hit.close));
+        assert!(!rects_overlap(flt_r, all_r));
+        assert!(!hit.inbox_mark_read.is_empty());
+        assert!(!hit.inbox_toggle_pin.is_empty());
+        assert_eq!(
+            hit.hit_test((flt_r.x + 10.0) as f64, (flt_r.y + 10.0) as f64),
+            ChalkboardClickAction::InboxToggleUnreadFilter
+        );
+        assert_eq!(
+            hit.hit_test((all_r.x + 10.0) as f64, (all_r.y + 10.0) as f64),
+            ChalkboardClickAction::InboxMarkAllRead
+        );
+    }
+
+    // 5. Live HTTP /api/inbox, /api/commands (/inbox), and MCP nanikaai_inbox (31st) + nanikaai://inbox (24th)
+    struct Agt08Backend(std::path::PathBuf);
+    impl ServerBackend for Agt08Backend {
+        fn get_health(&self) -> Value {
+            json!({"ok": true})
+        }
+        fn get_skins(&self) -> Value {
+            json!({})
+        }
+        fn get_providers(&self) -> Value {
+            json!({})
+        }
+        fn get_settings(&self) -> Value {
+            json!({})
+        }
+        fn on_update_settings(
+            &self,
+            _p: nanikaai::sstp_server::SettingsPatchReq,
+        ) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_inbox(&self, filter: Option<&str>) -> Value {
+            let store = load_inbox_store(&self.0);
+            let flt = filter
+                .map(InboxFilter::from_str_lossy)
+                .unwrap_or_default();
+            inbox_status_json(&store, flt, UiLang::Ko)
+        }
+        fn on_inbox_action(&self, req: InboxActionReq) -> Result<Value, String> {
+            execute_inbox_action_with_dir(&self.0, UiLang::Ko, req, true).map(|(v, _)| v)
+        }
+    }
+
+    let _ = clear_inbox_items(&tmp_dir, true, true).expect("clear all");
+    let mut handle = start_dual_server(Arc::new(Agt08Backend(tmp_dir.clone())), 0, 0)
+        .expect("dual server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // Push via HTTP POST /api/inbox
+    let pushed: Value = client
+        .post(format!("{base}/api/inbox"))
+        .json(&json!({
+            "action": "push",
+            "source": "mcp",
+            "severity": "error",
+            "title": format!("External MCP blocked {syn_tok}"),
+            "summary": "Blocked untrusted secret payload",
+            "action_hint": "/policy",
+            "lang": "ko"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(pushed["ok"], true);
+    assert_eq!(pushed["unread_count"], 1);
+    assert!(!pushed.to_string().contains(&syn_tok));
+
+    // GET /api/inbox?filter=unread
+    let get_unread: Value = client
+        .get(format!("{base}/api/inbox?filter=unread"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(get_unread["ok"], true);
+    assert_eq!(get_unread["filter"], "unread");
+    assert_eq!(get_unread["items"].as_array().unwrap().len(), 1);
+
+    // Invalid action / empty title returns HTTP 400
+    let bad_title = client
+        .post(format!("{base}/api/inbox"))
+        .json(&json!({ "action": "push", "title": "   " }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_title.status().as_u16(), 400);
+    let bad_action = client
+        .post(format!("{base}/api/inbox"))
+        .json(&json!({ "action": "unknown_inbox_op" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_action.status().as_u16(), 400);
+
+    // /inbox digest via POST /api/commands
+    let slash_digest: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/inbox digest", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(slash_digest["ok"], true);
+    assert_eq!(slash_digest["result"]["action"], "digest");
+    assert_eq!(slash_digest["result"]["unread_count"], 1);
+
+    // MCP tools/list >= 31, resources/list >= 24, tools/call nanikaai_inbox, resources/read nanikaai://inbox
+    let mcp_tools: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 601, "method": "tools/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let tools_arr = mcp_tools["result"]["tools"].as_array().unwrap();
+    assert!(tools_arr.len() >= 31);
+    assert!(tools_arr.iter().any(|t| t["name"] == "nanikaai_inbox"));
+
+    let mcp_res_list: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 602, "method": "resources/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_arr = mcp_res_list["result"]["resources"].as_array().unwrap();
+    assert!(res_arr.len() >= 24);
+    assert!(res_arr.iter().any(|r| r["uri"] == "nanikaai://inbox"));
+
+    let mcp_call: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 603,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_inbox",
+                "arguments": { "action": "mark_all_read", "lang": "ko" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let call_txt = mcp_call["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(call_txt.contains("\"unread_count\": 0"));
+
+    let mcp_read: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 604,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://inbox" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_read["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(res_txt.contains("\"unread_count\": 0"));
+    assert!(!res_txt.contains(&syn_tok));
+
+    let _ = mark_all_inbox_read(&tmp_dir, true);
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_dir);
 }

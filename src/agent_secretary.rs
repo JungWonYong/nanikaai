@@ -699,6 +699,16 @@ pub struct AgentBoardSnapshot {
     pub audit_total: usize,
     #[serde(default)]
     pub redacted_audit_count: usize,
+    #[serde(default)]
+    pub inbox_view: bool,
+    #[serde(default)]
+    pub inbox_unread_only: bool,
+    #[serde(default)]
+    pub inbox_unread_count: usize,
+    #[serde(default)]
+    pub inbox_pending_count: usize,
+    #[serde(default)]
+    pub inbox_items: Vec<crate::agent_inbox::InboxEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -728,6 +738,8 @@ struct AgentRuntime {
     history: Vec<AgentMission>,
     history_cursor: Option<usize>,
     security_view: bool,
+    inbox_view: bool,
+    inbox_unread_only: bool,
     storage_dir: Option<PathBuf>,
     last_exported_markdown: Option<String>,
     seq: u64,
@@ -786,6 +798,15 @@ impl AgentRuntime {
                     || a.mission_title.contains("[REDACTED")
             })
             .count();
+        let inbox_store = crate::agent_inbox::current_global_inbox_snapshot();
+        let inbox_unread_count = inbox_store.items.iter().filter(|i| !i.read).count();
+        let inbox_pending_count = inbox_store
+            .items
+            .iter()
+            .filter(|i| !i.read && i.severity == crate::agent_inbox::InboxSeverity::PendingApproval)
+            .count();
+        let inbox_items: Vec<crate::agent_inbox::InboxEntry> =
+            inbox_store.items.into_iter().take(12).collect();
         AgentBoardSnapshot {
             mission: active_mission,
             engineer_mode_auto: self.mission.status.is_active(),
@@ -799,6 +820,11 @@ impl AgentRuntime {
             security_view: self.security_view,
             audit_total: self.audit.len(),
             redacted_audit_count,
+            inbox_view: self.inbox_view,
+            inbox_unread_only: self.inbox_unread_only,
+            inbox_unread_count,
+            inbox_pending_count,
+            inbox_items,
         }
     }
 
@@ -1303,6 +1329,9 @@ pub fn set_security_view(enabled: bool) -> AgentBoardSnapshot {
     let snap = {
         let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
         g.security_view = enabled;
+        if enabled {
+            g.inbox_view = false;
+        }
         g.snapshot()
     };
     notify_agent_changed(enabled);
@@ -1314,6 +1343,48 @@ pub fn toggle_security_view() -> AgentBoardSnapshot {
     let snap = {
         let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
         g.security_view = !g.security_view;
+        if g.security_view {
+            g.inbox_view = false;
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Enable or disable the Chalkboard's Delegation Notification Inbox view (`SPEC-AGT-08`).
+pub fn set_inbox_view(enabled: bool) -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.inbox_view = enabled;
+        if enabled {
+            g.security_view = false;
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(enabled);
+    snap
+}
+
+/// Toggle the Chalkboard's Delegation Notification Inbox view (`SPEC-AGT-08`).
+pub fn toggle_inbox_view() -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.inbox_view = !g.inbox_view;
+        if g.inbox_view {
+            g.security_view = false;
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Toggle Unread-only filter inside the Chalkboard Delegation Inbox view (`SPEC-AGT-08`).
+pub fn toggle_inbox_unread_only() -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.inbox_unread_only = !g.inbox_unread_only;
         g.snapshot()
     };
     notify_agent_changed(false);
@@ -1871,6 +1942,13 @@ pub fn request_step_approval_with_preview(
                 ok_note: redact_agent_secrets(&clean_line(summary, 90)),
             });
             g.record_audit(&clean_key, "waiting_approval", summary);
+            let _ = crate::agent_inbox::push_global_inbox_item(
+                crate::agent_inbox::InboxSource::Mission,
+                crate::agent_inbox::InboxSeverity::PendingApproval,
+                &g.mission.title,
+                summary,
+                "/do risk",
+            );
         }
         g.snapshot()
     };
@@ -2587,6 +2665,13 @@ pub fn resolve_pending_approval(
                 "approved"
             };
             g.record_audit(&pending.action_key, decision, &exec_result);
+            let _ = crate::agent_inbox::push_global_inbox_item(
+                crate::agent_inbox::InboxSource::Mission,
+                crate::agent_inbox::InboxSeverity::Completed,
+                &g.mission.title,
+                &exec_result,
+                "/do history",
+            );
         } else {
             if let Some(step) = g
                 .mission
@@ -2613,6 +2698,13 @@ pub fn resolve_pending_approval(
             }
             g.archive_current_if_meaningful();
             g.record_audit(&pending.action_key, "rejected", &pending.title);
+            let _ = crate::agent_inbox::push_global_inbox_item(
+                crate::agent_inbox::InboxSource::Mission,
+                crate::agent_inbox::InboxSeverity::Info,
+                &pending.title,
+                "Sentinel approval rejected by user",
+                "/policy",
+            );
         }
 
         g.snapshot()
@@ -2937,6 +3029,11 @@ pub struct ChalkboardHitMap {
     pub close: LogicalRect,
     pub md_copy: LogicalRect,
     pub security_toggle: LogicalRect,
+    pub inbox_toggle: LogicalRect,
+    pub inbox_filter_toggle: Option<LogicalRect>,
+    pub inbox_mark_all_read: Option<LogicalRect>,
+    pub inbox_mark_read: Vec<(u64, LogicalRect)>,
+    pub inbox_toggle_pin: Vec<(u64, LogicalRect)>,
     pub clear_all_policies: Option<LogicalRect>,
     pub revoke_policies: Vec<(String, LogicalRect)>,
     pub hist_prev: Option<LogicalRect>,
@@ -2955,6 +3052,11 @@ pub enum ChalkboardClickAction {
     Close,
     CopyMarkdown,
     ToggleSecurityView,
+    ToggleInboxView,
+    InboxToggleUnreadFilter,
+    InboxMarkAllRead,
+    InboxMarkRead(usize),
+    InboxTogglePin(usize),
     ClearAllPolicies,
     RevokePolicy(usize),
     HistoryPrev,
@@ -2979,6 +3081,29 @@ impl ChalkboardHitMap {
         }
         if self.security_toggle.contains(lx, ly) {
             return ChalkboardClickAction::ToggleSecurityView;
+        }
+        if self.inbox_toggle.contains(lx, ly) {
+            return ChalkboardClickAction::ToggleInboxView;
+        }
+        if let Some(r) = self.inbox_filter_toggle {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::InboxToggleUnreadFilter;
+            }
+        }
+        if let Some(r) = self.inbox_mark_all_read {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::InboxMarkAllRead;
+            }
+        }
+        for (idx, (_, r)) in self.inbox_mark_read.iter().enumerate() {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::InboxMarkRead(idx);
+            }
+        }
+        for (idx, (_, r)) in self.inbox_toggle_pin.iter().enumerate() {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::InboxTogglePin(idx);
+            }
         }
         if let Some(r) = self.clear_all_policies {
             if r.contains(lx, ly) {
@@ -3165,7 +3290,7 @@ pub fn render_chalkboard_into(
         }
     }
 
-    // 4. Header controls: Close [×] + Copy [📋 MD] + Sentinel Security Toggle ([🛡 N] / [← 작업])
+    // 4. Header controls: Close [×] + Copy [📋 MD] + Sentinel Security [🛡 N] + Delegation Inbox [📥 N]
     let close_rect = LogicalRect {
         x: board_x + board_w - 32.0,
         y: board_y + 10.0,
@@ -3173,16 +3298,23 @@ pub fn render_chalkboard_into(
         h: 24.0,
     };
     let md_rect = LogicalRect {
-        x: close_rect.x - 60.0,
+        x: close_rect.x - 58.0,
         y: board_y + 10.0,
-        w: 54.0,
+        w: 52.0,
         h: 24.0,
     };
-    let sec_w = if snap.security_view { 60.0 } else { 52.0 };
+    let sec_w = if snap.security_view { 56.0 } else { 46.0 };
     let sec_rect = LogicalRect {
-        x: md_rect.x - 6.0 - sec_w,
+        x: md_rect.x - 5.0 - sec_w,
         y: board_y + 10.0,
         w: sec_w,
+        h: 24.0,
+    };
+    let inbox_w = if snap.inbox_view { 56.0 } else { 46.0 };
+    let inbox_rect = LogicalRect {
+        x: sec_rect.x - 5.0 - inbox_w,
+        y: board_y + 10.0,
+        w: inbox_w,
         h: 24.0,
     };
     fill_rounded_rect(
@@ -3226,9 +3358,9 @@ pub fn render_chalkboard_into(
         canvas,
         text_renderer,
         if md_copied { "✓ OK" } else { "📋 MD" },
-        sc(md_rect.x + 6.0),
+        sc(md_rect.x + 5.0),
         sc(md_rect.y + 4.5),
-        (md_rect.w - 8.0) * s,
+        (md_rect.w - 6.0) * s,
         11.0 * s,
         [244, 250, 240, 255],
     );
@@ -3264,23 +3396,64 @@ pub fn render_chalkboard_into(
         canvas,
         text_renderer,
         &sec_lbl,
-        sc(sec_rect.x + 6.0),
+        sc(sec_rect.x + 5.0),
         sc(sec_rect.y + 4.5),
-        (sec_rect.w - 8.0) * s,
+        (sec_rect.w - 6.0) * s,
         11.0 * s,
         [252, 248, 236, 255],
     );
 
-    // 4.5. Header Mission History Pager ([◀] pos/N [▶]) when archived missions exist and not in Security view
+    let inbox_bg = if snap.inbox_view {
+        [52, 116, 148, 240]
+    } else if snap.inbox_unread_count > 0 {
+        [172, 92, 42, 240]
+    } else {
+        [44, 84, 66, 220]
+    };
+    let inbox_lbl = if snap.inbox_view {
+        match lang {
+            UiLang::Ko => "← 작업".to_string(),
+            UiLang::Ja => "← 作業".to_string(),
+            UiLang::En => "← Work".to_string(),
+        }
+    } else {
+        format!("📥 {}", snap.inbox_unread_count)
+    };
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(inbox_rect.x),
+        sc(inbox_rect.y),
+        sc(inbox_rect.w),
+        sc(inbox_rect.h),
+        sc(5.0),
+        inbox_bg,
+    );
+    draw_chalk_text(
+        canvas,
+        text_renderer,
+        &inbox_lbl,
+        sc(inbox_rect.x + 5.0),
+        sc(inbox_rect.y + 4.5),
+        (inbox_rect.w - 6.0) * s,
+        11.0 * s,
+        [255, 248, 236, 255],
+    );
+
+    // 4.5. Header Mission History Pager ([◀] pos/N [▶]) when archived missions exist and not in Security/Inbox view
     let mut hist_prev_rect: Option<LogicalRect> = None;
     let mut hist_next_rect: Option<LogicalRect> = None;
     let mut hist_live_rect: Option<LogicalRect> = None;
-    let controls_left_x = if !snap.security_view && snap.history_total > 0 {
-        let btn_w = 20.0;
-        let mid_w = 38.0;
+    let controls_left_x = if !snap.security_view
+        && !snap.inbox_view
+        && snap.history_total > 0
+    {
+        let btn_w = 18.0;
+        let mid_w = 32.0;
         let gap = 2.0;
         let next_r = LogicalRect {
-            x: sec_rect.x - 6.0 - btn_w,
+            x: inbox_rect.x - 4.0 - btn_w,
             y: board_y + 10.0,
             w: btn_w,
             h: 24.0,
@@ -3385,13 +3558,19 @@ pub fn render_chalkboard_into(
         );
         prev_r.x
     } else {
-        sec_rect.x
+        inbox_rect.x
     };
 
     // 5. Chalkboard Header Title & Mission Status Pill
     let inner_x = board_x + 18.0;
     let inner_w = board_w - 36.0;
-    let header_title = if snap.security_view {
+    let header_title = if snap.inbox_view {
+        match lang {
+            UiLang::Ko => "📥 위임 알림 통합 인박스",
+            UiLang::Ja => "📥 委任通知インボックス",
+            UiLang::En => "📥 Delegation Inbox",
+        }
+    } else if snap.security_view {
         match lang {
             UiLang::Ko => "🛡 Sentinel 보안 정책 · 감사 로그",
             UiLang::Ja => "🛡 Sentinel セキュリティ方針・監査",
@@ -3405,7 +3584,13 @@ pub fn render_chalkboard_into(
         }
     };
     let mission = &snap.mission;
-    let status_txt = if snap.security_view {
+    let status_txt = if snap.inbox_view {
+        match lang {
+            UiLang::Ko => format!("[미확인 {}건]", snap.inbox_unread_count),
+            UiLang::Ja => format!("[未確認 {}件]", snap.inbox_unread_count),
+            UiLang::En => format!("[Unread: {}]", snap.inbox_unread_count),
+        }
+    } else if snap.security_view {
         match lang {
             UiLang::Ko => format!("[상시허가 {}건]", snap.always_allowed.len()),
             UiLang::Ja => format!("[常時許可 {}件]", snap.always_allowed.len()),
@@ -3420,7 +3605,15 @@ pub fn render_chalkboard_into(
     } else {
         format!("[{}]", mission.status.label(lang))
     };
-    let status_col = if snap.security_view {
+    let status_col = if snap.inbox_view {
+        if snap.inbox_pending_count > 0 {
+            [255, 198, 128, 255]
+        } else if snap.inbox_unread_count > 0 {
+            [164, 232, 255, 255]
+        } else {
+            [152, 242, 186, 255]
+        }
+    } else if snap.security_view {
         if snap.always_allowed.is_empty() {
             [152, 242, 186, 255]
         } else {
@@ -3438,28 +3631,35 @@ pub fn render_chalkboard_into(
         }
     };
 
-    let status_w = if snap.security_view || snap.viewing_history { 102.0 } else { 82.0 };
-    let status_x = (controls_left_x - status_w - 6.0).max(inner_x + 148.0);
+    let status_w = if snap.security_view || snap.inbox_view || snap.viewing_history {
+        90.0
+    } else {
+        76.0
+    };
+    let status_x = (controls_left_x - status_w - 4.0).max(inner_x + 128.0);
+    let title_w = (status_x - inner_x - 4.0).max(110.0);
     draw_chalk_text(
         canvas,
         text_renderer,
         header_title,
         sc(inner_x),
         sc(board_y + 11.0),
-        (status_x - inner_x - 6.0).max(120.0) * s,
-        15.0 * s,
+        title_w * s,
+        14.5 * s,
         [255, 238, 156, 255],
     );
-    draw_chalk_text(
-        canvas,
-        text_renderer,
-        &status_txt,
-        sc(status_x),
-        sc(board_y + 13.0),
-        status_w * s,
-        11.5 * s,
-        status_col,
-    );
+    if status_x + status_w <= controls_left_x - 2.0 {
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            &status_txt,
+            sc(status_x),
+            sc(board_y + 13.0),
+            status_w * s,
+            11.0 * s,
+            status_col,
+        );
+    }
 
     // Chalk hand-drawn dashed divider line under header
     draw_chalk_dashed_line(
@@ -3478,6 +3678,11 @@ pub fn render_chalkboard_into(
         close: close_rect,
         md_copy: md_rect,
         security_toggle: sec_rect,
+        inbox_toggle: inbox_rect,
+        inbox_filter_toggle: None,
+        inbox_mark_all_read: None,
+        inbox_mark_read: Vec::new(),
+        inbox_toggle_pin: Vec::new(),
         clear_all_policies: None,
         revoke_policies: Vec::new(),
         hist_prev: hist_prev_rect,
@@ -3501,7 +3706,296 @@ pub fn render_chalkboard_into(
         header_drag_h: board_y + 42.0,
     };
 
-    if snap.security_view {
+    if snap.inbox_view {
+        // === SPEC-AGT-08: Inline Delegation Notification Inbox & Unread Digest ===
+        let inbox_hdr_y = board_y + 50.0;
+        let pending_u = snap
+            .inbox_items
+            .iter()
+            .filter(|i| !i.read && i.severity == crate::agent_inbox::InboxSeverity::PendingApproval)
+            .count();
+        let done_u = snap
+            .inbox_items
+            .iter()
+            .filter(|i| !i.read && i.severity == crate::agent_inbox::InboxSeverity::Completed)
+            .count();
+        let err_u = snap
+            .inbox_items
+            .iter()
+            .filter(|i| !i.read && i.severity == crate::agent_inbox::InboxSeverity::Error)
+            .count();
+        let summary_hdr = match lang {
+            UiLang::Ko => format!(
+                "📨 미확인 {} · 승인대기 {} · 완료 {} · 오류 {}",
+                snap.inbox_unread_count, pending_u, done_u, err_u
+            ),
+            UiLang::Ja => format!(
+                "📨 未確認 {}・承認待ち {}・完了 {}・エラー {}",
+                snap.inbox_unread_count, pending_u, done_u, err_u
+            ),
+            UiLang::En => format!(
+                "📨 Unread {} · Pending {} · Done {} · Errors {}",
+                snap.inbox_unread_count, pending_u, done_u, err_u
+            ),
+        };
+
+        let read_all_w = if snap.inbox_unread_count > 0 { 88.0 } else { 0.0 };
+        let filter_w = 82.0;
+        let mut right_cursor = inner_x + inner_w;
+        if read_all_w > 0.0 {
+            let r_all = LogicalRect {
+                x: right_cursor - read_all_w,
+                y: inbox_hdr_y - 1.0,
+                w: read_all_w,
+                h: 24.0,
+            };
+            hit.inbox_mark_all_read = Some(r_all);
+            let lbl = match lang {
+                UiLang::Ko => "✓ 모두 읽음",
+                UiLang::Ja => "✓ 全て既読",
+                UiLang::En => "✓ Read All",
+            };
+            draw_chalk_button(
+                canvas,
+                text_renderer,
+                r_all,
+                lbl,
+                [46, 118, 78, 235],
+                [244, 255, 246, 255],
+                s,
+            );
+            right_cursor = r_all.x - 6.0;
+        }
+        let filter_r = LogicalRect {
+            x: right_cursor - filter_w,
+            y: inbox_hdr_y - 1.0,
+            w: filter_w,
+            h: 24.0,
+        };
+        hit.inbox_filter_toggle = Some(filter_r);
+        let filter_lbl = if snap.inbox_unread_only {
+            match lang {
+                UiLang::Ko => "● 미확인만",
+                UiLang::Ja => "● 未確認",
+                UiLang::En => "● Unread",
+            }
+        } else {
+            match lang {
+                UiLang::Ko => "📋 전체보기",
+                UiLang::Ja => "📋 全表示",
+                UiLang::En => "📋 Show All",
+            }
+        };
+        draw_chalk_button(
+            canvas,
+            text_renderer,
+            filter_r,
+            filter_lbl,
+            if snap.inbox_unread_only {
+                [146, 94, 42, 235]
+            } else {
+                [46, 86, 68, 225]
+            },
+            [250, 248, 238, 255],
+            s,
+        );
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            &summary_hdr,
+            sc(inner_x),
+            sc(inbox_hdr_y + 2.0),
+            (filter_r.x - inner_x - 8.0).max(120.0) * s,
+            12.2 * s,
+            [255, 226, 146, 255],
+        );
+
+        let list_y = inbox_hdr_y + 30.0;
+        let row_h = 54.0;
+        let max_rows = (((presets_y - 10.0 - list_y) / row_h).floor() as usize).clamp(1, 6);
+        let visible_items: Vec<&crate::agent_inbox::InboxEntry> = snap
+            .inbox_items
+            .iter()
+            .filter(|i| !snap.inbox_unread_only || !i.read)
+            .take(max_rows)
+            .collect();
+
+        if visible_items.is_empty() {
+            fill_rounded_rect(
+                &mut canvas.data,
+                w,
+                h,
+                sc(inner_x - 2.0),
+                sc(list_y),
+                sc(inner_w + 4.0),
+                sc(54.0),
+                sc(7.0),
+                [28, 66, 48, 220],
+            );
+            let empty_msg = match lang {
+                UiLang::Ko => "✓ 미확인 위임 알림이 없습니다. 예약 루틴·칠판 미션·폴더 정리·외부 MCP 결과가 이곳에 자동 모입니다.",
+                UiLang::Ja => "✓ 未確認の委任通知はありません。予約ルーチン・黒板・整理・外部MCP結果が自動集約されます。",
+                UiLang::En => "✓ Inbox clear! Routine, Chalkboard, Folder Organizer & MCP notifications appear here automatically.",
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                empty_msg,
+                sc(inner_x + 8.0),
+                sc(list_y + 15.0),
+                (inner_w - 16.0) * s,
+                11.8 * s,
+                [168, 244, 196, 255],
+            );
+        } else {
+            for (idx, item) in visible_items.iter().enumerate() {
+                let ry = list_y + idx as f32 * row_h;
+                let card_bg = if !item.read {
+                    [34, 66, 52, 225]
+                } else {
+                    [23, 49, 37, 195]
+                };
+                fill_rounded_rect(
+                    &mut canvas.data,
+                    w,
+                    h,
+                    sc(inner_x - 2.0),
+                    sc(ry),
+                    sc(inner_w + 4.0),
+                    sc(row_h - 6.0),
+                    sc(6.0),
+                    card_bg,
+                );
+
+                // Severity color pill
+                let (sev_bg, sev_fg) = match item.severity {
+                    crate::agent_inbox::InboxSeverity::PendingApproval => {
+                        ([176, 108, 38, 240], [255, 248, 232, 255])
+                    }
+                    crate::agent_inbox::InboxSeverity::Completed => {
+                        ([44, 124, 78, 235], [240, 255, 244, 255])
+                    }
+                    crate::agent_inbox::InboxSeverity::Error => {
+                        ([166, 58, 54, 240], [255, 242, 242, 255])
+                    }
+                    crate::agent_inbox::InboxSeverity::Info => {
+                        ([48, 104, 138, 235], [238, 250, 255, 255])
+                    }
+                };
+                let pill_w = 56.0;
+                fill_rounded_rect(
+                    &mut canvas.data,
+                    w,
+                    h,
+                    sc(inner_x + 4.0),
+                    sc(ry + 6.0),
+                    sc(pill_w),
+                    sc(19.0),
+                    sc(4.0),
+                    sev_bg,
+                );
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    item.severity.badge(lang),
+                    sc(inner_x + 8.0),
+                    sc(ry + 7.5),
+                    (pill_w - 6.0) * s,
+                    10.2 * s,
+                    sev_fg,
+                );
+
+                // Right-side compact action buttons: [📌] + optional [✓]
+                let pin_r = LogicalRect {
+                    x: inner_x + inner_w - 30.0,
+                    y: ry + 11.0,
+                    w: 26.0,
+                    h: 24.0,
+                };
+                draw_chalk_button(
+                    canvas,
+                    text_renderer,
+                    pin_r,
+                    "📌",
+                    if item.pinned {
+                        [152, 114, 42, 240]
+                    } else {
+                        [42, 74, 58, 215]
+                    },
+                    [255, 248, 232, 255],
+                    s,
+                );
+                hit.inbox_toggle_pin.push((item.id, pin_r));
+
+                let mut text_right = pin_r.x - 6.0;
+                if !item.read {
+                    let read_r = LogicalRect {
+                        x: pin_r.x - 32.0,
+                        y: ry + 11.0,
+                        w: 26.0,
+                        h: 24.0,
+                    };
+                    draw_chalk_button(
+                        canvas,
+                        text_renderer,
+                        read_r,
+                        "✓",
+                        [48, 126, 82, 235],
+                        [244, 255, 246, 255],
+                        s,
+                    );
+                    hit.inbox_mark_read.push((item.id, read_r));
+                    text_right = read_r.x - 6.0;
+                }
+
+                let text_x = inner_x + pill_w + 10.0;
+                let text_w = (text_right - text_x).max(120.0);
+                let dot = if item.read { "○" } else { "●" };
+                let pin_mark = if item.pinned { "📌 " } else { "" };
+                let line1 = format!(
+                    "{dot} {pin_mark}[{}] {} ({})",
+                    item.source.label(lang),
+                    truncate_chars(&item.title, 22),
+                    item.created_at
+                );
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    &line1,
+                    sc(text_x),
+                    sc(ry + 5.0),
+                    text_w * s,
+                    11.5 * s,
+                    if item.read {
+                        [206, 224, 214, 225]
+                    } else {
+                        [252, 252, 242, 255]
+                    },
+                );
+
+                let hint_part = if item.action_hint.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", item.action_hint)
+                };
+                let line2 = format!(
+                    "{}{}",
+                    truncate_chars(&redact_agent_secrets(&item.summary), 38),
+                    hint_part
+                );
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    &line2,
+                    sc(text_x),
+                    sc(ry + 25.0),
+                    text_w * s,
+                    10.6 * s,
+                    [182, 224, 206, 235],
+                );
+            }
+        }
+    } else if snap.security_view {
         // === SPEC-AGT-06: Inline Sentinel Policy & Secret-Masked Audit Inspector ===
         let sec_hdr_y = board_y + 50.0;
         let pol_hdr = match lang {
