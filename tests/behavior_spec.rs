@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 31);
-    assert_eq!(disc["resource_count"], 24);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 32);
+    assert_eq!(disc["resource_count"], 25);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 24);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 25);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 24);
+    assert_eq!(SLASH_COMMANDS.len(), 25);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 24);
+    assert_eq!(cat["count"], 25);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -10938,6 +10938,8 @@ fn spec_agt_08_delegation_notification_inbox_and_unread_digest() {
             .filter(|i| !i.read && i.severity == InboxSeverity::PendingApproval)
             .count(),
         inbox_items: demo_store.items.clone(),
+        plan_view: false,
+        preflight_plan: None,
     };
     let mut tr = TextRenderer::new();
     let mut bmp = RgbaBitmap::new_transparent(16, 16);
@@ -11146,6 +11148,399 @@ fn spec_agt_08_delegation_notification_inbox_and_unread_digest() {
     assert!(!res_txt.contains(&syn_tok));
 
     let _ = mark_all_inbox_read(&tmp_dir, true);
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+/// SPEC-AGT-09: Chalkboard Multi-Step Preflight Plan Editor & Per-Step Toggle Control
+#[test]
+fn spec_agt_09_chalkboard_preflight_plan_editor_and_step_toggles() {
+    use nanikaai::agent_plan::{
+        build_plan_hub_script, demo_preflight_plan, load_plan_draft_from, MAX_PLAN_STEPS,
+    };
+    use nanikaai::agent_secretary::{
+        acquire_test_lock, add_preflight_custom_step, cancel_preflight_plan,
+        current_agent_snapshot, execute_staged_preflight_plan, render_chalkboard_into,
+        select_all_preflight_steps, set_agent_storage_dir, set_preflight_step_enabled,
+        stage_custom_preflight_plan, stage_preset_preflight_plan, toggle_preflight_step,
+        AgentBoardSnapshot, AgentMission, ChalkboardClickAction, MissionStatus, SecretaryPreset,
+        StepPermission, StepStatus, CHALKBOARD_LOGICAL_H, CHALKBOARD_LOGICAL_W, CHALKBOARD_MIN_H,
+        CHALKBOARD_MIN_W,
+    };
+    use nanikaai::gui::TextRenderer;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::shell_parser::RgbaBitmap;
+    use nanikaai::slash_commands::{
+        autocomplete_slash_input, parse_slash_command, SLASH_COMMANDS,
+    };
+    use nanikaai::sstp_server::{
+        execute_agent_plan_action_with_dir, start_dual_server, AgentPlanActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::sync::Arc;
+
+    let _guard = acquire_test_lock();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanikaai_spec_agt_09_{}_{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::create_dir_all(&tmp_dir);
+    set_agent_storage_dir(tmp_dir.clone());
+    let _ = cancel_preflight_plan();
+
+    // 1. Slash command /plan (25th command) + Tab autocomplete
+    assert!(SLASH_COMMANDS.len() >= 25);
+    assert!(SLASH_COMMANDS.iter().any(|c| c.name == "plan"));
+    let parsed_plan = parse_slash_command("/플랜 morning").expect("parse /플랜");
+    assert!(parsed_plan.known);
+    assert_eq!(parsed_plan.command, "plan");
+    assert_eq!(parsed_plan.args, "morning");
+    assert_eq!(autocomplete_slash_input("/pl"), Some("/plan ".to_string()));
+
+    // 2. Stage MorningPrep preset -> toggle Step 2 & Step 4 (WriteLocal) OFF -> execute read-only (0 approval gates!)
+    let staged = stage_preset_preflight_plan(SecretaryPreset::MorningPrep, UiLang::Ko);
+    assert!(staged.plan_view);
+    let plan = staged.preflight_plan.as_ref().expect("staged plan");
+    assert_eq!(plan.total_count(), 4);
+    assert_eq!(plan.enabled_count(), 4);
+    assert!(load_plan_draft_from(&tmp_dir).is_some());
+
+    let (after_t2, enabled_2) = toggle_preflight_step(2).expect("toggle step 2");
+    assert!(!enabled_2);
+    assert_eq!(after_t2.preflight_plan.as_ref().unwrap().skipped_count(), 1);
+    let (after_t4, enabled_4) = toggle_preflight_step(4).expect("toggle step 4");
+    assert!(!enabled_4);
+    assert_eq!(after_t4.preflight_plan.as_ref().unwrap().enabled_count(), 2);
+
+    // Execute with Step 4 (WriteLocal) skipped -> completes immediately without WaitingApproval!
+    let executed = execute_staged_preflight_plan(&tmp_dir, None, &[], UiLang::Ko)
+        .expect("execute staged preflight");
+    assert!(!executed.plan_view);
+    assert!(executed.preflight_plan.is_none());
+    assert!(load_plan_draft_from(&tmp_dir).is_none());
+    assert_eq!(executed.mission.status, MissionStatus::Completed);
+    assert!(executed.mission.pending_approval.is_none());
+    assert_eq!(executed.mission.steps[0].status, StepStatus::Done);
+    assert_eq!(executed.mission.steps[1].status, StepStatus::Skipped);
+    assert_eq!(executed.mission.steps[2].status, StepStatus::Done);
+    assert_eq!(executed.mission.steps[3].status, StepStatus::Skipped);
+
+    // 3. Custom plan + secret redaction + zero-enabled execution guard + Sentinel gating when write enabled
+    let syn_tok = ["sk", "-plan-secret-9988776655443322"].concat();
+    let custom_snap = stage_custom_preflight_plan(
+        &format!("릴리스 점검 {syn_tok}"),
+        &[
+            "로컬 상태 점검".to_string(),
+            "[write] 배포 노트 반영".to_string(),
+        ],
+        UiLang::Ko,
+    )
+    .expect("stage custom plan");
+    let custom_p = custom_snap.preflight_plan.as_ref().unwrap();
+    assert!(!custom_p.title.contains(&syn_tok));
+    assert!(custom_p.title.contains("[REDACTED]"));
+
+    let (_, added_step) = add_preflight_custom_step(
+        &format!("토큰 체크 {syn_tok} \\s[9]\\q[bad,1]"),
+        StepPermission::ReadOnly,
+        UiLang::Ko,
+    )
+    .expect("add custom step");
+    assert!(!added_step.title.contains(&syn_tok));
+    assert!(added_step.title.contains("[REDACTED]"));
+    assert!(!added_step.title.contains("\\s[9]"));
+
+    // Disable all steps -> execute MUST fail
+    for sid in [1usize, 2, 3] {
+        let _ = set_preflight_step_enabled(sid, false).expect("disable step");
+    }
+    assert!(execute_staged_preflight_plan(&tmp_dir, None, &[], UiLang::Ko).is_err());
+
+    // Select all -> execute with [write] step enabled -> triggers Sentinel WaitingApproval!
+    let _ = select_all_preflight_steps().expect("select all");
+    let gated = execute_staged_preflight_plan(&tmp_dir, None, &[], UiLang::Ko)
+        .expect("execute gated custom plan");
+    assert_eq!(gated.mission.status, MissionStatus::WaitingApproval);
+    assert!(gated.mission.pending_approval.is_some());
+
+    // 4. Zero-scroll balloon hub & Chalkboard non-overlap verification at 680x500 AND min 520x400
+    let demo_plan = demo_preflight_plan(UiLang::Ko);
+    for hub in [
+        build_plan_hub_script(None, UiLang::Ko),
+        build_plan_hub_script(Some(&demo_plan), UiLang::Ko),
+        build_plan_hub_script(Some(&demo_plan), UiLang::Ja),
+        build_plan_hub_script(Some(&demo_plan), UiLang::En),
+    ] {
+        assert!(!hub.contains('✕'));
+        assert!(!hub.contains('✗'));
+        assert!(!hub.contains("]\\n\\q["));
+    }
+
+    let rects_overlap = |a: nanikaai::agent_secretary::LogicalRect,
+                         b: nanikaai::agent_secretary::LogicalRect|
+     -> bool {
+        a.w > 0.0
+            && a.h > 0.0
+            && b.w > 0.0
+            && b.h > 0.0
+            && a.x < b.x + b.w
+            && a.x + a.w > b.x
+            && a.y < b.y + b.h
+            && a.y + a.h > b.y
+    };
+    let plan_cb_snap = AgentBoardSnapshot {
+        mission: AgentMission::default(),
+        engineer_mode_auto: false,
+        recent_audit: Vec::new(),
+        always_allowed: vec!["clipboard_triage_apply".to_string()],
+        history_count: 2,
+        history_index: None,
+        viewing_history: false,
+        history_pos: 1,
+        history_total: 2,
+        security_view: false,
+        audit_total: 2,
+        redacted_audit_count: 1,
+        inbox_view: false,
+        inbox_unread_only: false,
+        inbox_unread_count: 2,
+        inbox_pending_count: 1,
+        inbox_items: Vec::new(),
+        plan_view: true,
+        preflight_plan: Some(demo_plan.clone()),
+    };
+    let mut tr = TextRenderer::new();
+    let mut bmp = RgbaBitmap::new_transparent(16, 16);
+    for (w, h) in [
+        (CHALKBOARD_LOGICAL_W, CHALKBOARD_LOGICAL_H),
+        (CHALKBOARD_MIN_W, CHALKBOARD_MIN_H),
+    ] {
+        let hit =
+            render_chalkboard_into(&mut bmp, &plan_cb_snap, &mut tr, w, h, 1.0, UiLang::Ko, false);
+        assert!(!rects_overlap(hit.plan_toggle, hit.inbox_toggle));
+        assert!(!rects_overlap(hit.inbox_toggle, hit.security_toggle));
+        assert!(!rects_overlap(hit.security_toggle, hit.md_copy));
+        assert!(!rects_overlap(hit.md_copy, hit.close));
+        assert_eq!(
+            hit.hit_test((hit.plan_toggle.x + 10.0) as f64, (hit.plan_toggle.y + 10.0) as f64),
+            ChalkboardClickAction::TogglePlanView
+        );
+        let exec_r = hit.plan_execute.expect("plan_execute rect");
+        let reset_r = hit.plan_select_all.expect("plan_select_all rect");
+        let cancel_r = hit.plan_cancel.expect("plan_cancel rect");
+        assert!(!rects_overlap(exec_r, reset_r));
+        assert!(!rects_overlap(reset_r, cancel_r));
+        assert_eq!(
+            hit.hit_test((exec_r.x + 10.0) as f64, (exec_r.y + 10.0) as f64),
+            ChalkboardClickAction::PlanExecute
+        );
+        assert_eq!(
+            hit.hit_test((reset_r.x + 10.0) as f64, (reset_r.y + 10.0) as f64),
+            ChalkboardClickAction::PlanSelectAll
+        );
+        assert_eq!(
+            hit.hit_test((cancel_r.x + 10.0) as f64, (cancel_r.y + 10.0) as f64),
+            ChalkboardClickAction::PlanCancel
+        );
+        assert!(!hit.plan_step_toggles.is_empty());
+        let (_, first_step_r) = hit.plan_step_toggles[0];
+        assert!(!rects_overlap(first_step_r, exec_r));
+        assert_eq!(
+            hit.hit_test((first_step_r.x + 15.0) as f64, (first_step_r.y + 10.0) as f64),
+            ChalkboardClickAction::PlanToggleStep(0)
+        );
+    }
+
+    // 5. Live HTTP /api/agent/plan, /api/commands (/plan), and MCP nanikaai_agent_plan (32nd) + nanikaai://agent/plan (25th)
+    struct Agt09Backend(std::path::PathBuf);
+    impl ServerBackend for Agt09Backend {
+        fn get_health(&self) -> Value {
+            json!({"ok": true})
+        }
+        fn get_skins(&self) -> Value {
+            json!({})
+        }
+        fn get_providers(&self) -> Value {
+            json!({})
+        }
+        fn get_settings(&self) -> Value {
+            json!({})
+        }
+        fn on_update_settings(
+            &self,
+            _p: nanikaai::sstp_server::SettingsPatchReq,
+        ) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_agent_plan(&self) -> Value {
+            nanikaai::agent_secretary::current_preflight_plan_json(UiLang::Ko)
+        }
+        fn on_agent_plan_action(&self, req: AgentPlanActionReq) -> Result<Value, String> {
+            execute_agent_plan_action_with_dir(&self.0, &[], UiLang::Ko, req).map(|(v, _)| v)
+        }
+    }
+
+    let _ = cancel_preflight_plan();
+    let mut handle =
+        start_dual_server(Arc::new(Agt09Backend(tmp_dir.clone())), 0, 0).expect("dual server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/agent/plan
+    let get_plan: Value = client
+        .get(format!("{base}/api/agent/plan"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(get_plan["ok"], true);
+    assert_eq!(get_plan["max_steps"].as_u64(), Some(MAX_PLAN_STEPS as u64));
+
+    // POST /api/agent/plan stage preset + toggle step 4 + run
+    let staged_http: Value = client
+        .post(format!("{base}/api/agent/plan"))
+        .json(&json!({ "action": "stage", "preset": "daily_wrapup", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(staged_http["ok"], true);
+    assert_eq!(staged_http["has_staged_plan"], true);
+    assert_eq!(staged_http["plan"]["total_steps"], 4);
+
+    let toggled_http: Value = client
+        .post(format!("{base}/api/agent/plan"))
+        .json(&json!({ "action": "toggle_step", "step_id": 4, "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(toggled_http["ok"], true);
+    assert_eq!(toggled_http["enabled"], false);
+    assert_eq!(toggled_http["plan"]["skipped_steps"], 1);
+
+    let ran_http: Value = client
+        .post(format!("{base}/api/agent/plan"))
+        .json(&json!({ "action": "run", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(ran_http["ok"], true);
+    assert_eq!(ran_http["skipped_steps_executed"], 1);
+    assert_eq!(ran_http["mission"]["status"], "completed");
+
+    // Invalid preset & empty run return HTTP 400
+    let bad_preset = client
+        .post(format!("{base}/api/agent/plan"))
+        .json(&json!({ "action": "stage", "preset": "no_such_preset" }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_preset.status().as_u16(), 400);
+    let run_empty = client
+        .post(format!("{base}/api/agent/plan"))
+        .json(&json!({ "action": "run" }))
+        .send()
+        .unwrap();
+    assert_eq!(run_empty.status().as_u16(), 400);
+
+    // /plan morning via POST /api/commands
+    let slash_stage: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/plan morning", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(slash_stage["ok"], true);
+    assert_eq!(slash_stage["result"]["action"], "stage");
+    assert_eq!(slash_stage["result"]["has_staged_plan"], true);
+
+    // MCP tools/list >= 32, resources/list >= 25, tools/call nanikaai_agent_plan, resources/read nanikaai://agent/plan
+    let mcp_tools: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 701, "method": "tools/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let tools_arr = mcp_tools["result"]["tools"].as_array().unwrap();
+    assert!(tools_arr.len() >= 32);
+    assert!(tools_arr.iter().any(|t| t["name"] == "nanikaai_agent_plan"));
+
+    let mcp_res_list: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 702, "method": "resources/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_arr = mcp_res_list["result"]["resources"].as_array().unwrap();
+    assert!(res_arr.len() >= 25);
+    assert!(res_arr.iter().any(|r| r["uri"] == "nanikaai://agent/plan"));
+
+    let mcp_call: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 703,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_agent_plan",
+                "arguments": { "action": "toggle_step", "step_id": 2, "lang": "ko" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let call_txt = mcp_call["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(call_txt.contains("\"skipped_steps\": 1"));
+
+    let mcp_read: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 704,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://agent/plan" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_read["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(res_txt.contains("\"has_staged_plan\": true"));
+    assert!(res_txt.contains("\"skipped_steps\": 1"));
+
+    let _ = cancel_preflight_plan();
+    assert!(current_agent_snapshot().preflight_plan.is_none());
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_dir);
 }

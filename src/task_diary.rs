@@ -690,6 +690,77 @@ fn fill_rounded_rect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn fill_rounded_rect_excluding(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+    rw: i32,
+    rh: i32,
+    radius: i32,
+    c: [u8; 4],
+    excl: (i32, i32, i32, i32),
+) {
+    if rw <= 0 || rh <= 0 || c[3] == 0 {
+        return;
+    }
+    let (ex0, ey0, ex1, ey1) = excl;
+    if ex0 >= ex1 || ey0 >= ey1 {
+        fill_rounded_rect(buf, w, h, x, y, rw, rh, radius, c);
+        return;
+    }
+    let fill_span_excl = |dst: &mut [u8], sx: i32, sy: i32, sw: i32, sh: i32| {
+        if sw <= 0 || sh <= 0 {
+            return;
+        }
+        let sx1 = sx + sw;
+        let sy1 = sy + sh;
+        if sx1 <= ex0 || sx >= ex1 || sy1 <= ey0 || sy >= ey1 {
+            fill_rect(dst, w, h, sx, sy, sw, sh, c);
+            return;
+        }
+        if sy < ey0 {
+            fill_rect(dst, w, h, sx, sy, sw, ey0 - sy, c);
+        }
+        if sy1 > ey1 {
+            fill_rect(dst, w, h, sx, ey1, sw, sy1 - ey1, c);
+        }
+        let my0 = sy.max(ey0);
+        let my1 = sy1.min(ey1);
+        if my1 > my0 {
+            if sx < ex0 {
+                fill_rect(dst, w, h, sx, my0, ex0 - sx, my1 - my0, c);
+            }
+            if sx1 > ex1 {
+                fill_rect(dst, w, h, ex1, my0, sx1 - ex1, my1 - my0, c);
+            }
+        }
+    };
+    let r = radius.min(rw / 2).min(rh / 2).max(0);
+    if r == 0 {
+        fill_span_excl(buf, x, y, rw, rh);
+        return;
+    }
+    let mid_h = rh - 2 * r;
+    if mid_h > 0 {
+        fill_span_excl(buf, x, y + r, rw, mid_h);
+    }
+    let r2 = (r as i64) * (r as i64);
+    for dy_i in 0..r {
+        let dy = (r - dy_i) as i64;
+        let rem = (r2 - dy * dy).max(0) as f64;
+        let dx = (rem.sqrt().floor() as i32).min(r);
+        let inset = (r - dx).max(0);
+        let span_w = rw - 2 * inset;
+        if span_w > 0 {
+            fill_span_excl(buf, x + inset, y + dy_i, span_w, 1);
+            fill_span_excl(buf, x + inset, y + rh - 1 - dy_i, span_w, 1);
+        }
+    }
+}
+
 fn draw_text_line(
     canvas: &mut RgbaBitmap,
     text_renderer: &mut TextRenderer,
@@ -888,11 +959,17 @@ pub fn render_diary_into(
     let left_text_w = m.left_text_w;
     let right_text_w = m.right_text_w;
 
-    // 1. Soft outer drop shadow
+    // 1. Soft outer drop shadow (skip opaque leather cover core overwritten in Step 2)
+    let excl_cover = (
+        sc(10.0 + 14.0),
+        sc(10.0 + 14.0),
+        sc(10.0 + cover_w - 14.0),
+        sc(10.0 + cover_h - 14.0),
+    );
     for i in (1..=6).rev() {
         let pad = i as f32 * 2.0;
         let alpha = (18 - i * 2).max(2) as u8;
-        fill_rounded_rect(
+        fill_rounded_rect_excluding(
             &mut rgba,
             w,
             h,
@@ -902,6 +979,7 @@ pub fn render_diary_into(
             sc((cover_h - 2.0) + pad * 0.8),
             sc(16.0),
             [28, 20, 14, alpha],
+            excl_cover,
         );
     }
 

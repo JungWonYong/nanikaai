@@ -709,6 +709,10 @@ pub struct AgentBoardSnapshot {
     pub inbox_pending_count: usize,
     #[serde(default)]
     pub inbox_items: Vec<crate::agent_inbox::InboxEntry>,
+    #[serde(default)]
+    pub plan_view: bool,
+    #[serde(default)]
+    pub preflight_plan: Option<crate::agent_plan::PreflightPlan>,
 }
 
 #[derive(Debug, Clone)]
@@ -740,6 +744,8 @@ struct AgentRuntime {
     security_view: bool,
     inbox_view: bool,
     inbox_unread_only: bool,
+    plan_view: bool,
+    preflight_plan: Option<crate::agent_plan::PreflightPlan>,
     storage_dir: Option<PathBuf>,
     last_exported_markdown: Option<String>,
     seq: u64,
@@ -825,6 +831,8 @@ impl AgentRuntime {
             inbox_unread_count,
             inbox_pending_count,
             inbox_items,
+            plan_view: self.plan_view,
+            preflight_plan: self.preflight_plan.clone(),
         }
     }
 
@@ -849,6 +857,7 @@ impl AgentRuntime {
         self.mission = new_mission;
         self.history_cursor = None;
         self.security_view = false;
+        self.plan_view = false;
         if matches!(
             self.mission.status,
             MissionStatus::Completed | MissionStatus::Cancelled | MissionStatus::Failed
@@ -1092,12 +1101,15 @@ pub fn set_agent_storage_dir(dir: PathBuf) {
     let audit = load_audit_log_from(&dir);
     let policy = load_policy_from(&dir);
     let history = load_mission_history_from(&dir);
+    let draft_plan = crate::agent_plan::load_plan_draft_from(&dir);
     let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
     g.storage_dir = Some(dir);
     g.audit = audit;
     g.always_allowed = policy;
     g.history = history;
     g.history_cursor = None;
+    g.preflight_plan = draft_plan;
+    g.plan_view = false;
 }
 
 /// Step through persisted Chalkboard mission history (`delta > 0` = older, `delta < 0` = newer / Live).
@@ -1233,10 +1245,12 @@ pub fn build_mission_history_balloon_script(lang: UiLang) -> String {
         ),
     };
     for (idx, m) in g.history.iter().take(3).enumerate() {
-        let lbl = esc(&truncate_chars(&m.title, 24));
+        let lbl = esc(&truncate_chars(&m.title, 24))
+            .replace('[', "(")
+            .replace(']', ")");
         let st = m.status.label(lang);
         out.push_str(&format!(
-            "\\q[#{idx_disp} [{st}] {lbl},__agent_hist_{idx}__]",
+            "\\q[#{idx_disp} ({st}) {lbl},__agent_hist_{idx}__]",
             idx_disp = idx + 1
         ));
     }
@@ -1331,6 +1345,7 @@ pub fn set_security_view(enabled: bool) -> AgentBoardSnapshot {
         g.security_view = enabled;
         if enabled {
             g.inbox_view = false;
+            g.plan_view = false;
         }
         g.snapshot()
     };
@@ -1345,6 +1360,7 @@ pub fn toggle_security_view() -> AgentBoardSnapshot {
         g.security_view = !g.security_view;
         if g.security_view {
             g.inbox_view = false;
+            g.plan_view = false;
         }
         g.snapshot()
     };
@@ -1359,6 +1375,7 @@ pub fn set_inbox_view(enabled: bool) -> AgentBoardSnapshot {
         g.inbox_view = enabled;
         if enabled {
             g.security_view = false;
+            g.plan_view = false;
         }
         g.snapshot()
     };
@@ -1373,6 +1390,7 @@ pub fn toggle_inbox_view() -> AgentBoardSnapshot {
         g.inbox_view = !g.inbox_view;
         if g.inbox_view {
             g.security_view = false;
+            g.plan_view = false;
         }
         g.snapshot()
     };
@@ -1389,6 +1407,1014 @@ pub fn toggle_inbox_unread_only() -> AgentBoardSnapshot {
     };
     notify_agent_changed(false);
     snap
+}
+
+/// Enable or disable the Chalkboard's Preflight Plan Editor view (`SPEC-AGT-09`).
+/// When enabling and no plan is staged yet, automatically stages `MorningPrep` so the checklist is immediately interactive.
+pub fn set_plan_view(enabled: bool, lang: UiLang) -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.plan_view = enabled;
+        if enabled {
+            g.security_view = false;
+            g.inbox_view = false;
+            if g.preflight_plan.is_none() {
+                g.seq += 1;
+                let plan = crate::agent_plan::build_preset_preflight_plan(
+                    SecretaryPreset::MorningPrep,
+                    lang,
+                    g.seq,
+                );
+                if let Some(ref dir) = g.storage_dir {
+                    let _ = crate::agent_plan::save_plan_draft_to(dir, Some(&plan));
+                }
+                g.preflight_plan = Some(plan);
+            }
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(enabled);
+    snap
+}
+
+/// Toggle the Chalkboard's Preflight Plan Editor view (`SPEC-AGT-09`).
+pub fn toggle_plan_view(lang: UiLang) -> AgentBoardSnapshot {
+    let currently = {
+        let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.plan_view
+    };
+    set_plan_view(!currently, lang)
+}
+
+/// Stage one of the 4 built-in Secretary presets as an interactive Preflight Plan (`SPEC-AGT-09`).
+pub fn stage_preset_preflight_plan(preset: SecretaryPreset, lang: UiLang) -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.seq += 1;
+        let plan = crate::agent_plan::build_preset_preflight_plan(preset, lang, g.seq);
+        let title = plan.title.clone();
+        if let Some(ref dir) = g.storage_dir {
+            let _ = crate::agent_plan::save_plan_draft_to(dir, Some(&plan));
+        }
+        g.preflight_plan = Some(plan);
+        g.plan_view = true;
+        g.security_view = false;
+        g.inbox_view = false;
+        g.record_audit("plan_stage", "staged", &title);
+        g.snapshot()
+    };
+    notify_agent_changed(true);
+    snap
+}
+
+/// Stage a custom multi-step Preflight Plan (`SPEC-AGT-09`).
+pub fn stage_custom_preflight_plan(
+    title: &str,
+    raw_steps: &[String],
+    lang: UiLang,
+) -> Result<AgentBoardSnapshot, String> {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.seq += 1;
+        let plan =
+            crate::agent_plan::build_custom_preflight_plan(title, raw_steps, lang, g.seq)?;
+        let clean_title = plan.title.clone();
+        if let Some(ref dir) = g.storage_dir {
+            let _ = crate::agent_plan::save_plan_draft_to(dir, Some(&plan));
+        }
+        g.preflight_plan = Some(plan);
+        g.plan_view = true;
+        g.security_view = false;
+        g.inbox_view = false;
+        g.record_audit("plan_stage_custom", "staged", &clean_title);
+        g.snapshot()
+    };
+    notify_agent_changed(true);
+    Ok(snap)
+}
+
+/// Toggle include/skip on a staged Preflight Plan step by 1-based `step_id` (`SPEC-AGT-09`).
+pub fn toggle_preflight_step(step_id: usize) -> Result<(AgentBoardSnapshot, bool), String> {
+    let (snap, now_enabled) = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let plan = g
+            .preflight_plan
+            .as_mut()
+            .ok_or_else(|| "No staged preflight plan. Stage a preset or custom plan first.".to_string())?;
+        let now_enabled = crate::agent_plan::toggle_step(plan, step_id)?;
+        let plan_clone = plan.clone();
+        if let Some(ref dir) = g.storage_dir {
+            let _ = crate::agent_plan::save_plan_draft_to(dir, Some(&plan_clone));
+        }
+        let note = format!("step #{step_id} -> {}", if now_enabled { "include" } else { "skip" });
+        g.record_audit("plan_toggle_step", "updated", &note);
+        (g.snapshot(), now_enabled)
+    };
+    notify_agent_changed(false);
+    Ok((snap, now_enabled))
+}
+
+/// Set exact enabled state on a single staged Preflight Plan step (`SPEC-AGT-09`).
+pub fn set_preflight_step_enabled(
+    step_id: usize,
+    enabled: bool,
+) -> Result<AgentBoardSnapshot, String> {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let plan = g
+            .preflight_plan
+            .as_mut()
+            .ok_or_else(|| "No staged preflight plan.".to_string())?;
+        crate::agent_plan::set_step_enabled(plan, step_id, enabled)?;
+        let plan_clone = plan.clone();
+        if let Some(ref dir) = g.storage_dir {
+            let _ = crate::agent_plan::save_plan_draft_to(dir, Some(&plan_clone));
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    Ok(snap)
+}
+
+/// Replace the set of enabled step IDs on the staged Preflight Plan (`SPEC-AGT-09`).
+pub fn set_preflight_steps_enabled(enabled_ids: &[usize]) -> Result<AgentBoardSnapshot, String> {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let plan = g
+            .preflight_plan
+            .as_mut()
+            .ok_or_else(|| "No staged preflight plan.".to_string())?;
+        crate::agent_plan::set_enabled_step_ids(plan, enabled_ids)?;
+        let plan_clone = plan.clone();
+        if let Some(ref dir) = g.storage_dir {
+            let _ = crate::agent_plan::save_plan_draft_to(dir, Some(&plan_clone));
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    Ok(snap)
+}
+
+/// Re-enable every step on the staged Preflight Plan (`SPEC-AGT-09`).
+pub fn select_all_preflight_steps() -> Result<AgentBoardSnapshot, String> {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let plan = g
+            .preflight_plan
+            .as_mut()
+            .ok_or_else(|| "No staged preflight plan.".to_string())?;
+        crate::agent_plan::select_all_steps(plan);
+        let plan_clone = plan.clone();
+        if let Some(ref dir) = g.storage_dir {
+            let _ = crate::agent_plan::save_plan_draft_to(dir, Some(&plan_clone));
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    Ok(snap)
+}
+
+/// Append a user custom step (secret-redacted) to the staged Preflight Plan (`SPEC-AGT-09`).
+pub fn add_preflight_custom_step(
+    title: &str,
+    permission: StepPermission,
+    lang: UiLang,
+) -> Result<(AgentBoardSnapshot, crate::agent_plan::PreflightStep), String> {
+    let (snap, added) = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let plan = g
+            .preflight_plan
+            .as_mut()
+            .ok_or_else(|| "No staged preflight plan. Stage a plan before adding steps.".to_string())?;
+        let added = crate::agent_plan::add_custom_step(plan, title, permission, lang)?;
+        let plan_clone = plan.clone();
+        if let Some(ref dir) = g.storage_dir {
+            let _ = crate::agent_plan::save_plan_draft_to(dir, Some(&plan_clone));
+        }
+        let added_title = added.title.clone();
+        g.record_audit("plan_add_step", "added", &added_title);
+        (g.snapshot(), added)
+    };
+    notify_agent_changed(false);
+    Ok((snap, added))
+}
+
+/// Remove a user-added custom step from the staged Preflight Plan (`SPEC-AGT-09`).
+pub fn remove_preflight_custom_step(step_id: usize) -> Result<AgentBoardSnapshot, String> {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let plan = g
+            .preflight_plan
+            .as_mut()
+            .ok_or_else(|| "No staged preflight plan.".to_string())?;
+        crate::agent_plan::remove_custom_step(plan, step_id)?;
+        let plan_clone = plan.clone();
+        if let Some(ref dir) = g.storage_dir {
+            let _ = crate::agent_plan::save_plan_draft_to(dir, Some(&plan_clone));
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    Ok(snap)
+}
+
+/// Cancel and clear the staged Preflight Plan, returning to the Chalkboard work view (`SPEC-AGT-09`).
+pub fn cancel_preflight_plan() -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let prev_title = g
+            .preflight_plan
+            .take()
+            .map(|p| p.title)
+            .unwrap_or_default();
+        g.plan_view = false;
+        if let Some(ref dir) = g.storage_dir {
+            let _ = crate::agent_plan::save_plan_draft_to(dir, None);
+        }
+        if !prev_title.is_empty() {
+            g.record_audit("plan_cancel", "cancelled", &prev_title);
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Return structured JSON status of the current Preflight Plan (`SPEC-AGT-09`).
+pub fn current_preflight_plan_json(lang: UiLang) -> Value {
+    let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+    crate::agent_plan::plan_status_json(g.preflight_plan.as_ref(), g.plan_view, lang)
+}
+
+fn skipped_preflight_note(lang: UiLang) -> String {
+    match lang {
+        UiLang::Ko => "프리플라이트에서 건너뜀".to_string(),
+        UiLang::Ja => "プリフライトでスキップ".to_string(),
+        UiLang::En => "Skipped in Preflight".to_string(),
+    }
+}
+
+/// Execute ONLY the enabled steps of the currently staged Preflight Plan (`SPEC-AGT-09`).
+/// Disabled steps are genuinely skipped and recorded as `StepStatus::Skipped` in the resulting
+/// mission, Mission History (`SPEC-AGT-05`), and Delegation Inbox (`SPEC-AGT-08`).
+pub fn execute_staged_preflight_plan(
+    config_dir: &Path,
+    clipboard_text: Option<&str>,
+    knowledge_folders: &[String],
+    lang: UiLang,
+) -> Result<AgentBoardSnapshot, String> {
+    let plan = {
+        let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.preflight_plan
+            .clone()
+            .ok_or_else(|| "No staged preflight plan to execute.".to_string())?
+    };
+    if plan.enabled_count() == 0 {
+        return Err("At least one step must be enabled before running the plan.".to_string());
+    }
+
+    let now = now_stamp();
+    let skip_note = skipped_preflight_note(lang);
+    let skipped_cnt = plan.skipped_count();
+    let enabled_cnt = plan.enabled_count();
+    let total_cnt = plan.total_count();
+
+    let (mut steps, mut summary_lines, mut mission_status, mut pending, mut deferred, preset_id) =
+        match plan.preset {
+            Some(SecretaryPreset::MorningPrep) => {
+                let run_s1 = plan.is_template_step_enabled(1);
+                let run_s2 = plan.is_template_step_enabled(2);
+                let run_s3 = plan.is_template_step_enabled(3);
+                let run_s4 = plan.is_template_step_enabled(4);
+
+                let (event_cnt, memo_cnt, focus_min, mut diary_tasks) = if run_s1 || run_s3 || run_s4 {
+                    let briefing = morning_briefing::collect_morning_briefing(config_dir, lang);
+                    let mut tasks = Vec::new();
+                    for ev in briefing.today_events.iter().take(3) {
+                        tasks.push(format!("[{}] {}", ev.time_label, ev.summary));
+                    }
+                    for memo in briefing.open_memos.iter().take(2) {
+                        tasks.push(memo.text.clone());
+                    }
+                    (
+                        briefing.today_events.len(),
+                        briefing.open_memos.len(),
+                        briefing.focus.today_focus_mins,
+                        tasks,
+                    )
+                } else {
+                    (0, 0, 0, Vec::new())
+                };
+                if diary_tasks.is_empty() && (run_s3 || run_s4) {
+                    diary_tasks.push(match lang {
+                        UiLang::Ko => "오늘 핵심 목표 1가지 정하기".to_string(),
+                        UiLang::Ja => "今日の最優先タスクを1つ決める".to_string(),
+                        UiLang::En => "Pick today's #1 priority task".to_string(),
+                    });
+                }
+                let wellness = if run_s2 {
+                    Some(wellness_guard::get_wellness_summary(config_dir, true, 20))
+                } else {
+                    None
+                };
+
+                let auto_allow = {
+                    let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    g.always_allowed.contains("diary_sync")
+                };
+
+                let mut steps = Vec::with_capacity(plan.steps.len());
+                let mut m_status = MissionStatus::Completed;
+                let mut pend: Option<PendingApproval> = None;
+                let mut def: Option<DeferredWriteOp> = None;
+
+                for ps in &plan.steps {
+                    if !ps.enabled {
+                        steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: ps.permission,
+                            status: StepStatus::Skipped,
+                            result: skip_note.clone(),
+                        });
+                        continue;
+                    }
+                    match ps.template_step_id {
+                        Some(1) => steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: StepPermission::ReadOnly,
+                            status: StepStatus::Done,
+                            result: format!("{event_cnt} events / {memo_cnt} memos / {focus_min}m"),
+                        }),
+                        Some(2) => {
+                            let w = wellness.as_ref();
+                            steps.push(MissionStep {
+                                id: ps.id,
+                                title: ps.title.clone(),
+                                detail: ps.detail.clone(),
+                                permission: StepPermission::ReadOnly,
+                                status: StepStatus::Done,
+                                result: format!(
+                                    "today {} / streak {}d",
+                                    w.map(|x| x.today_total).unwrap_or(0),
+                                    w.map(|x| x.streak_days).unwrap_or(0)
+                                ),
+                            });
+                        }
+                        Some(3) => steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: StepPermission::ReadOnly,
+                            status: StepStatus::Done,
+                            result: format!("{} items ready", diary_tasks.len()),
+                        }),
+                        Some(4) => {
+                            if auto_allow {
+                                let _ = task_diary::plan_diary_tasks(&plan.title, &diary_tasks);
+                                steps.push(MissionStep {
+                                    id: ps.id,
+                                    title: ps.title.clone(),
+                                    detail: ps.detail.clone(),
+                                    permission: StepPermission::WriteLocal,
+                                    status: StepStatus::Done,
+                                    result: format!("Saved {} tasks", diary_tasks.len()),
+                                });
+                            } else {
+                                m_status = MissionStatus::WaitingApproval;
+                                let diff_lines: Vec<ApprovalDiffLine> = diary_tasks
+                                    .iter()
+                                    .take(3)
+                                    .map(|t| {
+                                        ApprovalDiffLine::new(
+                                            ApprovalDiffKind::Add,
+                                            &format!("[Task Diary] {t}"),
+                                        )
+                                    })
+                                    .collect();
+                                pend = Some(PendingApproval {
+                                    step_id: ps.id,
+                                    action_key: "diary_sync".to_string(),
+                                    title: ps.title.clone(),
+                                    summary: match lang {
+                                        UiLang::Ko => format!(
+                                            "선택된 프리플라이트 결과 {}건을 작업 일기에 저장할까요?",
+                                            diary_tasks.len()
+                                        ),
+                                        UiLang::Ja => format!(
+                                            "選択プリフライト結果 {}件を作業日記へ保存しますか？",
+                                            diary_tasks.len()
+                                        ),
+                                        UiLang::En => format!(
+                                            "Save {} prioritized items from Preflight to Task Diary?",
+                                            diary_tasks.len()
+                                        ),
+                                    },
+                                    permission: StepPermission::WriteLocal,
+                                    payload_preview: diary_tasks.join(" / "),
+                                    preview_lines: diff_lines,
+                                    reversible: true,
+                                    target_scope: "task_diary".to_string(),
+                                });
+                                def = Some(DeferredWriteOp::CommitDiary {
+                                    title: plan.title.clone(),
+                                    tasks: diary_tasks.clone(),
+                                });
+                                steps.push(MissionStep {
+                                    id: ps.id,
+                                    title: ps.title.clone(),
+                                    detail: ps.detail.clone(),
+                                    permission: StepPermission::WriteLocal,
+                                    status: StepStatus::WaitingApproval,
+                                    result: String::new(),
+                                });
+                            }
+                        }
+                        _ => steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: ps.permission,
+                            status: StepStatus::Done,
+                            result: "OK".to_string(),
+                        }),
+                    }
+                }
+
+                let sums = vec![match lang {
+                    UiLang::Ko => format!(
+                        "프리플라이트 실행: {enabled_cnt}/{total_cnt}단계 포함 · {skipped_cnt}단계 건너뜀"
+                    ),
+                    UiLang::Ja => format!(
+                        "プリフライト実行: {enabled_cnt}/{total_cnt}段階実施・{skipped_cnt}段階スキップ"
+                    ),
+                    UiLang::En => format!(
+                        "Preflight executed: {enabled_cnt}/{total_cnt} enabled · {skipped_cnt} skipped"
+                    ),
+                }];
+                (
+                    steps,
+                    sums,
+                    m_status,
+                    pend,
+                    def,
+                    Some(SecretaryPreset::MorningPrep.id().to_string()),
+                )
+            }
+            Some(SecretaryPreset::ClipboardTriage) => {
+                let raw_clip = clipboard_text.unwrap_or("").trim();
+                let redacted = redact_agent_secrets(raw_clip);
+                let parsed = if redacted.is_empty() {
+                    Err("empty".to_string())
+                } else {
+                    quick_capture::parse_brain_dump(&redacted, Some(&plan.title), CaptureTarget::Auto)
+                };
+                let auto_allow = {
+                    let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    g.always_allowed.contains("quick_capture")
+                };
+                let mut steps = Vec::with_capacity(plan.steps.len());
+                let mut m_status = MissionStatus::Completed;
+                let mut pend: Option<PendingApproval> = None;
+                let mut def: Option<DeferredWriteOp> = None;
+                for ps in &plan.steps {
+                    if !ps.enabled {
+                        steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: ps.permission,
+                            status: StepStatus::Skipped,
+                            result: skip_note.clone(),
+                        });
+                        continue;
+                    }
+                    match ps.template_step_id {
+                        Some(1) => steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: StepPermission::ReadOnly,
+                            status: StepStatus::Done,
+                            result: format!("{} chars inspected", redacted.chars().count()),
+                        }),
+                        Some(2) => {
+                            let res = match &parsed {
+                                Ok(p) => format!("{} tasks / {} memos", p.diary_tasks.len(), p.memo_items.len()),
+                                Err(_) => "0 items (clipboard empty)".to_string(),
+                            };
+                            steps.push(MissionStep {
+                                id: ps.id,
+                                title: ps.title.clone(),
+                                detail: ps.detail.clone(),
+                                permission: StepPermission::ReadOnly,
+                                status: StepStatus::Done,
+                                result: res,
+                            });
+                        }
+                        Some(3) => match &parsed {
+                            Ok(p) if auto_allow => {
+                                let _ = quick_capture::execute_quick_capture(p, config_dir, false);
+                                steps.push(MissionStep {
+                                    id: ps.id,
+                                    title: ps.title.clone(),
+                                    detail: ps.detail.clone(),
+                                    permission: StepPermission::WriteLocal,
+                                    status: StepStatus::Done,
+                                    result: format!(
+                                        "Committed {} tasks / {} memos",
+                                        p.diary_tasks.len(),
+                                        p.memo_items.len()
+                                    ),
+                                });
+                            }
+                            Ok(p) => {
+                                m_status = MissionStatus::WaitingApproval;
+                                pend = Some(PendingApproval {
+                                    step_id: ps.id,
+                                    action_key: "quick_capture".to_string(),
+                                    title: ps.title.clone(),
+                                    summary: match lang {
+                                        UiLang::Ko => format!(
+                                            "추출된 할 일 {}건·메모 {}건을 저장할까요?",
+                                            p.diary_tasks.len(),
+                                            p.memo_items.len()
+                                        ),
+                                        UiLang::Ja => format!(
+                                            "抽出したタスク{}件・メモ{}件を保存しますか？",
+                                            p.diary_tasks.len(),
+                                            p.memo_items.len()
+                                        ),
+                                        UiLang::En => format!(
+                                            "Commit {} tasks and {} memos locally?",
+                                            p.diary_tasks.len(),
+                                            p.memo_items.len()
+                                        ),
+                                    },
+                                    permission: StepPermission::WriteLocal,
+                                    payload_preview: clean_line(&redacted, 100),
+                                    preview_lines: vec![ApprovalDiffLine::new(
+                                        ApprovalDiffKind::Add,
+                                        &format!(
+                                            "{} tasks + {} memos",
+                                            p.diary_tasks.len(),
+                                            p.memo_items.len()
+                                        ),
+                                    )],
+                                    reversible: false,
+                                    target_scope: "diary_and_memos".to_string(),
+                                });
+                                def = Some(DeferredWriteOp::CommitQuickCapture {
+                                    raw_text: redacted.clone(),
+                                    title: plan.title.clone(),
+                                });
+                                steps.push(MissionStep {
+                                    id: ps.id,
+                                    title: ps.title.clone(),
+                                    detail: ps.detail.clone(),
+                                    permission: StepPermission::WriteLocal,
+                                    status: StepStatus::WaitingApproval,
+                                    result: String::new(),
+                                });
+                            }
+                            Err(_) => steps.push(MissionStep {
+                                id: ps.id,
+                                title: ps.title.clone(),
+                                detail: ps.detail.clone(),
+                                permission: StepPermission::WriteLocal,
+                                status: StepStatus::Done,
+                                result: "No clipboard items to write".to_string(),
+                            }),
+                        },
+                        _ => steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: ps.permission,
+                            status: StepStatus::Done,
+                            result: "OK".to_string(),
+                        }),
+                    }
+                }
+                let sums = vec![match lang {
+                    UiLang::Ko => format!(
+                        "클립 정리 프리플라이트: {enabled_cnt}/{total_cnt}단계 실행 · {skipped_cnt}단계 건너뜀"
+                    ),
+                    UiLang::Ja => format!(
+                        "クリップ整理プリフライト: {enabled_cnt}/{total_cnt}実行・{skipped_cnt}スキップ"
+                    ),
+                    UiLang::En => format!(
+                        "Clipboard Triage Preflight: {enabled_cnt}/{total_cnt} run · {skipped_cnt} skipped"
+                    ),
+                }];
+                (
+                    steps,
+                    sums,
+                    m_status,
+                    pend,
+                    def,
+                    Some(SecretaryPreset::ClipboardTriage.id().to_string()),
+                )
+            }
+            Some(SecretaryPreset::KnowledgeAudit) => {
+                let folder_cnt = knowledge_folders.len();
+                let (doc_cnt, chunk_cnt) = if plan.is_template_step_enabled(2) && !knowledge_folders.is_empty() {
+                    let idx = local_rag::get_or_refresh_knowledge_index(knowledge_folders, false);
+                    (idx.stats.file_count, idx.stats.chunk_count)
+                } else {
+                    (0, 0)
+                };
+                let mut steps = Vec::with_capacity(plan.steps.len());
+                for ps in &plan.steps {
+                    if !ps.enabled {
+                        steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: ps.permission,
+                            status: StepStatus::Skipped,
+                            result: skip_note.clone(),
+                        });
+                        continue;
+                    }
+                    let res = match ps.template_step_id {
+                        Some(1) => format!("{folder_cnt} folders"),
+                        Some(2) => format!("{doc_cnt} docs / {chunk_cnt} chunks"),
+                        Some(3) => "OK (0 writes)".to_string(),
+                        _ => "OK".to_string(),
+                    };
+                    steps.push(MissionStep {
+                        id: ps.id,
+                        title: ps.title.clone(),
+                        detail: ps.detail.clone(),
+                        permission: ps.permission,
+                        status: StepStatus::Done,
+                        result: res,
+                    });
+                }
+                let sums = vec![match lang {
+                    UiLang::Ko => format!(
+                        "지식 점검 프리플라이트 완료 ({enabled_cnt}/{total_cnt} 실행 · {skipped_cnt} 건너뜀)"
+                    ),
+                    UiLang::Ja => format!(
+                        "ノート点検プリフライト完了（{enabled_cnt}/{total_cnt} 実行・{skipped_cnt} スキップ）"
+                    ),
+                    UiLang::En => format!(
+                        "Knowledge Audit Preflight done ({enabled_cnt}/{total_cnt} run · {skipped_cnt} skipped)"
+                    ),
+                }];
+                (
+                    steps,
+                    sums,
+                    MissionStatus::Completed,
+                    None,
+                    None,
+                    Some(SecretaryPreset::KnowledgeAudit.id().to_string()),
+                )
+            }
+            Some(SecretaryPreset::DailyWrapup) => {
+                let focus = focus_stats::current_focus_summary();
+                let wellness = wellness_guard::get_wellness_summary(config_dir, true, 20);
+                let diary = task_diary::current_diary();
+                let done_tasks = diary.completed_count();
+                let total_tasks = diary.tasks.len();
+                let wrapup_md = format!(
+                    "# Daily Wrap-up ({})\n\n- Focus: {}m ({} sessions, {}d streak)\n- 20-20-20 Wellness: {} completed\n- Task Diary: {}/{} completed\n",
+                    wellness.today_date,
+                    focus.today_focus_mins,
+                    focus.today_sessions,
+                    focus.current_streak_days,
+                    wellness.today_total,
+                    done_tasks,
+                    total_tasks
+                );
+                let auto_allow = {
+                    let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    g.always_allowed.contains("wrapup_export")
+                };
+                let mut steps = Vec::with_capacity(plan.steps.len());
+                let mut m_status = MissionStatus::Completed;
+                let mut pend: Option<PendingApproval> = None;
+                let mut def: Option<DeferredWriteOp> = None;
+                for ps in &plan.steps {
+                    if !ps.enabled {
+                        steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: ps.permission,
+                            status: StepStatus::Skipped,
+                            result: skip_note.clone(),
+                        });
+                        continue;
+                    }
+                    match ps.template_step_id {
+                        Some(1) => steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: StepPermission::ReadOnly,
+                            status: StepStatus::Done,
+                            result: format!("{}m ({}d streak)", focus.today_focus_mins, focus.current_streak_days),
+                        }),
+                        Some(2) => steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: StepPermission::ReadOnly,
+                            status: StepStatus::Done,
+                            result: format!("{} done", wellness.today_total),
+                        }),
+                        Some(3) => steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: StepPermission::ReadOnly,
+                            status: StepStatus::Done,
+                            result: format!("{done_tasks}/{total_tasks} tasks"),
+                        }),
+                        Some(4) => {
+                            if auto_allow {
+                                steps.push(MissionStep {
+                                    id: ps.id,
+                                    title: ps.title.clone(),
+                                    detail: ps.detail.clone(),
+                                    permission: StepPermission::WriteLocal,
+                                    status: StepStatus::Done,
+                                    result: "Ready for clipboard".to_string(),
+                                });
+                            } else {
+                                m_status = MissionStatus::WaitingApproval;
+                                pend = Some(PendingApproval {
+                                    step_id: ps.id,
+                                    action_key: "wrapup_export".to_string(),
+                                    title: ps.title.clone(),
+                                    summary: match lang {
+                                        UiLang::Ko => "하루 마감 Markdown 리포트를 생성해 내보낼까요?".to_string(),
+                                        UiLang::Ja => "1日の締めMarkdownレポートを出力しますか？".to_string(),
+                                        UiLang::En => "Export Daily Wrap-up Markdown report?".to_string(),
+                                    },
+                                    permission: StepPermission::WriteLocal,
+                                    payload_preview: format!("Focus {}m · Tasks {done_tasks}/{total_tasks}", focus.today_focus_mins),
+                                    preview_lines: vec![ApprovalDiffLine::new(
+                                        ApprovalDiffKind::Add,
+                                        &format!("[Clipboard] Daily Wrap-up ({}m focus)", focus.today_focus_mins),
+                                    )],
+                                    reversible: true,
+                                    target_scope: "clipboard".to_string(),
+                                });
+                                def = Some(DeferredWriteOp::ExportWrapupMarkdown {
+                                    markdown: wrapup_md.clone(),
+                                });
+                                steps.push(MissionStep {
+                                    id: ps.id,
+                                    title: ps.title.clone(),
+                                    detail: ps.detail.clone(),
+                                    permission: StepPermission::WriteLocal,
+                                    status: StepStatus::WaitingApproval,
+                                    result: String::new(),
+                                });
+                            }
+                        }
+                        _ => steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: ps.permission,
+                            status: StepStatus::Done,
+                            result: "OK".to_string(),
+                        }),
+                    }
+                }
+                let sums = vec![match lang {
+                    UiLang::Ko => format!(
+                        "하루 마감 프리플라이트: {enabled_cnt}/{total_cnt}단계 실행 · {skipped_cnt}단계 건너뜀"
+                    ),
+                    UiLang::Ja => format!(
+                        "1日締めプリフライト: {enabled_cnt}/{total_cnt}実行・{skipped_cnt}スキップ"
+                    ),
+                    UiLang::En => format!(
+                        "Daily Wrap-up Preflight: {enabled_cnt}/{total_cnt} run · {skipped_cnt} skipped"
+                    ),
+                }];
+                (
+                    steps,
+                    sums,
+                    m_status,
+                    pend,
+                    def,
+                    Some(SecretaryPreset::DailyWrapup.id().to_string()),
+                )
+            }
+            None => {
+                // Custom multi-step Preflight Plan
+                let mut steps = Vec::with_capacity(plan.steps.len());
+                let mut m_status = MissionStatus::Completed;
+                let mut pend: Option<PendingApproval> = None;
+                let mut def: Option<DeferredWriteOp> = None;
+                let always = {
+                    let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    g.always_allowed.clone()
+                };
+                for ps in &plan.steps {
+                    if !ps.enabled {
+                        steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: ps.permission,
+                            status: StepStatus::Skipped,
+                            result: skip_note.clone(),
+                        });
+                        continue;
+                    }
+                    let act_key = if ps.permission == StepPermission::ExternalCall {
+                        "custom_plan_external"
+                    } else {
+                        "custom_plan_write"
+                    };
+                    if ps.permission.requires_approval()
+                        && !always.contains(act_key)
+                        && pend.is_none()
+                    {
+                        m_status = MissionStatus::WaitingApproval;
+                        pend = Some(PendingApproval {
+                            step_id: ps.id,
+                            action_key: act_key.to_string(),
+                            title: ps.title.clone(),
+                            summary: match lang {
+                                UiLang::Ko => format!("커스텀 플랜 단계 '{}' 실행을 승인할까요?", ps.title),
+                                UiLang::Ja => format!("カスタム計画「{}」の実行を承認しますか？", ps.title),
+                                UiLang::En => format!("Approve custom plan step '{}'?", ps.title),
+                            },
+                            permission: ps.permission,
+                            payload_preview: ps.title.clone(),
+                            preview_lines: vec![ApprovalDiffLine::new(
+                                if ps.permission == StepPermission::ExternalCall {
+                                    ApprovalDiffKind::External
+                                } else {
+                                    ApprovalDiffKind::Modify
+                                },
+                                &ps.title,
+                            )],
+                            reversible: ps.permission != StepPermission::ExternalCall,
+                            target_scope: if ps.permission == StepPermission::ExternalCall {
+                                "external".to_string()
+                            } else {
+                                "local".to_string()
+                            },
+                        });
+                        def = Some(DeferredWriteOp::GenericAck {
+                            ok_note: "Approved custom preflight step".to_string(),
+                        });
+                        steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: ps.permission,
+                            status: StepStatus::WaitingApproval,
+                            result: String::new(),
+                        });
+                    } else {
+                        steps.push(MissionStep {
+                            id: ps.id,
+                            title: ps.title.clone(),
+                            detail: ps.detail.clone(),
+                            permission: ps.permission,
+                            status: if pend.is_some() {
+                                StepStatus::Pending
+                            } else {
+                                StepStatus::Done
+                            },
+                            result: if pend.is_some() {
+                                String::new()
+                            } else {
+                                "OK".to_string()
+                            },
+                        });
+                    }
+                }
+                let sums = vec![match lang {
+                    UiLang::Ko => format!(
+                        "커스텀 프리플라이트 실행: {enabled_cnt}/{total_cnt}단계 포함 · {skipped_cnt}단계 건너뜀"
+                    ),
+                    UiLang::Ja => format!(
+                        "カスタム計画実行: {enabled_cnt}/{total_cnt}段階含む・{skipped_cnt}段階スキップ"
+                    ),
+                    UiLang::En => format!(
+                        "Custom Preflight executed: {enabled_cnt}/{total_cnt} included · {skipped_cnt} skipped"
+                    ),
+                }];
+                (steps, sums, m_status, pend, def, None)
+            }
+        };
+
+    // If a preset plan ALSO had an enabled custom WriteLocal/ExternalCall step and no approval yet, gate it!
+    if pending.is_none() {
+        let always = {
+            let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+            g.always_allowed.clone()
+        };
+        for ps in plan.custom_steps().filter(|s| s.enabled && s.permission.requires_approval()) {
+            let act_key = if ps.permission == StepPermission::ExternalCall {
+                "custom_plan_external"
+            } else {
+                "custom_plan_write"
+            };
+            if !always.contains(act_key) {
+                if let Some(st) = steps.iter_mut().find(|s| s.id == ps.id) {
+                    st.status = StepStatus::WaitingApproval;
+                    st.result.clear();
+                }
+                mission_status = MissionStatus::WaitingApproval;
+                pending = Some(PendingApproval {
+                    step_id: ps.id,
+                    action_key: act_key.to_string(),
+                    title: ps.title.clone(),
+                    summary: match lang {
+                        UiLang::Ko => format!("추가 단계 '{}' 실행을 승인할까요?", ps.title),
+                        UiLang::Ja => format!("追加ステップ「{}」を承認しますか？", ps.title),
+                        UiLang::En => format!("Approve added step '{}'?", ps.title),
+                    },
+                    permission: ps.permission,
+                    payload_preview: ps.title.clone(),
+                    preview_lines: vec![ApprovalDiffLine::new(
+                        if ps.permission == StepPermission::ExternalCall {
+                            ApprovalDiffKind::External
+                        } else {
+                            ApprovalDiffKind::Modify
+                        },
+                        &ps.title,
+                    )],
+                    reversible: ps.permission != StepPermission::ExternalCall,
+                    target_scope: "local".to_string(),
+                });
+                deferred = Some(DeferredWriteOp::GenericAck {
+                    ok_note: "Approved added preflight step".to_string(),
+                });
+                break;
+            }
+        }
+    }
+
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.seq += 1;
+        let seq = g.seq;
+        g.preflight_plan = None;
+        g.plan_view = false;
+        if let Some(ref dir) = g.storage_dir {
+            let _ = crate::agent_plan::save_plan_draft_to(dir, None);
+        }
+        g.set_new_mission(AgentMission {
+            id: format!("preflight-run-{seq}"),
+            preset_id,
+            title: plan.title.clone(),
+            status: mission_status,
+            started_at: now.clone(),
+            updated_at: now,
+            steps,
+            pending_approval: pending,
+            summary_lines: std::mem::take(&mut summary_lines),
+        });
+        g.deferred_op = deferred;
+        g.record_audit(
+            "plan_execute",
+            if mission_status == MissionStatus::WaitingApproval {
+                "waiting_approval"
+            } else {
+                "completed"
+            },
+            &format!("{} ({enabled_cnt}/{total_cnt}, skipped {skipped_cnt})", plan.title),
+        );
+        let inbox_sev = if mission_status == MissionStatus::WaitingApproval {
+            crate::agent_inbox::InboxSeverity::PendingApproval
+        } else {
+            crate::agent_inbox::InboxSeverity::Completed
+        };
+        let inbox_summary = match lang {
+            UiLang::Ko => format!("프리플라이트 {enabled_cnt}/{total_cnt}단계 실행 (건너뜀 {skipped_cnt}단계)"),
+            UiLang::Ja => format!("プリフライト {enabled_cnt}/{total_cnt}実行（スキップ {skipped_cnt}）"),
+            UiLang::En => format!("Preflight ran {enabled_cnt}/{total_cnt} steps ({skipped_cnt} skipped)"),
+        };
+        let _ = crate::agent_inbox::push_global_inbox_item(
+            crate::agent_inbox::InboxSource::Mission,
+            inbox_sev,
+            &plan.title,
+            &inbox_summary,
+            if mission_status == MissionStatus::WaitingApproval {
+                "/do risk"
+            } else {
+                "/plan"
+            },
+        );
+        g.snapshot()
+    };
+    notify_agent_changed(true);
+    Ok(snap)
 }
 
 /// Revoke a single Sentinel Always-Allow rule by `action_key` (`SPEC-AGT-06`).
@@ -3030,6 +4056,11 @@ pub struct ChalkboardHitMap {
     pub md_copy: LogicalRect,
     pub security_toggle: LogicalRect,
     pub inbox_toggle: LogicalRect,
+    pub plan_toggle: LogicalRect,
+    pub plan_step_toggles: Vec<(usize, LogicalRect)>,
+    pub plan_execute: Option<LogicalRect>,
+    pub plan_select_all: Option<LogicalRect>,
+    pub plan_cancel: Option<LogicalRect>,
     pub inbox_filter_toggle: Option<LogicalRect>,
     pub inbox_mark_all_read: Option<LogicalRect>,
     pub inbox_mark_read: Vec<(u64, LogicalRect)>,
@@ -3053,6 +4084,11 @@ pub enum ChalkboardClickAction {
     CopyMarkdown,
     ToggleSecurityView,
     ToggleInboxView,
+    TogglePlanView,
+    PlanToggleStep(usize),
+    PlanExecute,
+    PlanSelectAll,
+    PlanCancel,
     InboxToggleUnreadFilter,
     InboxMarkAllRead,
     InboxMarkRead(usize),
@@ -3084,6 +4120,29 @@ impl ChalkboardHitMap {
         }
         if self.inbox_toggle.contains(lx, ly) {
             return ChalkboardClickAction::ToggleInboxView;
+        }
+        if self.plan_toggle.contains(lx, ly) {
+            return ChalkboardClickAction::TogglePlanView;
+        }
+        if let Some(r) = self.plan_execute {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::PlanExecute;
+            }
+        }
+        if let Some(r) = self.plan_select_all {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::PlanSelectAll;
+            }
+        }
+        if let Some(r) = self.plan_cancel {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::PlanCancel;
+            }
+        }
+        for (idx, (_, r)) in self.plan_step_toggles.iter().enumerate() {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::PlanToggleStep(idx);
+            }
         }
         if let Some(r) = self.inbox_filter_toggle {
             if r.contains(lx, ly) {
@@ -3189,11 +4248,17 @@ pub fn render_chalkboard_into(
     let board_w = lw - frame_t * 2.0;
     let board_h = lh - frame_t * 2.0 - tray_h + 4.0;
 
-    // 1. Soft outer drop shadow
+    // 1. Soft outer drop shadow (skip opaque inner frame box overwritten in Step 2: ~92% fewer blends)
+    let excl_frame = (
+        sc(4.0 + 11.0),
+        sc(4.0 + 11.0),
+        sc(lw - 4.0 - 11.0),
+        sc(lh - 8.0 - 11.0),
+    );
     for i in (1..=5).rev() {
         let pad = i as f32 * 2.0;
         let alpha = (20 - i * 3).max(3) as u8;
-        fill_rounded_rect(
+        fill_rounded_rect_excluding(
             &mut canvas.data,
             w,
             h,
@@ -3203,11 +4268,18 @@ pub fn render_chalkboard_into(
             sc((lh - 10.0) + pad * 0.7),
             sc(14.0),
             [18, 14, 10, alpha],
+            excl_frame,
         );
     }
 
-    // 2. Warm oak wooden outer frame + inner highlight bevel
-    fill_rounded_rect(
+    // 2. Warm oak wooden outer frame + inner highlight bevel (skip slate interior overwritten in Step 3)
+    let excl_board = (
+        sc(board_x + 4.0),
+        sc(board_y + 4.0),
+        sc(board_x + board_w - 4.0),
+        sc(board_y + board_h - 4.0),
+    );
+    fill_rounded_rect_excluding(
         &mut canvas.data,
         w,
         h,
@@ -3217,8 +4289,9 @@ pub fn render_chalkboard_into(
         sc(lh - 12.0),
         sc(11.0),
         [106, 68, 40, 255],
+        excl_board,
     );
-    fill_rounded_rect(
+    fill_rounded_rect_excluding(
         &mut canvas.data,
         w,
         h,
@@ -3228,6 +4301,7 @@ pub fn render_chalkboard_into(
         sc(lh - 18.0),
         sc(9.0),
         [146, 98, 58, 255],
+        excl_board,
     );
     fill_rect(
         &mut canvas.data,
@@ -3241,7 +4315,7 @@ pub fn render_chalkboard_into(
     );
 
     // 3. Dark slate-green chalkboard interior with zero-alloc fixed-point vignette
-    fill_rounded_rect(
+    fill_rounded_rect_excluding(
         &mut canvas.data,
         w,
         h,
@@ -3251,6 +4325,7 @@ pub fn render_chalkboard_into(
         sc(board_h + 4.0),
         sc(6.0),
         [16, 36, 27, 255],
+        excl_board,
     );
     let bx0 = sc(board_x).max(0) as u32;
     let by0 = sc(board_y).max(0) as u32;
@@ -3290,7 +4365,7 @@ pub fn render_chalkboard_into(
         }
     }
 
-    // 4. Header controls: Close [×] + Copy [📋 MD] + Sentinel Security [🛡 N] + Delegation Inbox [📥 N]
+    // 4. Header controls: Close [×] + Copy [📋 MD] + Sentinel [🛡 N] + Inbox [📥 N] + Plan [📝]
     let close_rect = LogicalRect {
         x: board_x + board_w - 32.0,
         y: board_y + 10.0,
@@ -3298,23 +4373,36 @@ pub fn render_chalkboard_into(
         h: 24.0,
     };
     let md_rect = LogicalRect {
-        x: close_rect.x - 58.0,
+        x: close_rect.x - 52.0,
         y: board_y + 10.0,
-        w: 52.0,
+        w: 48.0,
         h: 24.0,
     };
-    let sec_w = if snap.security_view { 56.0 } else { 46.0 };
+    let sec_w = if snap.security_view { 52.0 } else { 44.0 };
     let sec_rect = LogicalRect {
-        x: md_rect.x - 5.0 - sec_w,
+        x: md_rect.x - 4.0 - sec_w,
         y: board_y + 10.0,
         w: sec_w,
         h: 24.0,
     };
-    let inbox_w = if snap.inbox_view { 56.0 } else { 46.0 };
+    let inbox_w = if snap.inbox_view { 52.0 } else { 44.0 };
     let inbox_rect = LogicalRect {
-        x: sec_rect.x - 5.0 - inbox_w,
+        x: sec_rect.x - 4.0 - inbox_w,
         y: board_y + 10.0,
         w: inbox_w,
+        h: 24.0,
+    };
+    let plan_w = if snap.plan_view {
+        54.0
+    } else if snap.preflight_plan.is_some() {
+        50.0
+    } else {
+        44.0
+    };
+    let plan_rect = LogicalRect {
+        x: inbox_rect.x - 4.0 - plan_w,
+        y: board_y + 10.0,
+        w: plan_w,
         h: 24.0,
     };
     fill_rounded_rect(
@@ -3441,19 +4529,64 @@ pub fn render_chalkboard_into(
         [255, 248, 236, 255],
     );
 
-    // 4.5. Header Mission History Pager ([◀] pos/N [▶]) when archived missions exist and not in Security/Inbox view
+    let plan_bg = if snap.plan_view {
+        [52, 116, 148, 240]
+    } else if snap.preflight_plan.is_some() {
+        [66, 126, 86, 240]
+    } else {
+        [44, 84, 66, 220]
+    };
+    let plan_lbl = if snap.plan_view {
+        match lang {
+            UiLang::Ko => "← 작업".to_string(),
+            UiLang::Ja => "← 作業".to_string(),
+            UiLang::En => "← Work".to_string(),
+        }
+    } else if let Some(ref p) = snap.preflight_plan {
+        format!("📝{}/{}", p.enabled_count(), p.total_count())
+    } else {
+        match lang {
+            UiLang::Ko => "📝플랜".to_string(),
+            UiLang::Ja => "📝計画".to_string(),
+            UiLang::En => "📝Plan".to_string(),
+        }
+    };
+    fill_rounded_rect(
+        &mut canvas.data,
+        w,
+        h,
+        sc(plan_rect.x),
+        sc(plan_rect.y),
+        sc(plan_rect.w),
+        sc(plan_rect.h),
+        sc(5.0),
+        plan_bg,
+    );
+    draw_chalk_text(
+        canvas,
+        text_renderer,
+        &plan_lbl,
+        sc(plan_rect.x + 4.0),
+        sc(plan_rect.y + 4.5),
+        (plan_rect.w - 5.0) * s,
+        10.5 * s,
+        [255, 250, 236, 255],
+    );
+
+    // 4.5. Header Mission History Pager ([◀] pos/N [▶]) when archived missions exist and not in sub-views
     let mut hist_prev_rect: Option<LogicalRect> = None;
     let mut hist_next_rect: Option<LogicalRect> = None;
     let mut hist_live_rect: Option<LogicalRect> = None;
     let controls_left_x = if !snap.security_view
         && !snap.inbox_view
+        && !snap.plan_view
         && snap.history_total > 0
     {
         let btn_w = 18.0;
         let mid_w = 32.0;
         let gap = 2.0;
         let next_r = LogicalRect {
-            x: inbox_rect.x - 4.0 - btn_w,
+            x: plan_rect.x - 4.0 - btn_w,
             y: board_y + 10.0,
             w: btn_w,
             h: 24.0,
@@ -3558,13 +4691,19 @@ pub fn render_chalkboard_into(
         );
         prev_r.x
     } else {
-        inbox_rect.x
+        plan_rect.x
     };
 
     // 5. Chalkboard Header Title & Mission Status Pill
     let inner_x = board_x + 18.0;
     let inner_w = board_w - 36.0;
-    let header_title = if snap.inbox_view {
+    let header_title = if snap.plan_view {
+        match lang {
+            UiLang::Ko => "📝 위임 플랜 프리플라이트 편집기",
+            UiLang::Ja => "📝 委任プラン プリフライト編集",
+            UiLang::En => "📝 Preflight Plan Editor",
+        }
+    } else if snap.inbox_view {
         match lang {
             UiLang::Ko => "📥 위임 알림 통합 인박스",
             UiLang::Ja => "📥 委任通知インボックス",
@@ -3584,7 +4723,21 @@ pub fn render_chalkboard_into(
         }
     };
     let mission = &snap.mission;
-    let status_txt = if snap.inbox_view {
+    let status_txt = if snap.plan_view {
+        if let Some(ref p) = snap.preflight_plan {
+            match lang {
+                UiLang::Ko => format!("[선택 {}/{}]", p.enabled_count(), p.total_count()),
+                UiLang::Ja => format!("[選択 {}/{}]", p.enabled_count(), p.total_count()),
+                UiLang::En => format!("[Plan {}/{}]", p.enabled_count(), p.total_count()),
+            }
+        } else {
+            match lang {
+                UiLang::Ko => "[대기]".to_string(),
+                UiLang::Ja => "[待機]".to_string(),
+                UiLang::En => "[Ready]".to_string(),
+            }
+        }
+    } else if snap.inbox_view {
         match lang {
             UiLang::Ko => format!("[미확인 {}건]", snap.inbox_unread_count),
             UiLang::Ja => format!("[未確認 {}件]", snap.inbox_unread_count),
@@ -3605,7 +4758,17 @@ pub fn render_chalkboard_into(
     } else {
         format!("[{}]", mission.status.label(lang))
     };
-    let status_col = if snap.inbox_view {
+    let status_col = if snap.plan_view {
+        if snap
+            .preflight_plan
+            .as_ref()
+            .is_some_and(|p| p.enabled_count() == 0)
+        {
+            [255, 162, 152, 255]
+        } else {
+            [168, 246, 198, 255]
+        }
+    } else if snap.inbox_view {
         if snap.inbox_pending_count > 0 {
             [255, 198, 128, 255]
         } else if snap.inbox_unread_count > 0 {
@@ -3631,8 +4794,8 @@ pub fn render_chalkboard_into(
         }
     };
 
-    let status_w = if snap.security_view || snap.inbox_view || snap.viewing_history {
-        90.0
+    let status_w = if snap.security_view || snap.inbox_view || snap.plan_view || snap.viewing_history {
+        86.0
     } else {
         76.0
     };
@@ -3679,6 +4842,11 @@ pub fn render_chalkboard_into(
         md_copy: md_rect,
         security_toggle: sec_rect,
         inbox_toggle: inbox_rect,
+        plan_toggle: plan_rect,
+        plan_step_toggles: Vec::new(),
+        plan_execute: None,
+        plan_select_all: None,
+        plan_cancel: None,
         inbox_filter_toggle: None,
         inbox_mark_all_read: None,
         inbox_mark_read: Vec::new(),
@@ -3706,7 +4874,358 @@ pub fn render_chalkboard_into(
         header_drag_h: board_y + 42.0,
     };
 
-    if snap.inbox_view {
+    if snap.plan_view {
+        // === SPEC-AGT-09: Inline Multi-Step Preflight Plan Editor & Per-Step Checklist ===
+        let plan_hdr_y = board_y + 50.0;
+        let action_bar_y = presets_y - 36.0;
+        if let Some(ref plan) = snap.preflight_plan {
+            let highest_risk = plan.highest_enabled_risk();
+            let (risk_bg, risk_fg) = highest_risk.pill_colors();
+            let risk_pill_w = 88.0;
+            let risk_pill_r = LogicalRect {
+                x: inner_x + inner_w - risk_pill_w,
+                y: plan_hdr_y - 1.0,
+                w: risk_pill_w,
+                h: 22.0,
+            };
+            fill_rounded_rect(
+                &mut canvas.data,
+                w,
+                h,
+                sc(risk_pill_r.x),
+                sc(risk_pill_r.y),
+                sc(risk_pill_r.w),
+                sc(risk_pill_r.h),
+                sc(5.0),
+                risk_bg,
+            );
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                highest_risk.label(lang),
+                sc(risk_pill_r.x + 6.0),
+                sc(risk_pill_r.y + 3.5),
+                (risk_pill_r.w - 10.0) * s,
+                10.2 * s,
+                risk_fg,
+            );
+
+            let plan_hdr_txt = match lang {
+                UiLang::Ko => format!(
+                    "▸ {}  (선택 {}/{} · 건너뜀 {})",
+                    truncate_chars(&plan.title, 26),
+                    plan.enabled_count(),
+                    plan.total_count(),
+                    plan.skipped_count()
+                ),
+                UiLang::Ja => format!(
+                    "▸ {}  (選択 {}/{}・スキップ {})",
+                    truncate_chars(&plan.title, 24),
+                    plan.enabled_count(),
+                    plan.total_count(),
+                    plan.skipped_count()
+                ),
+                UiLang::En => format!(
+                    "▸ {}  ({}/{} on · {} skip)",
+                    truncate_chars(&plan.title, 26),
+                    plan.enabled_count(),
+                    plan.total_count(),
+                    plan.skipped_count()
+                ),
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                &plan_hdr_txt,
+                sc(inner_x),
+                sc(plan_hdr_y + 1.0),
+                (risk_pill_r.x - inner_x - 8.0).max(120.0) * s,
+                12.2 * s,
+                [255, 232, 152, 255],
+            );
+
+            let hint_txt = match lang {
+                UiLang::Ko => "각 단계를 클릭해 [✓] 포함 / [-] 건너뛰기를 토글하고 아래 프리셋 칩으로 다른 플랜을 불러올 수 있습니다.",
+                UiLang::Ja => "各ステップをクリックして [✓] 実行 / [-] スキップを切替、下段プリセットで別プランへ変更できます。",
+                UiLang::En => "Click any step row to toggle [✓] Include / [-] Skip, or pick a preset chip below to stage another plan.",
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                hint_txt,
+                sc(inner_x),
+                sc(plan_hdr_y + 22.0),
+                inner_w * s,
+                10.2 * s,
+                [188, 224, 206, 230],
+            );
+
+            let list_y = plan_hdr_y + 42.0;
+            let avail_h = (action_bar_y - 8.0 - list_y).max(60.0);
+            let max_visible = (avail_h / 34.0).floor().clamp(1.0, 6.0) as usize;
+            let vis_count = plan.steps.len().min(max_visible).max(1);
+            let row_h = (avail_h / vis_count as f32).clamp(34.0, 48.0);
+
+            for (idx, step) in plan.steps.iter().take(max_visible).enumerate() {
+                let ry = list_y + idx as f32 * row_h;
+                let row_rect = LogicalRect {
+                    x: inner_x - 2.0,
+                    y: ry,
+                    w: inner_w + 4.0,
+                    h: (row_h - 5.0).max(28.0),
+                };
+                let row_bg = if step.enabled {
+                    if step.permission.requires_approval() {
+                        [46, 62, 46, 232]
+                    } else {
+                        [32, 66, 50, 228]
+                    }
+                } else {
+                    [24, 44, 36, 185]
+                };
+                fill_rounded_rect(
+                    &mut canvas.data,
+                    w,
+                    h,
+                    sc(row_rect.x),
+                    sc(row_rect.y),
+                    sc(row_rect.w),
+                    sc(row_rect.h),
+                    sc(6.0),
+                    row_bg,
+                );
+                hit.plan_step_toggles.push((step.id, row_rect));
+
+                // Checkbox badge: [✓] or [-]
+                let chk_w = 34.0;
+                let chk_r = LogicalRect {
+                    x: row_rect.x + 6.0,
+                    y: row_rect.y + ((row_rect.h - 22.0) * 0.5).max(3.0),
+                    w: chk_w,
+                    h: 22.0,
+                };
+                fill_rounded_rect(
+                    &mut canvas.data,
+                    w,
+                    h,
+                    sc(chk_r.x),
+                    sc(chk_r.y),
+                    sc(chk_r.w),
+                    sc(chk_r.h),
+                    sc(4.0),
+                    if step.enabled {
+                        [44, 132, 82, 240]
+                    } else {
+                        [62, 74, 68, 210]
+                    },
+                );
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    if step.enabled { "[✓]" } else { "[-]" },
+                    sc(chk_r.x + 5.0),
+                    sc(chk_r.y + 3.0),
+                    (chk_r.w - 6.0) * s,
+                    11.0 * s,
+                    if step.enabled {
+                        [242, 255, 246, 255]
+                    } else {
+                        [186, 200, 192, 225]
+                    },
+                );
+
+                // Right-aligned permission + risk pill
+                let (s_risk_bg, s_risk_fg) = if step.enabled {
+                    step.risk_level.pill_colors()
+                } else {
+                    ([54, 66, 60, 195], [176, 190, 182, 215])
+                };
+                let perm_w = 96.0;
+                let perm_r = LogicalRect {
+                    x: row_rect.x + row_rect.w - perm_w - 6.0,
+                    y: row_rect.y + ((row_rect.h - 20.0) * 0.5).max(4.0),
+                    w: perm_w,
+                    h: 20.0,
+                };
+                fill_rounded_rect(
+                    &mut canvas.data,
+                    w,
+                    h,
+                    sc(perm_r.x),
+                    sc(perm_r.y),
+                    sc(perm_r.w),
+                    sc(perm_r.h),
+                    sc(4.0),
+                    s_risk_bg,
+                );
+                let perm_lbl = if step.enabled {
+                    format!("{}·{}", step.permission.badge(lang), step.risk_level.short_code())
+                } else {
+                    match lang {
+                        UiLang::Ko => "건너뜀·SKIP".to_string(),
+                        UiLang::Ja => "スキップ".to_string(),
+                        UiLang::En => "SKIPPED".to_string(),
+                    }
+                };
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    &perm_lbl,
+                    sc(perm_r.x + 5.0),
+                    sc(perm_r.y + 3.0),
+                    (perm_r.w - 8.0) * s,
+                    9.8 * s,
+                    s_risk_fg,
+                );
+
+                // Step title & optional detail
+                let text_x = chk_r.x + chk_r.w + 8.0;
+                let text_w = (perm_r.x - text_x - 8.0).max(110.0);
+                let custom_tag = if step.custom { "★ " } else { "" };
+                let title_line = format!("{custom_tag}{}. {}", step.id, step.title);
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    &title_line,
+                    sc(text_x),
+                    sc(row_rect.y + if row_rect.h >= 38.0 { 4.5 } else { 7.5 }),
+                    text_w * s,
+                    11.5 * s,
+                    if step.enabled {
+                        [248, 252, 244, 255]
+                    } else {
+                        [168, 184, 176, 200]
+                    },
+                );
+                if row_rect.h >= 38.0 && !step.detail.is_empty() {
+                    draw_chalk_text(
+                        canvas,
+                        text_renderer,
+                        &truncate_chars(&step.detail, 42),
+                        sc(text_x),
+                        sc(row_rect.y + 21.5),
+                        text_w * s,
+                        9.8 * s,
+                        if step.enabled {
+                            [184, 224, 204, 225]
+                        } else {
+                            [146, 162, 154, 175]
+                        },
+                    );
+                }
+            }
+
+            // Bottom inline action bar: [▶ 선택 단계 실행 (N/M)] [↺ 전체 선택] [× 취소]
+            let btn_h = 26.0;
+            let gap = 8.0;
+            let cancel_w = 76.0;
+            let reset_w = 96.0;
+            let exec_w = (inner_w - cancel_w - reset_w - gap * 2.0).max(160.0);
+            let exec_r = LogicalRect {
+                x: inner_x,
+                y: action_bar_y,
+                w: exec_w,
+                h: btn_h,
+            };
+            let reset_r = LogicalRect {
+                x: exec_r.x + exec_r.w + gap,
+                y: action_bar_y,
+                w: reset_w,
+                h: btn_h,
+            };
+            let cancel_r = LogicalRect {
+                x: reset_r.x + reset_r.w + gap,
+                y: action_bar_y,
+                w: cancel_w,
+                h: btn_h,
+            };
+            let can_run = plan.enabled_count() > 0;
+            hit.plan_execute = Some(exec_r);
+            hit.plan_select_all = Some(reset_r);
+            hit.plan_cancel = Some(cancel_r);
+            let exec_lbl = if can_run {
+                match lang {
+                    UiLang::Ko => format!("▶ 선택 단계 실행 ({}/{})", plan.enabled_count(), plan.total_count()),
+                    UiLang::Ja => format!("▶ 選択ステップ実行 ({}/{})", plan.enabled_count(), plan.total_count()),
+                    UiLang::En => format!("▶ Run Selected ({}/{})", plan.enabled_count(), plan.total_count()),
+                }
+            } else {
+                match lang {
+                    UiLang::Ko => "▶ 1개 이상 선택 필요".to_string(),
+                    UiLang::Ja => "▶ 1件以上選択が必要".to_string(),
+                    UiLang::En => "▶ Select >= 1 step".to_string(),
+                }
+            };
+            draw_chalk_button(
+                canvas,
+                text_renderer,
+                exec_r,
+                &exec_lbl,
+                if can_run {
+                    [44, 134, 82, 245]
+                } else {
+                    [72, 82, 76, 200]
+                },
+                [246, 255, 248, 255],
+                s,
+            );
+            let reset_lbl = match lang {
+                UiLang::Ko => "↺ 전체 선택",
+                UiLang::Ja => "↺ 全て選択",
+                UiLang::En => "↺ Select All",
+            };
+            draw_chalk_button(
+                canvas,
+                text_renderer,
+                reset_r,
+                reset_lbl,
+                [56, 102, 128, 235],
+                [240, 250, 255, 255],
+                s,
+            );
+            let cancel_lbl = match lang {
+                UiLang::Ko => "× 취소",
+                UiLang::Ja => "× 取消",
+                UiLang::En => "× Cancel",
+            };
+            draw_chalk_button(
+                canvas,
+                text_renderer,
+                cancel_r,
+                cancel_lbl,
+                [132, 58, 56, 235],
+                [255, 242, 242, 255],
+                s,
+            );
+        } else {
+            fill_rounded_rect(
+                &mut canvas.data,
+                w,
+                h,
+                sc(inner_x - 2.0),
+                sc(plan_hdr_y + 10.0),
+                sc(inner_w + 4.0),
+                sc(54.0),
+                sc(7.0),
+                [28, 66, 48, 220],
+            );
+            let empty_msg = match lang {
+                UiLang::Ko => "아래 프리셋 칩을 눌러 실행 전 단계별 [✓]/[-] 체크리스트를 열어보세요.",
+                UiLang::Ja => "下のプリセットを押すと実行前ステップ選択チェックリストが開きます。",
+                UiLang::En => "Click any preset chip below to stage an interactive preflight checklist.",
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                empty_msg,
+                sc(inner_x + 8.0),
+                sc(plan_hdr_y + 24.0),
+                (inner_w - 16.0) * s,
+                11.8 * s,
+                [196, 244, 212, 255],
+            );
+        }
+    } else if snap.inbox_view {
         // === SPEC-AGT-08: Inline Delegation Notification Inbox & Unread Digest ===
         let inbox_hdr_y = board_y + 50.0;
         let pending_u = snap
@@ -4924,6 +6443,83 @@ fn fill_rounded_rect(
         if span_w > 0 {
             fill_rect(rgba, w, h, x + inset, y + dy_i, span_w, 1, color);
             fill_rect(rgba, w, h, x + inset, y + rh - 1 - dy_i, span_w, 1, color);
+        }
+    }
+}
+
+/// Same visual output as `fill_rounded_rect`, but skips the guaranteed-overwritten inner rectangle
+/// `(ex0, ey0, ex1, ey1)` to eliminate millions of redundant shadow/frame pixel blends.
+#[allow(clippy::too_many_arguments)]
+fn fill_rounded_rect_excluding(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+    rw: i32,
+    rh: i32,
+    radius: i32,
+    color: [u8; 4],
+    excl: (i32, i32, i32, i32),
+) {
+    if rw <= 0 || rh <= 0 || color[3] == 0 {
+        return;
+    }
+    let (ex0, ey0, ex1, ey1) = excl;
+    if ex0 >= ex1 || ey0 >= ey1 {
+        fill_rounded_rect(rgba, w, h, x, y, rw, rh, radius, color);
+        return;
+    }
+    let fill_span_excl = |buf: &mut [u8], sx: i32, sy: i32, sw: i32, sh: i32| {
+        if sw <= 0 || sh <= 0 {
+            return;
+        }
+        let sx1 = sx + sw;
+        let sy1 = sy + sh;
+        if sx1 <= ex0 || sx >= ex1 || sy1 <= ey0 || sy >= ey1 {
+            fill_rect(buf, w, h, sx, sy, sw, sh, color);
+            return;
+        }
+        // Top strip above exclusion
+        if sy < ey0 {
+            fill_rect(buf, w, h, sx, sy, sw, ey0 - sy, color);
+        }
+        // Bottom strip below exclusion
+        if sy1 > ey1 {
+            fill_rect(buf, w, h, sx, ey1, sw, sy1 - ey1, color);
+        }
+        // Middle left/right strips flanking exclusion
+        let my0 = sy.max(ey0);
+        let my1 = sy1.min(ey1);
+        if my1 > my0 {
+            if sx < ex0 {
+                fill_rect(buf, w, h, sx, my0, ex0 - sx, my1 - my0, color);
+            }
+            if sx1 > ex1 {
+                fill_rect(buf, w, h, ex1, my0, sx1 - ex1, my1 - my0, color);
+            }
+        }
+    };
+
+    let r = radius.max(0).min(rw / 2).min(rh / 2);
+    if r == 0 {
+        fill_span_excl(rgba, x, y, rw, rh);
+        return;
+    }
+    let mid_h = rh - 2 * r;
+    if mid_h > 0 {
+        fill_span_excl(rgba, x, y + r, rw, mid_h);
+    }
+    let r2 = (r as i64) * (r as i64);
+    for dy_i in 0..r {
+        let dy = (r - dy_i) as i64;
+        let rem = (r2 - dy * dy).max(0) as f64;
+        let dx = (rem.sqrt().floor() as i32).min(r);
+        let inset = (r - dx).max(0);
+        let span_w = rw - 2 * inset;
+        if span_w > 0 {
+            fill_span_excl(rgba, x + inset, y + dy_i, span_w, 1);
+            fill_span_excl(rgba, x + inset, y + rh - 1 - dy_i, span_w, 1);
         }
     }
 }

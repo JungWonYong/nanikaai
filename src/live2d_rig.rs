@@ -1,13 +1,10 @@
-use regex::Regex;
+use crate::builtin_tools::is_sensitive_path;
+use crate::dialogue_parser::Scope;
+use crate::shell_parser::RgbaBitmap;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
-
-use crate::builtin_tools::is_sensitive_path;
-use crate::dialogue_parser::Scope;
-use crate::shell_parser::RgbaBitmap;
 
 pub const MAX_SIDECAR_PARTS: usize = 32;
 pub const MIN_CANVAS_DIM: u32 = 16;
@@ -393,6 +390,16 @@ pub fn discover_sidecar_dir(
 }
 
 pub fn validate_safe_rel_asset_path(sidecar_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let canon_base = fs::canonicalize(sidecar_dir)
+        .map_err(|e| format!("Cannot canonicalize sidecar base: {e}"))?;
+    validate_safe_rel_asset_path_with_base(sidecar_dir, &canon_base, rel)
+}
+
+fn validate_safe_rel_asset_path_with_base(
+    sidecar_dir: &Path,
+    canon_base: &Path,
+    rel: &str,
+) -> Result<PathBuf, String> {
     let trimmed = rel.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("Empty or NUL path in sidecar".to_string());
@@ -401,9 +408,8 @@ pub fn validate_safe_rel_asset_path(sidecar_dir: &Path, rel: &str) -> Result<Pat
     if rel_norm.starts_with('/') || rel_norm.starts_with("\\\\") {
         return Err(format!("Absolute path rejected in sidecar: {rel}"));
     }
-    static DRIVE_RE: OnceLock<Regex> = OnceLock::new();
-    let drive_re = DRIVE_RE.get_or_init(|| Regex::new(r"^[A-Za-z]:").unwrap());
-    if drive_re.is_match(&rel_norm) {
+    let nb = rel_norm.as_bytes();
+    if nb.len() >= 2 && nb[0].is_ascii_alphabetic() && nb[1] == b':' {
         return Err(format!("Drive-qualified path rejected in sidecar: {rel}"));
     }
     let rel_path = Path::new(&rel_norm);
@@ -422,11 +428,9 @@ pub fn validate_safe_rel_asset_path(sidecar_dir: &Path, rel: &str) -> Result<Pat
     if is_sensitive_path(&joined) {
         return Err(format!("Sensitive target path blocked in sidecar: {rel}"));
     }
-    let canon_base = fs::canonicalize(sidecar_dir)
-        .map_err(|e| format!("Cannot canonicalize sidecar base: {e}"))?;
     let canon_file = fs::canonicalize(&joined)
         .map_err(|e| format!("Missing sidecar asset '{rel}': {e}"))?;
-    if !canon_file.starts_with(&canon_base) {
+    if !canon_file.starts_with(canon_base) {
         return Err(format!("Sidecar path escape rejected: {rel}"));
     }
     if !canon_file.is_file() {
@@ -620,9 +624,12 @@ fn load_character_rig_inner(
         }
     }
 
+    let canon_base = fs::canonicalize(sidecar_dir)
+        .map_err(|e| format!("Cannot canonicalize sidecar base: {e}"))?;
+    let mut aux_decode_cache: HashMap<PathBuf, RgbaBitmap> = HashMap::new();
     let mut layers = Vec::with_capacity(ordered.len());
     for (idx, p) in ordered.into_iter().enumerate() {
-        let tex_path = validate_safe_rel_asset_path(sidecar_dir, &p.texture)?;
+        let tex_path = validate_safe_rel_asset_path_with_base(sidecar_dir, &canon_base, &p.texture)?;
         let mut current_bitmap = if p.dynamic_patch.is_some() {
             load_rgba_file(&tex_path)?
         } else if lazy_static_parts {
@@ -646,24 +653,36 @@ fn load_character_rig_inner(
                 None
             };
             let (mask_alpha, mask_size) = if let Some(ref mp) = dp.mask_texture {
-                let mp_abs = validate_safe_rel_asset_path(sidecar_dir, mp)?;
-                let bmp = load_rgba_file(&mp_abs)?;
-                let (roi_a, sz) = crop_alpha_roi(&bmp, dp.rect_px, 255);
+                let mp_abs = validate_safe_rel_asset_path_with_base(sidecar_dir, &canon_base, mp)?;
+                if !aux_decode_cache.contains_key(&mp_abs) {
+                    let bmp = load_rgba_file(&mp_abs)?;
+                    aux_decode_cache.insert(mp_abs.clone(), bmp);
+                }
+                let bmp = &aux_decode_cache[&mp_abs];
+                let (roi_a, sz) = crop_alpha_roi(bmp, dp.rect_px, 255);
                 (Some(roi_a), sz)
             } else {
                 (None, (0, 0))
             };
             let ref_bitmap = if let Some(ref rp) = dp.ref_texture {
-                let rp_abs = validate_safe_rel_asset_path(sidecar_dir, rp)?;
-                let bmp = load_rgba_file(&rp_abs)?;
-                Some(crop_rgba_roi(&bmp, dp.rect_px))
+                let rp_abs = validate_safe_rel_asset_path_with_base(sidecar_dir, &canon_base, rp)?;
+                if !aux_decode_cache.contains_key(&rp_abs) {
+                    let bmp = load_rgba_file(&rp_abs)?;
+                    aux_decode_cache.insert(rp_abs.clone(), bmp);
+                }
+                let bmp = &aux_decode_cache[&rp_abs];
+                Some(crop_rgba_roi(bmp, dp.rect_px))
             } else {
                 None
             };
             let (exclude_alpha, exclude_size) = if let Some(ref ep) = dp.exclude_mask_texture {
-                let ep_abs = validate_safe_rel_asset_path(sidecar_dir, ep)?;
-                let bmp = load_rgba_file(&ep_abs)?;
-                let (roi_a, sz) = crop_alpha_roi(&bmp, dp.rect_px, 0);
+                let ep_abs = validate_safe_rel_asset_path_with_base(sidecar_dir, &canon_base, ep)?;
+                if !aux_decode_cache.contains_key(&ep_abs) {
+                    let bmp = load_rgba_file(&ep_abs)?;
+                    aux_decode_cache.insert(ep_abs.clone(), bmp);
+                }
+                let bmp = &aux_decode_cache[&ep_abs];
+                let (roi_a, sz) = crop_alpha_roi(bmp, dp.rect_px, 0);
                 (Some(roi_a), sz)
             } else {
                 (None, (0, 0))
@@ -746,13 +765,14 @@ fn load_character_rig_inner(
 
     // Eagerly validate every override path (SPEC-L2D-02) while deferring PNG decode until activated
     // and deduplicating shared target PNGs across multiple surface IDs.
+    drop(aux_decode_cache);
     let mut surface_overrides = HashMap::new();
     for (sid_str, rel_path) in &spec.surface_overrides {
         let sid = sid_str
             .trim()
             .parse::<i32>()
             .map_err(|_| format!("Invalid surface_overrides key '{sid_str}' in sidecar"))?;
-        let abs = validate_safe_rel_asset_path(sidecar_dir, rel_path)?;
+        let abs = validate_safe_rel_asset_path_with_base(sidecar_dir, &canon_base, rel_path)?;
         surface_overrides.insert(sid, abs);
     }
 

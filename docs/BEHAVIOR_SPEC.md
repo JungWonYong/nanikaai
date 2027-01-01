@@ -1,7 +1,7 @@
 # 何か藍 (`NanikaAi`) — 現行動作仕様および自動検証基準 (`BEHAVIOR_SPEC`)
 
-- **Document Version**: `v1.42.0`
-- **Target Software**: `nanikaai` `v0.1.38+`
+- **Document Version**: `v1.43.0`
+- **Target Software**: `nanikaai` `v0.1.40+`
 - **Purpose**: テスト実行前の機密・個人情報・AI指示配置境界検査（Phase 0）、改修後の自動動作確認テスト（`cargo test` / `--smoke-test` / 静的監査）における合否基準、変更内容に応じた検証ティアおよび結果報告様式を定義する。
 
 ---
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 現行動作仕様および判定基準一覧（75 項目）
+## 2. 現行動作仕様および判定基準一覧（76 項目）
 
 | 仕様 ID | 領域 | 期待される現行動作（仕様） | 合格基準（パス条件） | 検証手段 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -99,6 +99,7 @@
 | `SPEC-AI-12` | ローカルワークスペース コンテキストアンカー＆プロジェクトピン固定ハブ（`src/workspace_anchor.rs`） | 100% Safe Rust・外部プロセス起動ゼロの完全オフラインモジュールで、よく作業するローカル Git/文書プロジェクトフォルダを最大 16 件まで `~/.nanikaai/workspace_anchors.json` へ原子的保存し、安全ファイル I/O のみで Git ブランチ・技術スタック・ファイル/文書数を自動検出すること。アクティブアンカーの要約を `<untrusted_data source="workspace_anchor">` 隔離で AI システムプロンプトへ自動注入し、オフライン RAG 連携およびフォルダ整理ドライランと 1 クリック連動する。機密ディレクトリ（`.ssh`/`.aws`/`.env`/OS システム領域）およびシークレット含有メモ/タグを `400` 遮断し、UI/Markdown/MCP 応答ではホーム短縮 `display_path` のみ露出する。無スクロール 2 ページ吹き出しハブ（`__workspace_hub__` / `__workspace_list__`）、23 種目 `/workspace` スラッシュコマンド（`Tab` 自動補完）、右クリック/トレイツールメニュー、HTTP `GET/POST /api/workspace`、および MCP 30 ツール目 `nanikaai_workspace`・22 リソース目 `nanikaai://workspace` を提供すること | 機密パス/シークレット `400` 遮断、Git ブランチ/スタック/ファイル数検出、AI システムプロンプト注入、MCP 生パス非露出、無スクロール吹き出し（`\q` 間改行ゼロ・`U+2715` ゼロ）、`/workspace` 解析＆`Tab` 補完、HTTP `GET/POST /api/workspace` および MCP 30 ツール・22 リソース全件が PASS すること | `behavior_spec` (`spec_ai_12_workspace_context_anchor_hub_api_slash_and_mcp`) / unit tests |
 | `SPEC-AGT-07` | 黒板 Sentinel 承認カード危険度・信頼度バッジ＆インライン変更プレビュー（`Diff/Impact Preview`、`src/agent_secretary.rs`） | 100% Safe Rust の決定論的評価器（`assess_pending_approval`）により、すべての黒板 Sentinel 承認待機ステップ（朝準備・クリップボード整理・日次締め・フォルダ整理・外部ローカル MCP 呼出・カスタム依頼）へ危険度等級（`LOW`/`MED`/`HIGH`）・信頼度スコア（`0-100`）・復元可否/影響範囲バッジ（`↩ Undo可能`/`💾 ローカル書込`/`🌐 127.0.0.1 MCP`/`📋 クリップボード`）およびシークレット自動マスク済み（`[REDACTED]`）のインライン構造化 Diff プレビュー行（`+`/`~`/`!`/`=`）を付与すること。作業黒板承認カード（最小幅 `520x400` 非重畳）へ危険度カラーバッジとダーク Diff プレビュー枠を描画し、吹き出し承認案内（`\q` 間改行ゼロ・`U+2715` ゼロ）・Markdown `diff` ブロック出力・`/do risk` オフライン診断・HTTP `GET/POST /api/agent`（`inspect_approval`・`request_approval` の `preview_lines`/`reversible`/`target_scope` 拡張）・MCP `nanikaai_agent_mission` 拡張および 23 リソース目 `nanikaai://agent/approval` を提供すること | `LOW`/`MED`/`HIGH` 判定・シークレット検出時の信頼度減点＆ `[REDACTED]` 保護、フォルダ整理の `~ src -> bucket/dest` 自動プレビュー、黒板最小 `520x400` 非重畳ヒット判定、無スクロール吹き出し、`/do risk`、HTTP `/api/agent`（正常 `200`・不正 `400`）および MCP `nanikaai_agent_mission`・`nanikaai://agent/approval`（23 リソース）全件が PASS すること | `behavior_spec` (`spec_agt_07_chalkboard_approval_risk_badge_and_inline_diff_preview`) / unit tests |
 | `SPEC-AGT-08` | バックグラウンド委任通知統合インボックス＆未確認完了ダイジェスト（`src/agent_inbox.rs`） | 100% Safe Rust の完全オフラインモジュールにより、予約ルーチン・黒板 Sentinel 承認/完了・ローカルフォルダ整理・外部ローカル MCP 呼出の完了/承認待ち/エラー通知を単一ローカルインボックス（`~/.nanikaai/agent_inbox.json`・最大 64 件・ピン固定保護・`0600` 原子的保存・シークレット自動 `[REDACTED]` マスク）へ統合集約すること。作業黒板ヘッダーに未確認件数バッジ（`[📥 N]`/`[← 作業]`）およびインライン委任インボックスビュー（最小幅 `520x400` 非重畳・重要度カラーバッジ・未確認フィルタ・個別既読/全既読/ピン固定・ダイジェスト Markdown コピー）を提供し、無スクロール吹き出しハブ（`\q` 間改行ゼロ・`U+2715`/`U+2717` ゼロ）、24 種目 `/inbox` スラッシュコマンド（`Tab` 自動補完）、右クリック/トレイメニュー、HTTP `GET/POST /api/inbox`（不正アクション/空タイトル/未指定 ID `400` 遮断）、および MCP 31 ツール目 `nanikaai_inbox`・24 リソース目 `nanikaai://inbox` を提供すること | シークレット自動 `[REDACTED]` 保護、64 件上限時のピン固定保護、重要度優先ダイジェスト（承認待ち→エラー→完了）、作業黒板 `680x500`/`520x400` 非重畳ヒット判定、無スクロール吹き出し、`/inbox` 解析＆`Tab` 補完、HTTP `GET/POST /api/inbox`（正常 `200`・不正 `400`）および MCP 31 ツール・24 リソース全件が PASS すること | `behavior_spec` (`spec_agt_08_delegation_notification_inbox_and_unread_digest`) / unit tests |
+| `SPEC-AGT-09` | 作業黒板 多段階委任プラン事前編集（プリフライト）＆実行前ステップ個別トグル（`src/agent_plan.rs`） | 100% Safe Rust の完全オフラインモジュールにより、4 種の内蔵秘書プリセットおよびカスタム多段階ミッション（最大 8 ステップ・`~/.nanikaai/agent_plan_draft.json` `0600` 原子的保存・シークレット自動 `[REDACTED]` 保護・さくらタグ無害化）を実行前にプリフライト計画としてステージングし、作業黒板インライン編集ビュー（ヘッダー `[📝]` トグル・最小幅 `520x400` 非重畳）でステップ毎の `[✓]` 含む／`[-]` スキップ切替・権限/危険度バッジ確認・カスタムステップ追加・全選択復元・選択ステップのみ実行を行えること。スキップされた書込ステップは実行せず `StepStatus::Skipped` としてミッション履歴および委任インボックスへ正確に記録し、有効ステップ `0` 件の実行は `400` 遮断すること。無スクロール吹き出しハブ（`\q` 間改行ゼロ・`U+2715`/`U+2717` ゼロ）、25 種目 `/plan` スラッシュコマンド（`Tab` 自動補完）、右クリック/トレイメニュー、HTTP `GET/POST /api/agent/plan`、および MCP 32 ツール目 `nanikaai_agent_plan`・25 リソース目 `nanikaai://agent/plan` を提供すること | ステップ個別スキップによる書込ゲート回避および有効時 Sentinel ゲート発火、全ステップ無効時実行拒否（`400`）、シークレット `[REDACTED]` 保護＆タグ無害化、`0600` 原子ドラフト永続化、作業黒板 `680x500`/`520x400` 非重畳ヒット判定、無スクロール吹き出し、`/plan` 解析＆`Tab` 補完、HTTP `GET/POST /api/agent/plan` および MCP 32 ツール・25 リソース全件が PASS すること | `behavior_spec` (`spec_agt_09_chalkboard_preflight_plan_editor_and_step_toggles`) / unit tests |
 
 ---
 

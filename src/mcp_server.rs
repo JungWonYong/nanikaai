@@ -1413,6 +1413,75 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_agent_plan",
+            "description": "Stage, customize, toggle skip/include on individual steps, add secret-redacted custom steps, or execute a multi-step Chalkboard Preflight Plan before delegating work.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "hub", "presets", "stage", "toggle_step", "set_step", "set_steps", "select_all", "add_step", "remove_step", "run", "cancel", "open_chalkboard"],
+                        "description": "Preflight plan action (default: 'status')."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["morning_prep", "clipboard_triage", "knowledge_audit", "daily_wrapup"],
+                        "description": "Built-in Secretary preset to stage."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Custom plan title when staging a custom plan."
+                    },
+                    "steps": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Step titles when staging a custom plan (prefix with [write] or [external] for Sentinel gating)."
+                    },
+                    "step_id": {
+                        "type": "integer",
+                        "description": "1-based step ID for toggle_step, set_step, or remove_step."
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Target enabled state for set_step."
+                    },
+                    "enabled_step_ids": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "Exact list of step IDs to enable for set_steps."
+                    },
+                    "step_title": {
+                        "type": "string",
+                        "description": "Title of a custom step to append via add_step."
+                    },
+                    "permission": {
+                        "type": "string",
+                        "enum": ["read_only", "write_local", "external_call"],
+                        "description": "Permission tier for add_step (default: read_only)."
+                    },
+                    "clipboard_text": {
+                        "type": "string",
+                        "description": "Optional clipboard payload when running clipboard_triage preflight."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, opens the compact Preflight Plan Hub in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1566,6 +1635,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://inbox",
             "name": "Delegation Notification Inbox & Unread Digest",
             "description": "Unified secret-redacted inbox of background routine completions, Sentinel approval requests, folder organizer runs, and external MCP alerts with unread counters and Markdown digest.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://agent/plan",
+            "name": "Chalkboard Multi-Step Preflight Plan",
+            "description": "Currently staged multi-step Preflight Plan (per-step enabled/skip checklist, permission & risk badges, Markdown preview) and available preset catalog.",
             "mimeType": "application/json"
         }),
     ]
@@ -2848,6 +2923,59 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_agent_plan" => {
+            let req = crate::sstp_server::AgentPlanActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                preset: args.get("preset").and_then(Value::as_str).map(String::from),
+                title: args.get("title").and_then(Value::as_str).map(String::from),
+                steps: args.get("steps").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                }),
+                step_id: args
+                    .get("step_id")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize),
+                enabled: args.get("enabled").and_then(Value::as_bool),
+                enabled_step_ids: args
+                    .get("enabled_step_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_u64)
+                            .map(|v| v as usize)
+                            .collect()
+                    }),
+                step_title: args
+                    .get("step_title")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                permission: args
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                clipboard_text: args
+                    .get("clipboard_text")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_agent_plan_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -2928,6 +3056,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
             ws
         }
         "nanikaai://inbox" => backend.get_inbox(None),
+        "nanikaai://agent/plan" => backend.get_agent_plan(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

@@ -388,6 +388,271 @@ pub trait ServerBackend: Send + Sync + 'static {
         execute_inbox_action_with_dir(&dir, crate::i18n::UiLang::En, req, true)
             .map(|(val, _)| val)
     }
+    fn get_agent_plan(&self) -> Value {
+        crate::agent_secretary::current_preflight_plan_json(crate::i18n::UiLang::En)
+    }
+    fn on_agent_plan_action(&self, req: AgentPlanActionReq) -> Result<Value, String> {
+        let dir = crate::config_store::default_user_data_dir();
+        let store = crate::config_store::ConfigStore::new(Some(dir.clone()));
+        let folders = store.get().knowledge_folders;
+        execute_agent_plan_action_with_dir(&dir, &folders, crate::i18n::UiLang::En, req)
+            .map(|(val, _)| val)
+    }
+}
+
+pub fn execute_agent_plan_action_with_dir(
+    config_dir: &std::path::Path,
+    knowledge_folders: &[String],
+    default_lang: crate::i18n::UiLang,
+    req: AgentPlanActionReq,
+) -> Result<(Value, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+
+    let act = req.action.trim().to_ascii_lowercase();
+    let eff = if act.is_empty() { "status" } else { act.as_str() };
+
+    match eff {
+        "status" | "list" | "hub" | "presets" => {
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            let snap = crate::agent_secretary::current_agent_snapshot();
+            let script = if req.speak || eff == "hub" {
+                Some(crate::agent_plan::build_plan_hub_script(
+                    snap.preflight_plan.as_ref(),
+                    lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!(eff));
+                if let Some(ref sc) = script {
+                    map.insert("hub_script".to_string(), json!(sc));
+                }
+            }
+            Ok((val, script))
+        }
+        "stage" | "stage_preset" => {
+            let snap = if let Some(preset_raw) = req
+                .preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let preset = crate::agent_secretary::SecretaryPreset::parse(preset_raw)
+                    .ok_or_else(|| {
+                        format!(
+                            "Unsupported preset '{preset_raw}'. Use: morning_prep, clipboard_triage, knowledge_audit, daily_wrapup."
+                        )
+                    })?;
+                crate::agent_secretary::stage_preset_preflight_plan(preset, lang)
+            } else if let Some(title) = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                let steps = req.steps.unwrap_or_default();
+                crate::agent_secretary::stage_custom_preflight_plan(title, &steps, lang)?
+            } else {
+                return Err(
+                    "Provide either 'preset' or ('title' + 'steps') for action 'stage'."
+                        .to_string(),
+                );
+            };
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            let script = if req.speak {
+                Some(crate::agent_plan::build_plan_hub_script(
+                    snap.preflight_plan.as_ref(),
+                    lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("stage"));
+                if let Some(ref sc) = script {
+                    map.insert("hub_script".to_string(), json!(sc));
+                }
+            }
+            Ok((val, script))
+        }
+        "toggle_step" | "toggle" => {
+            let step_id = req
+                .step_id
+                .ok_or_else(|| "Missing 'step_id' for toggle_step.".to_string())?;
+            let (snap, now_enabled) = crate::agent_secretary::toggle_preflight_step(step_id)?;
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            let script = if req.speak {
+                Some(crate::agent_plan::build_plan_hub_script(
+                    snap.preflight_plan.as_ref(),
+                    lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("toggle_step"));
+                map.insert("step_id".to_string(), json!(step_id));
+                map.insert("enabled".to_string(), json!(now_enabled));
+            }
+            Ok((val, script))
+        }
+        "set_step" => {
+            let step_id = req
+                .step_id
+                .ok_or_else(|| "Missing 'step_id' for set_step.".to_string())?;
+            let enabled = req
+                .enabled
+                .ok_or_else(|| "Missing 'enabled' boolean for set_step.".to_string())?;
+            let snap = crate::agent_secretary::set_preflight_step_enabled(step_id, enabled)?;
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            let script = if req.speak {
+                Some(crate::agent_plan::build_plan_hub_script(
+                    snap.preflight_plan.as_ref(),
+                    lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("set_step"));
+                map.insert("step_id".to_string(), json!(step_id));
+                map.insert("enabled".to_string(), json!(enabled));
+            }
+            Ok((val, script))
+        }
+        "set_steps" => {
+            let ids = req
+                .enabled_step_ids
+                .ok_or_else(|| "Missing 'enabled_step_ids' array for set_steps.".to_string())?;
+            let snap = crate::agent_secretary::set_preflight_steps_enabled(&ids)?;
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            let script = if req.speak {
+                Some(crate::agent_plan::build_plan_hub_script(
+                    snap.preflight_plan.as_ref(),
+                    lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("set_steps"));
+            }
+            Ok((val, script))
+        }
+        "select_all" | "reset" => {
+            let snap = crate::agent_secretary::select_all_preflight_steps()?;
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            let script = if req.speak {
+                Some(crate::agent_plan::build_plan_hub_script(
+                    snap.preflight_plan.as_ref(),
+                    lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("select_all"));
+            }
+            Ok((val, script))
+        }
+        "add_step" | "add" => {
+            let step_title = req
+                .step_title
+                .as_deref()
+                .or(req.title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Missing non-empty 'step_title' for add_step.".to_string())?;
+            let perm = crate::agent_plan::parse_step_permission(req.permission.as_deref())?;
+            let (snap, added) =
+                crate::agent_secretary::add_preflight_custom_step(step_title, perm, lang)?;
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            let script = if req.speak {
+                Some(crate::agent_plan::build_plan_hub_script(
+                    snap.preflight_plan.as_ref(),
+                    lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("add_step"));
+                map.insert("added_step".to_string(), json!(added));
+            }
+            Ok((val, script))
+        }
+        "remove_step" | "remove" => {
+            let step_id = req
+                .step_id
+                .ok_or_else(|| "Missing 'step_id' for remove_step.".to_string())?;
+            let snap = crate::agent_secretary::remove_preflight_custom_step(step_id)?;
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            let script = if req.speak {
+                Some(crate::agent_plan::build_plan_hub_script(
+                    snap.preflight_plan.as_ref(),
+                    lang,
+                ))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("remove_step"));
+                map.insert("removed_step_id".to_string(), json!(step_id));
+            }
+            Ok((val, script))
+        }
+        "run" | "execute" => {
+            let snap = crate::agent_secretary::execute_staged_preflight_plan(
+                config_dir,
+                req.clipboard_text.as_deref(),
+                knowledge_folders,
+                lang,
+            )?;
+            let skipped_steps = snap
+                .mission
+                .steps
+                .iter()
+                .filter(|s| s.status == crate::agent_secretary::StepStatus::Skipped)
+                .count();
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("run"));
+                map.insert("skipped_steps_executed".to_string(), json!(skipped_steps));
+                map.insert("mission".to_string(), json!(snap.mission));
+            }
+            let script = if req.speak {
+                Some(crate::agent_secretary::build_mission_report_script(&snap, lang))
+            } else {
+                None
+            };
+            Ok((val, script))
+        }
+        "cancel" | "clear" => {
+            let _ = crate::agent_secretary::cancel_preflight_plan();
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("cancel"));
+            }
+            Ok((val, None))
+        }
+        "open_chalkboard" | "board" => {
+            let _ = crate::agent_secretary::set_plan_view(true, lang);
+            let mut val = crate::agent_secretary::current_preflight_plan_json(lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("open_chalkboard"));
+                map.insert("plan_view".to_string(), json!(true));
+            }
+            Ok((val, None))
+        }
+        other => Err(format!(
+            "Unsupported agent plan action '{other}'. Use: status, hub, presets, stage, toggle_step, set_step, set_steps, select_all, add_step, remove_step, run, cancel, open_chalkboard."
+        )),
+    }
 }
 
 pub fn execute_inbox_action_with_dir(
@@ -3239,6 +3504,72 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_inbox_action(i_req)?
         }
+        "plan" => {
+            let trimmed = parsed.args.trim();
+            let mut parts = trimmed.split_whitespace();
+            let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+            let rest = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, r)| r.trim())
+                .unwrap_or("");
+            let p_req = if let Some(preset) = crate::agent_secretary::SecretaryPreset::parse(&sub) {
+                AgentPlanActionReq {
+                    action: "stage".to_string(),
+                    preset: Some(preset.id().to_string()),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else {
+                match sub.as_str() {
+                    "board" | "chalkboard" | "칠판" | "黒板" => AgentPlanActionReq {
+                        action: "open_chalkboard".to_string(),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    },
+                    "toggle" | "skip" | "토글" | "건너뛰기" | "スキップ" => AgentPlanActionReq {
+                        action: "toggle_step".to_string(),
+                        step_id: rest.parse::<usize>().ok(),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    },
+                    "add" | "추가" | "追加" => AgentPlanActionReq {
+                        action: "add_step".to_string(),
+                        step_title: Some(rest.to_string()),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    },
+                    "select_all" | "all" | "reset" | "전체" => AgentPlanActionReq {
+                        action: "select_all".to_string(),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    },
+                    "run" | "execute" | "go" | "실행" | "実行" => AgentPlanActionReq {
+                        action: "run".to_string(),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    },
+                    "cancel" | "clear" | "취소" | "取消" => AgentPlanActionReq {
+                        action: "cancel".to_string(),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    },
+                    _ => AgentPlanActionReq {
+                        action: "hub".to_string(),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    },
+                }
+            };
+            backend.on_agent_plan_action(p_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -3621,6 +3952,34 @@ struct MemoryQuery {
 struct InboxQuery {
     #[serde(default)]
     filter: Option<String>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct AgentPlanActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub steps: Option<Vec<String>>,
+    #[serde(default)]
+    pub step_id: Option<usize>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub enabled_step_ids: Option<Vec<usize>>,
+    #[serde(default)]
+    pub step_title: Option<String>,
+    #[serde(default)]
+    pub permission: Option<String>,
+    #[serde(default)]
+    pub clipboard_text: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -5294,6 +5653,40 @@ async fn handle_post_workspace(
     }
 }
 
+async fn handle_get_agent_plan(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_agent_plan())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_agent_plan(
+    State(st): State<AppState>,
+    Json(req): Json<AgentPlanActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_agent_plan_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_get_inbox(
     State(st): State<AppState>,
     Query(q): Query<InboxQuery>,
@@ -5658,6 +6051,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/agent/security",
                         get(handle_get_agent_security).post(handle_post_agent_security),
+                    )
+                    .route(
+                        "/api/agent/plan",
+                        get(handle_get_agent_plan).post(handle_post_agent_plan),
                     )
                     .route(
                         "/api/routines",

@@ -3451,6 +3451,7 @@ enum MenuCommand {
     ShowMemoryVault,
     ShowWorkspaceHub,
     ShowDelegationInbox,
+    ShowPreflightPlan,
     ShowRoutinesHub,
     ShowOrganizerHub,
     ShowMcpHub,
@@ -5644,6 +5645,49 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_agent_plan(&self) -> Value {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        crate::agent_secretary::current_preflight_plan_json(lang)
+    }
+
+    fn on_agent_plan_action(
+        &self,
+        req: crate::sstp_server::AgentPlanActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let act = req.action.trim().to_ascii_lowercase();
+        let (val, script_opt) = crate::sstp_server::execute_agent_plan_action_with_dir(
+            &self.config_store.config_dir,
+            &cfg.knowledge_folders,
+            lang,
+            req,
+        )?;
+        if speak || act == "hub" {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        if matches!(
+            act.as_str(),
+            "open_chalkboard" | "board" | "stage" | "stage_preset" | "run" | "execute"
+        ) {
+            let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                open: true,
+                close: false,
+                toggle_board: false,
+                toggle_engineer: None,
+            });
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -7239,6 +7283,53 @@ impl AppRuntime {
         let _ = crate::agent_secretary::set_inbox_view(true);
         self.open_chalkboard_window();
         self.redraw_chalkboard_window();
+    }
+
+    fn open_chalkboard_plan_view(&mut self) {
+        let lang = self.effective_ui_lang();
+        let _ = crate::agent_secretary::set_plan_view(true, lang);
+        self.open_chalkboard_window();
+        self.redraw_chalkboard_window();
+    }
+
+    fn show_preflight_plan_in_balloon(&mut self) {
+        let lang = self.effective_ui_lang();
+        let snap = crate::agent_secretary::current_agent_snapshot();
+        let script = crate::agent_plan::build_plan_hub_script(snap.preflight_plan.as_ref(), lang);
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+    }
+
+    fn execute_preflight_plan_gui(&mut self) {
+        let lang = self.effective_ui_lang();
+        let cfg = self.config_store.get();
+        let clip_text = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut c| c.get_text().ok());
+        match crate::agent_secretary::execute_staged_preflight_plan(
+            &self.config_store.config_dir,
+            clip_text.as_deref(),
+            &cfg.knowledge_folders,
+            lang,
+        ) {
+            Ok(snap) => {
+                self.open_chalkboard_window();
+                self.redraw_chalkboard_window();
+                self.sync_character_pose();
+                let script = crate::agent_secretary::build_mission_report_script(&snap, lang);
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+            }
+            Err(err) => {
+                let safe_err = crate::agent_plan::sanitize_plan_text(&err, 80);
+                let msg = format!("\\_q\\0\\s[1]📝 {safe_err}\\_q\\e");
+                let _ = self
+                    .proxy
+                    .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&msg)));
+            }
+        }
     }
 
     fn show_delegation_inbox_in_balloon(&mut self, filter: crate::agent_inbox::InboxFilter) {
@@ -9251,6 +9342,61 @@ impl AppRuntime {
                     }
                 }
             }
+            "plan" => {
+                let trimmed = parsed.args.trim();
+                let mut parts = trimmed.split_whitespace();
+                let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+                let rest = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, r)| r.trim())
+                    .unwrap_or("");
+                if let Some(preset) = crate::agent_secretary::SecretaryPreset::parse(&sub) {
+                    let _ = crate::agent_secretary::stage_preset_preflight_plan(preset, lang);
+                    self.open_chalkboard_window();
+                    self.redraw_chalkboard_window();
+                    self.show_preflight_plan_in_balloon();
+                } else {
+                    match sub.as_str() {
+                        "board" | "chalkboard" | "칠판" | "黒板" => {
+                            self.open_chalkboard_plan_view();
+                        }
+                        "toggle" | "skip" | "토글" | "건너뛰기" | "スキップ" => {
+                            if let Ok(step_id) = rest.parse::<usize>() {
+                                let _ = crate::agent_secretary::toggle_preflight_step(step_id);
+                                self.redraw_chalkboard_window();
+                            }
+                            self.show_preflight_plan_in_balloon();
+                        }
+                        "add" | "추가" | "追加" => {
+                            if !rest.is_empty() {
+                                let _ = crate::agent_secretary::add_preflight_custom_step(
+                                    rest,
+                                    crate::agent_secretary::StepPermission::ReadOnly,
+                                    lang,
+                                );
+                                self.redraw_chalkboard_window();
+                            }
+                            self.show_preflight_plan_in_balloon();
+                        }
+                        "select_all" | "all" | "reset" | "전체" => {
+                            let _ = crate::agent_secretary::select_all_preflight_steps();
+                            self.redraw_chalkboard_window();
+                            self.show_preflight_plan_in_balloon();
+                        }
+                        "run" | "execute" | "go" | "실행" | "実行" => {
+                            self.execute_preflight_plan_gui();
+                        }
+                        "cancel" | "clear" | "취소" | "取消" => {
+                            let _ = crate::agent_secretary::cancel_preflight_plan();
+                            self.redraw_chalkboard_window();
+                            self.show_preflight_plan_in_balloon();
+                        }
+                        _ => {
+                            self.show_preflight_plan_in_balloon();
+                        }
+                    }
+                }
+            }
             _ => self.show_slash_palette_in_balloon(),
         }
         true
@@ -10358,6 +10504,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowDelegationInbox,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_preflight_plan.to_string(),
+                cmd: MenuCommand::ShowPreflightPlan,
+            });
+            rows.push(MenuRow {
                 label: ui_s.menu_routines.to_string(),
                 cmd: MenuCommand::ShowRoutinesHub,
             });
@@ -10885,6 +11035,11 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_delegation_inbox.trim(),
             MenuCommand::ShowDelegationInbox,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_preflight_plan.trim(),
+            MenuCommand::ShowPreflightPlan,
         );
         add_item(
             &view_sub,
@@ -11919,6 +12074,10 @@ impl AppRuntime {
             MenuCommand::ShowDelegationInbox => {
                 self.show_delegation_inbox_in_balloon(crate::agent_inbox::InboxFilter::All);
             }
+            MenuCommand::ShowPreflightPlan => {
+                self.open_chalkboard_plan_view();
+                self.show_preflight_plan_in_balloon();
+            }
             MenuCommand::ShowRoutinesHub => {
                 self.show_routines_hub_in_balloon();
             }
@@ -12676,6 +12835,11 @@ impl AppRuntime {
                             | crate::agent_secretary::ChalkboardClickAction::CopyMarkdown
                             | crate::agent_secretary::ChalkboardClickAction::ToggleSecurityView
                             | crate::agent_secretary::ChalkboardClickAction::ToggleInboxView
+                            | crate::agent_secretary::ChalkboardClickAction::TogglePlanView
+                            | crate::agent_secretary::ChalkboardClickAction::PlanToggleStep(_)
+                            | crate::agent_secretary::ChalkboardClickAction::PlanExecute
+                            | crate::agent_secretary::ChalkboardClickAction::PlanSelectAll
+                            | crate::agent_secretary::ChalkboardClickAction::PlanCancel
                             | crate::agent_secretary::ChalkboardClickAction::InboxToggleUnreadFilter
                             | crate::agent_secretary::ChalkboardClickAction::InboxMarkAllRead
                             | crate::agent_secretary::ChalkboardClickAction::InboxMarkRead(_)
@@ -13405,6 +13569,82 @@ impl AppRuntime {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
                             self.copy_inbox_digest_markdown_gui();
+                        } else if cid == "__plan_open_board__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.open_chalkboard_plan_view();
+                        } else if cid == "__slash_cmd_plan__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.show_preflight_plan_in_balloon();
+                        } else if cid == "__plan_stage_morning__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let lang = self.effective_ui_lang();
+                            let _ = crate::agent_secretary::stage_preset_preflight_plan(
+                                crate::agent_secretary::SecretaryPreset::MorningPrep,
+                                lang,
+                            );
+                            self.open_chalkboard_window();
+                            self.redraw_chalkboard_window();
+                            self.show_preflight_plan_in_balloon();
+                        } else if cid == "__plan_stage_clipboard__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let lang = self.effective_ui_lang();
+                            let _ = crate::agent_secretary::stage_preset_preflight_plan(
+                                crate::agent_secretary::SecretaryPreset::ClipboardTriage,
+                                lang,
+                            );
+                            self.open_chalkboard_window();
+                            self.redraw_chalkboard_window();
+                            self.show_preflight_plan_in_balloon();
+                        } else if cid == "__plan_stage_notes__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let lang = self.effective_ui_lang();
+                            let _ = crate::agent_secretary::stage_preset_preflight_plan(
+                                crate::agent_secretary::SecretaryPreset::KnowledgeAudit,
+                                lang,
+                            );
+                            self.open_chalkboard_window();
+                            self.redraw_chalkboard_window();
+                            self.show_preflight_plan_in_balloon();
+                        } else if cid == "__plan_stage_wrapup__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let lang = self.effective_ui_lang();
+                            let _ = crate::agent_secretary::stage_preset_preflight_plan(
+                                crate::agent_secretary::SecretaryPreset::DailyWrapup,
+                                lang,
+                            );
+                            self.open_chalkboard_window();
+                            self.redraw_chalkboard_window();
+                            self.show_preflight_plan_in_balloon();
+                        } else if let Some(rest) = cid.strip_prefix("__plan_toggle_") {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            if let Ok(step_id) = rest.trim_end_matches("__").parse::<usize>() {
+                                let _ = crate::agent_secretary::toggle_preflight_step(step_id);
+                                self.redraw_chalkboard_window();
+                            }
+                            self.show_preflight_plan_in_balloon();
+                        } else if cid == "__plan_select_all__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let _ = crate::agent_secretary::select_all_preflight_steps();
+                            self.redraw_chalkboard_window();
+                            self.show_preflight_plan_in_balloon();
+                        } else if cid == "__plan_run__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.execute_preflight_plan_gui();
+                        } else if cid == "__plan_cancel__" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let _ = crate::agent_secretary::cancel_preflight_plan();
+                            self.redraw_chalkboard_window();
+                            self.show_preflight_plan_in_balloon();
                         } else if cid == "__workspace_list__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -14137,6 +14377,7 @@ impl AppRuntime {
                     let mut need_redraw = false;
                     let mut approval_cmd: Option<&'static str> = None;
                     let mut preset_cmd: Option<crate::agent_secretary::SecretaryPreset> = None;
+                    let mut plan_execute_cmd = false;
                     let ui_lang = self.effective_ui_lang();
                     if let Some(ref mut cw) = self.chalkboard {
                         if let Some((lx, ly)) = cw.last_local_cursor {
@@ -14146,7 +14387,16 @@ impl AppRuntime {
                                 }
                                 crate::agent_secretary::ChalkboardClickAction::CopyMarkdown => {
                                     let snap = crate::agent_secretary::current_agent_snapshot();
-                                    let md = if snap.inbox_view {
+                                    let md = if snap.plan_view {
+                                        snap.preflight_plan
+                                            .as_ref()
+                                            .map(|p| crate::agent_plan::export_plan_markdown(p, ui_lang))
+                                            .unwrap_or_else(|| {
+                                                crate::agent_secretary::export_mission_markdown(
+                                                    &snap, ui_lang,
+                                                )
+                                            })
+                                    } else if snap.inbox_view {
                                         let store = crate::agent_inbox::current_global_inbox_snapshot();
                                         crate::agent_inbox::export_inbox_digest_markdown(
                                             &store, ui_lang,
@@ -14173,6 +14423,27 @@ impl AppRuntime {
                                 }
                                 crate::agent_secretary::ChalkboardClickAction::ToggleInboxView => {
                                     let _ = crate::agent_secretary::toggle_inbox_view();
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::TogglePlanView => {
+                                    let _ = crate::agent_secretary::toggle_plan_view(ui_lang);
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::PlanToggleStep(idx) => {
+                                    if let Some((step_id, _)) = cw.last_hit_map.plan_step_toggles.get(idx) {
+                                        let _ = crate::agent_secretary::toggle_preflight_step(*step_id);
+                                        need_redraw = true;
+                                    }
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::PlanExecute => {
+                                    plan_execute_cmd = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::PlanSelectAll => {
+                                    let _ = crate::agent_secretary::select_all_preflight_steps();
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::PlanCancel => {
+                                    let _ = crate::agent_secretary::cancel_preflight_plan();
                                     need_redraw = true;
                                 }
                                 crate::agent_secretary::ChalkboardClickAction::InboxToggleUnreadFilter => {
@@ -14275,10 +14546,19 @@ impl AppRuntime {
                     if should_close {
                         self.hide_chalkboard_window();
                         self.rebuild_tray_menu();
+                    } else if plan_execute_cmd {
+                        self.execute_preflight_plan_gui();
                     } else if let Some(cmd) = approval_cmd {
                         self.resolve_agent_approval_gui(cmd);
                     } else if let Some(preset) = preset_cmd {
-                        self.run_agent_preset_gui(preset);
+                        if crate::agent_secretary::current_agent_snapshot().plan_view {
+                            let _ = crate::agent_secretary::stage_preset_preflight_plan(
+                                preset, ui_lang,
+                            );
+                            self.redraw_chalkboard_window();
+                        } else {
+                            self.run_agent_preset_gui(preset);
+                        }
                     } else if copied_md || need_redraw {
                         self.redraw_chalkboard_window();
                     }
@@ -15111,6 +15391,13 @@ impl AppRuntime {
                     let (_, tools_inbox_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
                     let _ = tools_inbox_bmp
                         .save_png(&proof_dir.join("proof-menu-tools-inbox-ko.png"));
+                    m.hovered_idx = m
+                        .rows
+                        .iter()
+                        .position(|r| matches!(r.cmd, MenuCommand::ShowPreflightPlan));
+                    let (_, tools_plan_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
+                    let _ = tools_plan_bmp
+                        .save_png(&proof_dir.join("proof-menu-tools-plan-ko.png"));
                 }
                 self.expanded_menu_section = prev_sec;
 
@@ -15228,9 +15515,8 @@ impl AppRuntime {
                     crate::i18n::UiLang::Ko,
                 );
                 let hist_agent_snap = crate::agent_secretary::step_mission_history(1);
-                let mut cb_hist_bmp = RgbaBitmap::new_transparent(16, 16);
                 let _ = crate::agent_secretary::render_chalkboard_into(
-                    &mut cb_hist_bmp,
+                    &mut cb_bmp,
                     &hist_agent_snap,
                     &mut self.text_renderer,
                     crate::agent_secretary::CHALKBOARD_LOGICAL_W,
@@ -15239,7 +15525,7 @@ impl AppRuntime {
                     crate::i18n::UiLang::Ko,
                     false,
                 );
-                let _ = cb_hist_bmp.save_png(&proof_dir.join("proof-chalkboard-history-ko.png"));
+                let _ = cb_bmp.save_png(&proof_dir.join("proof-chalkboard-history-ko.png"));
                 let _ = crate::agent_secretary::select_mission_history(None);
 
                 let agent_balloon_script = crate::agent_secretary::build_mission_report_script(
@@ -15424,10 +15710,11 @@ impl AppRuntime {
                     inbox_unread_count: 0,
                     inbox_pending_count: 0,
                     inbox_items: Vec::new(),
+                    plan_view: false,
+                    preflight_plan: None,
                 };
-                let mut mcp_cb_bmp = RgbaBitmap::new_transparent(16, 16);
                 let _ = crate::agent_secretary::render_chalkboard_into(
-                    &mut mcp_cb_bmp,
+                    &mut cb_bmp,
                     &demo_mcp_cb_snap,
                     &mut self.text_renderer,
                     crate::agent_secretary::CHALKBOARD_LOGICAL_W,
@@ -15436,7 +15723,7 @@ impl AppRuntime {
                     crate::i18n::UiLang::Ko,
                     false,
                 );
-                let _ = mcp_cb_bmp.save_png(&proof_dir.join("proof-mcp-approval-chalkboard-ko.png"));
+                let _ = cb_bmp.save_png(&proof_dir.join("proof-mcp-approval-chalkboard-ko.png"));
 
                 // SPEC-AGT-07: In-memory Chalkboard preview showing a Folder Organizer MED-risk reversible file-move diff
                 let demo_org_cb_snap = crate::agent_secretary::AgentBoardSnapshot {
@@ -15517,10 +15804,11 @@ impl AppRuntime {
                     inbox_unread_count: 0,
                     inbox_pending_count: 0,
                     inbox_items: Vec::new(),
+                    plan_view: false,
+                    preflight_plan: None,
                 };
-                let mut org_cb_bmp = RgbaBitmap::new_transparent(16, 16);
                 let _ = crate::agent_secretary::render_chalkboard_into(
-                    &mut org_cb_bmp,
+                    &mut cb_bmp,
                     &demo_org_cb_snap,
                     &mut self.text_renderer,
                     crate::agent_secretary::CHALKBOARD_LOGICAL_W,
@@ -15529,7 +15817,7 @@ impl AppRuntime {
                     crate::i18n::UiLang::Ko,
                     false,
                 );
-                let _ = org_cb_bmp.save_png(&proof_dir.join("proof-organizer-approval-chalkboard-ko.png"));
+                let _ = cb_bmp.save_png(&proof_dir.join("proof-organizer-approval-chalkboard-ko.png"));
 
                 // SPEC-AGT-06: In-memory Sentinel Policy & Audit Inspector Chalkboard + Zero-Scroll Balloon Hub proofs
                 let demo_sec_cb_snap = crate::agent_secretary::AgentBoardSnapshot {
@@ -15582,10 +15870,11 @@ impl AppRuntime {
                     inbox_unread_count: 3,
                     inbox_pending_count: 1,
                     inbox_items: Vec::new(),
+                    plan_view: false,
+                    preflight_plan: None,
                 };
-                let mut sec_cb_bmp = RgbaBitmap::new_transparent(16, 16);
                 let _ = crate::agent_secretary::render_chalkboard_into(
-                    &mut sec_cb_bmp,
+                    &mut cb_bmp,
                     &demo_sec_cb_snap,
                     &mut self.text_renderer,
                     crate::agent_secretary::CHALKBOARD_LOGICAL_W,
@@ -15594,7 +15883,7 @@ impl AppRuntime {
                     crate::i18n::UiLang::Ko,
                     false,
                 );
-                let _ = sec_cb_bmp.save_png(&proof_dir.join("proof-chalkboard-policy-ko.png"));
+                let _ = cb_bmp.save_png(&proof_dir.join("proof-chalkboard-policy-ko.png"));
 
                 let sec_hub_script =
                     crate::agent_secretary::build_security_policy_balloon_script_from_snapshot(
@@ -15829,10 +16118,11 @@ impl AppRuntime {
                         })
                         .count(),
                     inbox_items: demo_inbox_store.items.clone(),
+                    plan_view: false,
+                    preflight_plan: None,
                 };
-                let mut inbox_cb_bmp = RgbaBitmap::new_transparent(16, 16);
                 let _ = crate::agent_secretary::render_chalkboard_into(
-                    &mut inbox_cb_bmp,
+                    &mut cb_bmp,
                     &demo_inbox_cb_snap,
                     &mut self.text_renderer,
                     crate::agent_secretary::CHALKBOARD_LOGICAL_W,
@@ -15841,7 +16131,7 @@ impl AppRuntime {
                     crate::i18n::UiLang::Ko,
                     false,
                 );
-                let _ = inbox_cb_bmp.save_png(&proof_dir.join("proof-chalkboard-inbox-ko.png"));
+                let _ = cb_bmp.save_png(&proof_dir.join("proof-chalkboard-inbox-ko.png"));
 
                 let inbox_hub_script = crate::agent_inbox::build_inbox_hub_script(
                     &demo_inbox_store,
@@ -15855,6 +16145,53 @@ impl AppRuntime {
                     let _ = sb
                         .last_render_bmp
                         .save_png(&proof_dir.join("proof-inbox-hub-ko.png"));
+                }
+
+                // SPEC-AGT-09: In-memory Preflight Plan Editor Chalkboard & Zero-Scroll Balloon Hub proofs
+                let demo_plan = crate::agent_plan::demo_preflight_plan(crate::i18n::UiLang::Ko);
+                let demo_plan_cb_snap = crate::agent_secretary::AgentBoardSnapshot {
+                    mission: demo_agent_snap.mission.clone(),
+                    engineer_mode_auto: true,
+                    recent_audit: Vec::new(),
+                    always_allowed: vec!["clipboard_triage_apply".to_string()],
+                    history_count: 2,
+                    history_index: None,
+                    viewing_history: false,
+                    history_pos: 1,
+                    history_total: 2,
+                    security_view: false,
+                    audit_total: 4,
+                    redacted_audit_count: 1,
+                    inbox_view: false,
+                    inbox_unread_only: false,
+                    inbox_unread_count: 2,
+                    inbox_pending_count: 1,
+                    inbox_items: Vec::new(),
+                    plan_view: true,
+                    preflight_plan: Some(demo_plan.clone()),
+                };
+                let _ = crate::agent_secretary::render_chalkboard_into(
+                    &mut cb_bmp,
+                    &demo_plan_cb_snap,
+                    &mut self.text_renderer,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+                    2.0,
+                    crate::i18n::UiLang::Ko,
+                    false,
+                );
+                let _ = cb_bmp.save_png(&proof_dir.join("proof-chalkboard-plan-ko.png"));
+                drop(cb_bmp);
+
+                let plan_hub_script =
+                    crate::agent_plan::build_plan_hub_script(Some(&demo_plan), crate::i18n::UiLang::Ko);
+                self.playback.enqueue(parse_dialogue(&plan_hub_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-plan-hub-ko.png"));
                 }
 
                 if let Some(ref gpu) = self.gpu {
@@ -17037,6 +17374,50 @@ impl AppRuntime {
                 .contains("\"unread_count\"")
             {
                 return Err(format!("MCP nanikaai://inbox 응답 이상: {mcp_inbox_res}"));
+            }
+
+            // SPEC-AGT-09 Live HTTP /api/agent/plan & MCP nanikaai://agent/plan check
+            let plan_get: Value = client
+                .get(format!("http://127.0.0.1:{}/api/agent/plan", srv.http_port))
+                .send()
+                .map_err(|e| format!("HTTP GET /api/agent/plan 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("HTTP GET /api/agent/plan JSON 오류: {e}"))?;
+            if plan_get["ok"] != true || plan_get["max_steps"].as_u64() != Some(8) {
+                return Err(format!("GET /api/agent/plan 응답 이상: {plan_get}"));
+            }
+            let plan_bad_status = client
+                .post(format!("http://127.0.0.1:{}/api/agent/plan", srv.http_port))
+                .json(&json!({
+                    "action": "stage",
+                    "preset": "invalid_preset_xyz"
+                }))
+                .send()
+                .map_err(|e| format!("POST /api/agent/plan 잘못된 프리셋 400 검증 실패: {e}"))?
+                .status();
+            if plan_bad_status != reqwest::StatusCode::BAD_REQUEST {
+                return Err(format!(
+                    "POST /api/agent/plan 잘못된 프리셋 400 차단 실패: {plan_bad_status}"
+                ));
+            }
+            let mcp_plan_res: Value = client
+                .post(format!("http://127.0.0.1:{}/mcp", srv.http_port))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9908,
+                    "method": "resources/read",
+                    "params": { "uri": "nanikaai://agent/plan" }
+                }))
+                .send()
+                .map_err(|e| format!("MCP nanikaai://agent/plan 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("MCP nanikaai://agent/plan JSON 오류: {e}"))?;
+            if !mcp_plan_res["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("\"max_steps\"")
+            {
+                return Err(format!("MCP nanikaai://agent/plan 응답 이상: {mcp_plan_res}"));
             }
 
             // TCP SSTP/1.4 test
