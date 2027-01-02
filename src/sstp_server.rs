@@ -398,6 +398,215 @@ pub trait ServerBackend: Send + Sync + 'static {
         execute_agent_plan_action_with_dir(&dir, &folders, crate::i18n::UiLang::En, req)
             .map(|(val, _)| val)
     }
+    fn get_sentinel_budget(&self) -> Value {
+        let snap = crate::agent_budget::current_global_budget_snapshot();
+        crate::agent_budget::budget_snapshot_json(&snap, crate::i18n::UiLang::En)
+    }
+    fn on_sentinel_budget_action(&self, req: SentinelBudgetActionReq) -> Result<Value, String> {
+        execute_sentinel_budget_action(crate::i18n::UiLang::En, req).map(|(val, _)| val)
+    }
+}
+
+pub fn execute_sentinel_budget_action(
+    default_lang: crate::i18n::UiLang,
+    req: SentinelBudgetActionReq,
+) -> Result<(Value, Option<String>), String> {
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "ko" | "kr" | "korean" => crate::i18n::UiLang::Ko,
+            "ja" | "jp" | "japanese" => crate::i18n::UiLang::Ja,
+            _ => crate::i18n::UiLang::En,
+        })
+        .unwrap_or(default_lang);
+
+    let act = req.action.trim().to_ascii_lowercase();
+    let eff = if act.is_empty() { "status" } else { act.as_str() };
+
+    match eff {
+        "status" | "hub" | "presets" => {
+            let snap = crate::agent_budget::current_global_budget_snapshot();
+            let mut val = crate::agent_budget::budget_snapshot_json(&snap, lang);
+            let script = if req.speak || eff == "hub" {
+                Some(crate::agent_budget::build_budget_hub_script(&snap, lang))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!(eff));
+                if let Some(ref sc) = script {
+                    map.insert("hub_script".to_string(), json!(sc));
+                }
+            }
+            Ok((val, script))
+        }
+        "preset" => {
+            let preset_raw = req
+                .preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Missing 'preset'. Use: quick_safe, work_session, deep_focus.".to_string()
+                })?;
+            let preset = crate::agent_budget::BudgetPreset::parse(preset_raw).ok_or_else(|| {
+                format!(
+                    "Unsupported preset '{preset_raw}'. Use: quick_safe, work_session, deep_focus."
+                )
+            })?;
+            let _ = crate::agent_secretary::grant_budget_preset_and_notify(preset, lang);
+            let snap = crate::agent_budget::current_global_budget_snapshot();
+            let mut val = crate::agent_budget::budget_snapshot_json(&snap, lang);
+            let script = if req.speak {
+                Some(crate::agent_budget::build_budget_hub_script(&snap, lang))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("preset"));
+                map.insert("preset".to_string(), json!(preset.id()));
+            }
+            Ok((val, script))
+        }
+        "grant" => {
+            if let Some(preset_raw) = req
+                .preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let preset =
+                    crate::agent_budget::BudgetPreset::parse(preset_raw).ok_or_else(|| {
+                        format!(
+                            "Unsupported preset '{preset_raw}'. Use: quick_safe, work_session, deep_focus."
+                        )
+                    })?;
+                let _ = crate::agent_secretary::grant_budget_preset_and_notify(preset, lang);
+            } else {
+                let risk_raw = req.max_risk.as_deref().unwrap_or("low");
+                let max_risk = crate::agent_budget::BudgetMaxRisk::parse(risk_raw)?;
+                let mins = req.duration_mins.unwrap_or(15);
+                let ops = req.max_ops.unwrap_or(5);
+                let _ = crate::agent_secretary::grant_budget_custom_and_notify(
+                    max_risk,
+                    mins,
+                    ops,
+                    req.label.as_deref(),
+                )?;
+            }
+            let snap = crate::agent_budget::current_global_budget_snapshot();
+            let mut val = crate::agent_budget::budget_snapshot_json(&snap, lang);
+            let script = if req.speak {
+                Some(crate::agent_budget::build_budget_hub_script(&snap, lang))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("grant"));
+            }
+            Ok((val, script))
+        }
+        "revoke" | "off" | "stop" | "clear" => {
+            let reason = req
+                .reason
+                .as_deref()
+                .unwrap_or("Immediate user revoke (Fail-Closed)");
+            let _ = crate::agent_secretary::revoke_budget_and_notify(reason);
+            let snap = crate::agent_budget::current_global_budget_snapshot();
+            let mut val = crate::agent_budget::budget_snapshot_json(&snap, lang);
+            let script = if req.speak {
+                Some(crate::agent_budget::build_budget_hub_script(&snap, lang))
+            } else {
+                None
+            };
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("revoke"));
+            }
+            Ok((val, script))
+        }
+        "check" => {
+            let action_key = req
+                .action_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("diary_sync");
+            let perm = crate::agent_plan::parse_step_permission(req.permission.as_deref())?;
+            let risk = match req
+                .risk_level
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                None | Some("") => crate::agent_plan::risk_for_permission(perm),
+                Some("low") => crate::agent_secretary::ApprovalRiskLevel::Low,
+                Some("medium") | Some("med") => crate::agent_secretary::ApprovalRiskLevel::Medium,
+                Some("high") => crate::agent_secretary::ApprovalRiskLevel::High,
+                Some(other) => {
+                    return Err(format!(
+                        "Unsupported risk_level '{other}'. Use: low, medium, high."
+                    ));
+                }
+            };
+            let scope = req.target_scope.as_deref().unwrap_or("local");
+            let summary = req.reason.as_deref().unwrap_or("Dry-run budget evaluation");
+            let dec = crate::agent_budget::check_global_budget(
+                action_key, perm, risk, scope, summary,
+            );
+            let (decision_str, covered, circuit_breaker, detail) = match dec {
+                crate::agent_budget::BudgetEvalDecision::AutoApproved {
+                    remaining_ops,
+                    max_ops,
+                    ..
+                } => (
+                    "auto_approved",
+                    true,
+                    false,
+                    format!("Covered by active lease ({remaining_ops}/{max_ops} remaining)"),
+                ),
+                crate::agent_budget::BudgetEvalDecision::CircuitBreakerBlocked { reason } => {
+                    ("circuit_breaker_blocked", false, true, reason)
+                }
+                crate::agent_budget::BudgetEvalDecision::NotCoveredByScope { reason } => {
+                    ("not_covered_by_scope", false, false, reason)
+                }
+                crate::agent_budget::BudgetEvalDecision::Inactive { reason } => {
+                    ("inactive", false, false, reason)
+                }
+            };
+            let snap = crate::agent_budget::current_global_budget_snapshot();
+            let mut val = crate::agent_budget::budget_snapshot_json(&snap, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("check"));
+                map.insert(
+                    "evaluation".to_string(),
+                    json!({
+                        "action_key": action_key,
+                        "decision": decision_str,
+                        "would_auto_approve": covered,
+                        "circuit_breaker_triggered": circuit_breaker,
+                        "detail": detail,
+                    }),
+                );
+            }
+            Ok((val, None))
+        }
+        "open_chalkboard" | "open_board" | "board" => {
+            let _ = crate::agent_secretary::set_budget_view(true);
+            let snap = crate::agent_budget::current_global_budget_snapshot();
+            let mut val = crate::agent_budget::budget_snapshot_json(&snap, lang);
+            if let Some(map) = val.as_object_mut() {
+                map.insert("action".to_string(), json!("open_chalkboard"));
+                map.insert("budget_view".to_string(), json!(true));
+            }
+            Ok((val, None))
+        }
+        other => Err(format!(
+            "Unsupported sentinel budget action '{other}'. Use: status, hub, preset, grant, revoke, check, open_chalkboard."
+        )),
+    }
 }
 
 pub fn execute_agent_plan_action_with_dir(
@@ -3570,6 +3779,65 @@ pub fn execute_slash_command_on_backend<B: ServerBackend + ?Sized>(
             };
             backend.on_agent_plan_action(p_req)?
         }
+        "budget" => {
+            let trimmed = parsed.args.trim();
+            let mut parts = trimmed.split_whitespace();
+            let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+            let b_req = if let Some(preset) = crate::agent_budget::BudgetPreset::parse(&sub) {
+                SentinelBudgetActionReq {
+                    action: "preset".to_string(),
+                    preset: Some(preset.id().to_string()),
+                    lang: req.lang.clone(),
+                    speak: req.speak,
+                    ..Default::default()
+                }
+            } else {
+                match sub.as_str() {
+                    "board" | "chalkboard" | "칠판" | "黒板" => SentinelBudgetActionReq {
+                        action: "open_chalkboard".to_string(),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    },
+                    "revoke" | "off" | "stop" | "clear" | "철회" | "해제" | "撤回" => {
+                        SentinelBudgetActionReq {
+                            action: "revoke".to_string(),
+                            reason: Some("Slash /budget revoke".to_string()),
+                            lang: req.lang.clone(),
+                            speak: req.speak,
+                            ..Default::default()
+                        }
+                    }
+                    "grant" | "부여" | "허용" | "許可" => {
+                        let mins = parts
+                            .next()
+                            .and_then(|t| t.trim_end_matches('m').parse::<u32>().ok())
+                            .unwrap_or(15);
+                        let ops = parts
+                            .next()
+                            .and_then(|t| t.parse::<u32>().ok())
+                            .unwrap_or(5);
+                        let max_risk = parts.next().unwrap_or("low").to_string();
+                        SentinelBudgetActionReq {
+                            action: "grant".to_string(),
+                            max_risk: Some(max_risk),
+                            duration_mins: Some(mins),
+                            max_ops: Some(ops),
+                            lang: req.lang.clone(),
+                            speak: req.speak,
+                            ..Default::default()
+                        }
+                    }
+                    _ => SentinelBudgetActionReq {
+                        action: "hub".to_string(),
+                        lang: req.lang.clone(),
+                        speak: req.speak,
+                        ..Default::default()
+                    },
+                }
+            };
+            backend.on_sentinel_budget_action(b_req)?
+        }
         _ => unreachable!(),
     };
     Ok(json!({
@@ -3952,6 +4220,36 @@ struct MemoryQuery {
 struct InboxQuery {
     #[serde(default)]
     filter: Option<String>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct SentinelBudgetActionReq {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub max_risk: Option<String>,
+    #[serde(default)]
+    pub duration_mins: Option<u32>,
+    #[serde(default)]
+    pub max_ops: Option<u32>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub action_key: Option<String>,
+    #[serde(default)]
+    pub permission: Option<String>,
+    #[serde(default)]
+    pub risk_level: Option<String>,
+    #[serde(default)]
+    pub target_scope: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub speak: bool,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -5653,6 +5951,40 @@ async fn handle_post_workspace(
     }
 }
 
+async fn handle_get_sentinel_budget(State(st): State<AppState>) -> Json<Value> {
+    let b = st.backend.clone();
+    let mut obj = tokio::task::spawn_blocking(move || b.get_sentinel_budget())
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("ok".to_string(), json!(true));
+    }
+    Json(obj)
+}
+
+async fn handle_post_sentinel_budget(
+    State(st): State<AppState>,
+    Json(req): Json<SentinelBudgetActionReq>,
+) -> Response {
+    let b = st.backend.clone();
+    let res = tokio::task::spawn_blocking(move || b.on_sentinel_budget_action(req))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mut obj) => {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+            }
+            (StatusCode::OK, Json(obj)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": err})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_get_agent_plan(State(st): State<AppState>) -> Json<Value> {
     let b = st.backend.clone();
     let mut obj = tokio::task::spawn_blocking(move || b.get_agent_plan())
@@ -6055,6 +6387,10 @@ pub fn start_dual_server(
                     .route(
                         "/api/agent/plan",
                         get(handle_get_agent_plan).post(handle_post_agent_plan),
+                    )
+                    .route(
+                        "/api/sentinel/budget",
+                        get(handle_get_sentinel_budget).post(handle_post_sentinel_budget),
                     )
                     .route(
                         "/api/routines",

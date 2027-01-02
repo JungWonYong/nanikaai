@@ -1,12 +1,10 @@
 use encoding_rs::SHIFT_JIS;
 use image::GenericImageView;
 use rand::seq::SliceRandom;
-use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Instant;
 use zip::ZipArchive;
 
@@ -928,18 +926,26 @@ impl RgbaBitmap {
 
 pub fn decode_ukagaka_bytes(buf: &[u8]) -> String {
     let head = String::from_utf8_lossy(&buf[..buf.len().min(512)]);
-    static CHARSET_RE: OnceLock<Regex> = OnceLock::new();
-    let re = CHARSET_RE.get_or_init(|| Regex::new(r"(?im)^\s*charset\s*,\s*([^\r\n]+)").unwrap());
-    if let Some(caps) = re.captures(&head) {
-        let cs = caps[1].trim().to_ascii_lowercase();
-        if matches!(cs.as_str(), "shift_jis" | "shift-jis" | "sjis" | "cp932" | "windows-31j") {
-            let (decoded, _, _) = SHIFT_JIS.decode(buf);
-            return decoded.into_owned();
-        }
-        if matches!(cs.as_str(), "utf-8" | "utf8") {
-            return String::from_utf8_lossy(buf)
-                .trim_start_matches('\u{feff}')
-                .to_string();
+    for line in head.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.len() > 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"charset") {
+            let rest = trimmed[7..].trim_start();
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                let cs = after_comma.trim().to_ascii_lowercase();
+                if matches!(
+                    cs.as_str(),
+                    "shift_jis" | "shift-jis" | "sjis" | "cp932" | "windows-31j"
+                ) {
+                    let (decoded, _, _) = SHIFT_JIS.decode(buf);
+                    return decoded.into_owned();
+                }
+                if matches!(cs.as_str(), "utf-8" | "utf8") {
+                    return String::from_utf8_lossy(buf)
+                        .trim_start_matches('\u{feff}')
+                        .to_string();
+                }
+                break;
+            }
         }
     }
     if let Ok(s) = std::str::from_utf8(buf) {
@@ -1783,11 +1789,37 @@ fn upsert_bind_entry(
     &mut list[idx]
 }
 
+#[inline]
+fn parse_ascii_digits_i32(s: &str) -> Option<i32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i32>().ok()
+}
+
+/// Zero-regex parser for `^(sakura|char0|kero|char1)\.bindgroup(\d+)\.(name|default)$`.
+#[inline]
+fn parse_bindgroup_key(key: &str) -> Option<(u8, i32, &str)> {
+    let (scope, rest) = if let Some(r) = key.strip_prefix("sakura.bindgroup") {
+        (0u8, r)
+    } else if let Some(r) = key.strip_prefix("char0.bindgroup") {
+        (0u8, r)
+    } else if let Some(r) = key.strip_prefix("kero.bindgroup") {
+        (1u8, r)
+    } else if let Some(r) = key.strip_prefix("char1.bindgroup") {
+        (1u8, r)
+    } else {
+        return None;
+    };
+    let (digits, field) = rest.split_once('.')?;
+    if !matches!(field, "name" | "default") {
+        return None;
+    }
+    let bind_id = parse_ascii_digits_i32(digits)?;
+    Some((scope, bind_id, field))
+}
+
 pub fn parse_descript_txt(text: &str) -> ShellDescript {
-    static BIND_RE: OnceLock<Regex> = OnceLock::new();
-    let bind_re = BIND_RE.get_or_init(|| {
-        Regex::new(r"^(sakura|char0|kero|char1)\.bindgroup(\d+)\.(name|default)$").unwrap()
-    });
     let mut d = ShellDescript::default();
     for raw in text.lines() {
         let line = raw.trim();
@@ -1799,41 +1831,34 @@ pub fn parse_descript_txt(text: &str) -> ShellDescript {
         };
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
-        if let Some(caps) = bind_re.captures(&key) {
-            let scope = if matches!(&caps[1], "kero" | "char1") {
-                1
-            } else {
-                0
-            };
-            if let Ok(bind_id) = caps[2].parse::<i32>() {
-                let entry = upsert_bind_entry(&mut d.bind_groups, scope, bind_id);
-                match &caps[3] {
-                    "name" => {
-                        let parts: Vec<&str> = val.split(',').map(|s| s.trim()).collect();
-                        if parts.len() >= 2 {
-                            if !parts[0].is_empty() {
-                                entry.category = parts[0].to_string();
-                            }
-                            if !parts[1].is_empty() {
-                                entry.name = parts[1].to_string();
-                            }
-                            if let Some(opt) = parts.get(2) {
-                                if matches!(*opt, "1" | "true") {
-                                    entry.default_on = true;
-                                } else if matches!(*opt, "0" | "false") {
-                                    entry.default_on = false;
-                                }
-                            }
-                        } else if !val.is_empty() {
-                            entry.name = val.to_string();
+        if let Some((scope, bind_id, field)) = parse_bindgroup_key(&key) {
+            let entry = upsert_bind_entry(&mut d.bind_groups, scope, bind_id);
+            match field {
+                "name" => {
+                    let parts: Vec<&str> = val.split(',').map(|s| s.trim()).collect();
+                    if parts.len() >= 2 {
+                        if !parts[0].is_empty() {
+                            entry.category = parts[0].to_string();
                         }
+                        if !parts[1].is_empty() {
+                            entry.name = parts[1].to_string();
+                        }
+                        if let Some(opt) = parts.get(2) {
+                            if matches!(*opt, "1" | "true") {
+                                entry.default_on = true;
+                            } else if matches!(*opt, "0" | "false") {
+                                entry.default_on = false;
+                            }
+                        }
+                    } else if !val.is_empty() {
+                        entry.name = val.to_string();
                     }
-                    "default" => {
-                        let low = val.to_ascii_lowercase();
-                        entry.default_on = matches!(low.as_str(), "1" | "true" | "yes");
-                    }
-                    _ => {}
                 }
+                "default" => {
+                    let low = val.to_ascii_lowercase();
+                    entry.default_on = matches!(low.as_str(), "1" | "true" | "yes");
+                }
+                _ => {}
             }
             continue;
         }
@@ -1892,14 +1917,22 @@ pub fn parse_descript_txt(text: &str) -> ShellDescript {
     d
 }
 
+fn strip_surface_header_prefix(tok: &str) -> &str {
+    let b = tok.as_bytes();
+    if b.len() >= 14 && b[..14].eq_ignore_ascii_case(b"surface.append") {
+        &tok[14..]
+    } else if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"surface") {
+        &tok[7..]
+    } else {
+        tok
+    }
+}
+
 fn expand_surface_header(header: &str) -> (Vec<i32>, bool) {
     let clean = header.trim();
-    let is_append = clean.to_ascii_lowercase().starts_with("surface.append");
+    let is_append = clean.len() >= 14
+        && clean.as_bytes()[..14].eq_ignore_ascii_case(b"surface.append");
     let mut ids = BTreeSet::new();
-    static HDR_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
-    let pfx_re = HDR_PREFIX_RE.get_or_init(|| Regex::new(r"(?i)^surface(?:\.append)?").unwrap());
-    static RNG_RE: OnceLock<Regex> = OnceLock::new();
-    let rng_re = RNG_RE.get_or_init(|| Regex::new(r"^(\d+)\s*-\s*(\d+)$").unwrap());
 
     for part in clean.split(',') {
         let mut tok = part.trim();
@@ -1910,21 +1943,25 @@ fn expand_surface_header(header: &str) -> (Vec<i32>, bool) {
         if excl {
             tok = tok[1..].trim();
         }
-        let cleaned = pfx_re.replace(tok, "");
-        let tok_c = cleaned.trim();
-        if let Some(caps) = rng_re.captures(tok_c) {
-            let a: i32 = caps[1].parse().unwrap_or(0);
-            let b: i32 = caps[2].parse().unwrap_or(0);
-            let lo = a.min(b);
-            let hi = a.max(b).min(8192);
-            for x in lo..=hi {
-                if excl {
-                    ids.remove(&x);
-                } else {
-                    ids.insert(x);
+        let tok_c = strip_surface_header_prefix(tok).trim();
+        if let Some((lhs, rhs)) = tok_c.split_once('-') {
+            if let (Some(a), Some(b)) = (
+                parse_ascii_digits_i32(lhs.trim()),
+                parse_ascii_digits_i32(rhs.trim()),
+            ) {
+                let lo = a.min(b);
+                let hi = a.max(b).min(8192);
+                for x in lo..=hi {
+                    if excl {
+                        ids.remove(&x);
+                    } else {
+                        ids.insert(x);
+                    }
                 }
+                continue;
             }
-        } else if let Ok(x) = tok_c.parse::<i32>() {
+        }
+        if let Ok(x) = tok_c.parse::<i32>() {
             if excl {
                 ids.remove(&x);
             } else {
@@ -1957,12 +1994,50 @@ fn upsert_pat(anim: &mut SerikoAnimation, pat: SerikoPattern) {
     anim.patterns.sort_by_key(|p| p.index);
 }
 
+/// Zero-regex signed integer extractor (matches `-?\d+`).
 fn all_ints(s: &str) -> Vec<i32> {
-    static INT_RE: OnceLock<Regex> = OnceLock::new();
-    let re = INT_RE.get_or_init(|| Regex::new(r"-?\d+").unwrap());
-    re.find_iter(s)
-        .filter_map(|m| m.as_str().parse::<i32>().ok())
-        .collect()
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit()
+            || (b[i] == b'-' && i + 1 < b.len() && b[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            if b[i] == b'-' {
+                i += 1;
+            }
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if let Ok(v) = s[start..i].parse::<i32>() {
+                out.push(v);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Zero-regex parser for `^(\d+)patt[eu]rn(\d+)$`.
+#[inline]
+fn parse_s1_pattern_key(key: &str) -> Option<(i32, i32)> {
+    let b = key.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i + 7 >= b.len() {
+        return None;
+    }
+    let mid = &b[i..i + 7];
+    if mid != b"pattern" && mid != b"patturn" {
+        return None;
+    }
+    let aid = key[..i].parse::<i32>().ok()?;
+    let pidx = parse_ascii_digits_i32(&key[i + 7..])?;
+    Some((aid, pidx))
 }
 
 fn apply_surface_line(sdef: &mut SurfaceDef, line: &str) {
@@ -1972,24 +2047,13 @@ fn apply_surface_line(sdef: &mut SurfaceDef, line: &str) {
     }
     let key = parts[0].to_ascii_lowercase();
 
-    static COL_RE: OnceLock<Regex> = OnceLock::new();
-    static EL_RE: OnceLock<Regex> = OnceLock::new();
-    static S1_INT_RE: OnceLock<Regex> = OnceLock::new();
-    static S1_PAT_RE: OnceLock<Regex> = OnceLock::new();
-    static S2_INT_RE: OnceLock<Regex> = OnceLock::new();
-    static S2_PAT_RE: OnceLock<Regex> = OnceLock::new();
-
-    if let Some(c) = COL_RE
-        .get_or_init(|| Regex::new(r"^collision(\d+)$").unwrap())
-        .captures(&key)
-    {
+    if let Some(cid) = key.strip_prefix("collision").and_then(parse_ascii_digits_i32) {
         if parts.len() >= 6 {
             let left = int_safe(Some(parts[1]), 0);
             let top = int_safe(Some(parts[2]), 0);
             let right = int_safe(Some(parts[3]), 0);
             let bottom = int_safe(Some(parts[4]), 0);
             if right > left && bottom > top {
-                let cid: i32 = c[1].parse().unwrap_or(0);
                 sdef.collisions.retain(|x| x.cid != cid);
                 sdef.collisions.push(CollisionRect {
                     cid,
@@ -2004,12 +2068,8 @@ fn apply_surface_line(sdef: &mut SurfaceDef, line: &str) {
         return;
     }
 
-    if let Some(c) = EL_RE
-        .get_or_init(|| Regex::new(r"^element(\d+)$").unwrap())
-        .captures(&key)
-    {
+    if let Some(eid) = key.strip_prefix("element").and_then(parse_ascii_digits_i32) {
         if parts.len() >= 3 {
-            let eid: i32 = c[1].parse().unwrap_or(0);
             sdef.elements.retain(|x| x.eid != eid);
             sdef.elements.push(SurfaceElement {
                 eid,
@@ -2022,24 +2082,15 @@ fn apply_surface_line(sdef: &mut SurfaceDef, line: &str) {
         return;
     }
 
-    if let Some(c) = S1_INT_RE
-        .get_or_init(|| Regex::new(r"^(\d+)interval$").unwrap())
-        .captures(&key)
-    {
+    if let Some(aid) = key.strip_suffix("interval").and_then(parse_ascii_digits_i32) {
         if parts.len() >= 2 {
-            let aid: i32 = c[1].parse().unwrap_or(0);
             upsert_anim(sdef, aid).interval = parts[1..].join(",").to_ascii_lowercase();
         }
         return;
     }
 
-    if let Some(c) = S1_PAT_RE
-        .get_or_init(|| Regex::new(r"^(\d+)patt[eu]rn(\d+)$").unwrap())
-        .captures(&key)
-    {
+    if let Some((aid, pidx)) = parse_s1_pattern_key(&key) {
         if parts.len() >= 3 {
-            let aid: i32 = c[1].parse().unwrap_or(0);
-            let pidx: i32 = c[2].parse().unwrap_or(0);
             let method = parts
                 .get(3)
                 .map(|s| s.to_ascii_lowercase())
@@ -2081,56 +2132,53 @@ fn apply_surface_line(sdef: &mut SurfaceDef, line: &str) {
         return;
     }
 
-    if let Some(c) = S2_INT_RE
-        .get_or_init(|| Regex::new(r"^animation(\d+)\.interval$").unwrap())
-        .captures(&key)
-    {
-        if parts.len() >= 2 {
-            let aid: i32 = c[1].parse().unwrap_or(0);
-            upsert_anim(sdef, aid).interval = parts[1..].join(",").to_ascii_lowercase();
-        }
-        return;
-    }
-
-    if let Some(c) = S2_PAT_RE
-        .get_or_init(|| Regex::new(r"^animation(\d+)\.pattern(\d+)$").unwrap())
-        .captures(&key)
-    {
-        if parts.len() >= 3 {
-            let aid: i32 = c[1].parse().unwrap_or(0);
-            let pidx: i32 = c[2].parse().unwrap_or(0);
-            let method = parts[1].to_ascii_lowercase();
-            let anim = upsert_anim(sdef, aid);
-            if matches!(method.as_str(), "alternativestart" | "parallelstart" | "start") {
-                let tail = parts[2..].join(",");
-                upsert_pat(
-                    anim,
-                    SerikoPattern {
-                        index: pidx,
-                        method: "alternativestart".to_string(),
-                        surface_id: -1,
-                        delay_ms: 50,
-                        offset_x: 0,
-                        offset_y: 0,
-                        alt_ids: all_ints(&tail),
-                    },
-                );
-            } else {
-                upsert_pat(
-                    anim,
-                    SerikoPattern {
-                        index: pidx,
-                        method,
-                        surface_id: int_safe(Some(parts[2]), -1),
-                        delay_ms: int_safe(parts.get(3).copied(), 50).max(0) as u64,
-                        offset_x: int_safe(parts.get(4).copied(), 0),
-                        offset_y: int_safe(parts.get(5).copied(), 0),
-                        alt_ids: Vec::new(),
-                    },
-                );
+    if let Some(rest) = key.strip_prefix("animation") {
+        if let Some((aid_s, field)) = rest.split_once('.') {
+            if let Some(aid) = parse_ascii_digits_i32(aid_s) {
+                if field == "interval" {
+                    if parts.len() >= 2 {
+                        upsert_anim(sdef, aid).interval = parts[1..].join(",").to_ascii_lowercase();
+                    }
+                    return;
+                }
+                if let Some(pidx) = field.strip_prefix("pattern").and_then(parse_ascii_digits_i32) {
+                    if parts.len() >= 3 {
+                        let method = parts[1].to_ascii_lowercase();
+                        let anim = upsert_anim(sdef, aid);
+                        if matches!(method.as_str(), "alternativestart" | "parallelstart" | "start")
+                        {
+                            let tail = parts[2..].join(",");
+                            upsert_pat(
+                                anim,
+                                SerikoPattern {
+                                    index: pidx,
+                                    method: "alternativestart".to_string(),
+                                    surface_id: -1,
+                                    delay_ms: 50,
+                                    offset_x: 0,
+                                    offset_y: 0,
+                                    alt_ids: all_ints(&tail),
+                                },
+                            );
+                        } else {
+                            upsert_pat(
+                                anim,
+                                SerikoPattern {
+                                    index: pidx,
+                                    method,
+                                    surface_id: int_safe(Some(parts[2]), -1),
+                                    delay_ms: int_safe(parts.get(3).copied(), 50).max(0) as u64,
+                                    offset_x: int_safe(parts.get(4).copied(), 0),
+                                    offset_y: int_safe(parts.get(5).copied(), 0),
+                                    alt_ids: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                    return;
+                }
             }
         }
-        return;
     }
 
     if parts.len() >= 2 {
@@ -2866,8 +2914,13 @@ pub fn install_nar_archive(
         entries.push((i, norm));
     }
 
-    static SURF_PNG_RE: OnceLock<Regex> = OnceLock::new();
-    let surf_re = SURF_PNG_RE.get_or_init(|| Regex::new(r"(?i)^surface\d+\.png$").unwrap());
+    let is_surface_png = |fname: &str| -> bool {
+        let b = fname.as_bytes();
+        b.len() > 11
+            && b[..7].eq_ignore_ascii_case(b"surface")
+            && b[b.len() - 4..].eq_ignore_ascii_case(b".png")
+            && b[7..b.len() - 4].iter().all(|c| c.is_ascii_digit())
+    };
 
     let mut shell_dirs = BTreeSet::new();
     let mut balloon_dirs = BTreeSet::new();
@@ -2876,7 +2929,7 @@ pub fn install_nar_archive(
             Some((p, f)) => (p, f),
             None => ("", norm.as_str()),
         };
-        if surf_re.is_match(fname) {
+        if is_surface_png(fname) {
             shell_dirs.insert(parent.to_string());
         } else if fname.eq_ignore_ascii_case("balloons0.png") {
             balloon_dirs.insert(parent.to_string());

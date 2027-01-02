@@ -1482,6 +1482,79 @@ fn build_mcp_tools_catalog() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "nanikaai_sentinel_budget",
+            "description": "Manage the Sentinel Autonomy Budget (time-boxed & quota-boxed temporary trust lease for Low or Low+Medium local actions) with an always-on Hard Circuit Breaker that strictly blocks High risk, ExternalCall, and sensitive paths.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "hub", "presets", "preset", "grant", "revoke", "check", "open_chalkboard"],
+                        "description": "Budget action (default: 'status')."
+                    },
+                    "preset": {
+                        "type": "string",
+                        "enum": ["quick_safe", "work_session", "deep_focus"],
+                        "description": "Built-in lease preset: quick_safe (15m/5 Low), work_session (30m/10 Low+Med), deep_focus (60m/15 Low+Med)."
+                    },
+                    "max_risk": {
+                        "type": "string",
+                        "enum": ["low", "medium"],
+                        "description": "Maximum risk ceiling for grant ('high' is structurally forbidden by Hard Circuit Breaker)."
+                    },
+                    "duration_mins": {
+                        "type": "integer",
+                        "description": "Lease duration in minutes (1..=120)."
+                    },
+                    "max_ops": {
+                        "type": "integer",
+                        "description": "Maximum auto-approved local operations (1..=30)."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Optional custom label for the lease."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional revoke reason or dry-run check summary."
+                    },
+                    "action_key": {
+                        "type": "string",
+                        "description": "Action key to evaluate during dry-run 'check'."
+                    },
+                    "permission": {
+                        "type": "string",
+                        "enum": ["read_only", "write_local", "external_call"],
+                        "description": "Permission tier for dry-run 'check'."
+                    },
+                    "risk_level": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "description": "Risk level for dry-run 'check'."
+                    },
+                    "target_scope": {
+                        "type": "string",
+                        "description": "Target scope or path hint for dry-run 'check'."
+                    },
+                    "lang": {
+                        "type": "string",
+                        "enum": ["auto", "ja", "ko", "en"]
+                    },
+                    "speak": {
+                        "type": "boolean",
+                        "description": "When true, displays the Autonomy Budget Hub in the mascot balloon."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1641,6 +1714,12 @@ fn build_mcp_resources_catalog() -> Vec<Value> {
             "uri": "nanikaai://agent/plan",
             "name": "Chalkboard Multi-Step Preflight Plan",
             "description": "Currently staged multi-step Preflight Plan (per-step enabled/skip checklist, permission & risk badges, Markdown preview) and available preset catalog.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "nanikaai://sentinel/budget",
+            "name": "Sentinel Autonomy Budget & Session Trust Lease",
+            "description": "Current Sentinel Autonomy Budget status (Fail-Closed default or active time/quota lease, remaining ops/time, Hard Circuit Breaker guardrails, recent secret-masked budget events, and presets).",
             "mimeType": "application/json"
         }),
     ]
@@ -2976,6 +3055,56 @@ fn call_mcp_tool(backend: &dyn ServerBackend, name: &str, args: &Value) -> Resul
                 Err(e) => Ok(tool_err(e)),
             }
         }
+        "nanikaai_sentinel_budget" => {
+            let req = crate::sstp_server::SentinelBudgetActionReq {
+                action: args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .to_string(),
+                preset: args.get("preset").and_then(Value::as_str).map(String::from),
+                max_risk: args
+                    .get("max_risk")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                duration_mins: args
+                    .get("duration_mins")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                max_ops: args
+                    .get("max_ops")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                label: args.get("label").and_then(Value::as_str).map(String::from),
+                reason: args.get("reason").and_then(Value::as_str).map(String::from),
+                action_key: args
+                    .get("action_key")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                permission: args
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                risk_level: args
+                    .get("risk_level")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                target_scope: args
+                    .get("target_scope")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                lang: args.get("lang").and_then(Value::as_str).map(String::from),
+                speak: args.get("speak").and_then(Value::as_bool).unwrap_or(false),
+            };
+            match backend.on_sentinel_budget_action(req) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+                    Ok(tool_ok(text, val))
+                }
+                Err(e) => Ok(tool_err(e)),
+            }
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }
@@ -3057,6 +3186,7 @@ fn read_mcp_resource(backend: &dyn ServerBackend, uri: &str) -> Result<Value, St
         }
         "nanikaai://inbox" => backend.get_inbox(None),
         "nanikaai://agent/plan" => backend.get_agent_plan(),
+        "nanikaai://sentinel/budget" => backend.get_sentinel_budget(),
         _ => return Err(format!("Unknown MCP resource URI: '{uri}'")),
     };
     strip_sensitive_fields(&mut payload);

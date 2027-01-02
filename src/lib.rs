@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accessory_utils;
+pub mod agent_budget;
 pub mod agent_engine;
 pub mod agent_inbox;
 pub mod agent_plan;

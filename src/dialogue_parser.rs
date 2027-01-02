@@ -344,15 +344,18 @@ pub fn decode_byte_fallback_tokens(raw: &str) -> String {
 }
 
 pub fn strip_reasoning_blocks(raw: &str) -> String {
-    let decoded = decode_byte_fallback_tokens(raw);
-    let pass1 = think_complete_re().replace_all(&decoded, "");
-    let pass2 = think_orphan_close_re().replace_all(&pass1, "");
-    let pass3 = think_open_re().replace_all(&pass2, "");
-    let pass4 = control_token_re().replace_all(&pass3, "");
-    let pass5 = html_br_re().replace_all(&pass4, "\\n");
-    let pass6 = xml_wrapper_re().replace_all(&pass5, "");
-
-    let mut s = pass6.trim().to_string();
+    let mut s = if !raw.contains('<') && !raw.contains('|') {
+        raw.trim().to_string()
+    } else {
+        let decoded = decode_byte_fallback_tokens(raw);
+        let pass1 = think_complete_re().replace_all(&decoded, "");
+        let pass2 = think_orphan_close_re().replace_all(&pass1, "");
+        let pass3 = think_open_re().replace_all(&pass2, "");
+        let pass4 = control_token_re().replace_all(&pass3, "");
+        let pass5 = html_br_re().replace_all(&pass4, "\\n");
+        let pass6 = xml_wrapper_re().replace_all(&pass5, "");
+        pass6.trim().to_string()
+    };
     if s.starts_with("```") && s.ends_with("```") && s.len() >= 6 {
         let inner = &s[3..s.len() - 3];
         let stripped_head = if let Some(nl) = inner.find('\n') {
@@ -373,15 +376,40 @@ pub fn strip_reasoning_blocks(raw: &str) -> String {
 }
 
 pub fn normalize_sakura_script(text: &str) -> String {
-    let unescaped = double_escaped_sakura_re().replace_all(text, |caps: &regex::Captures| {
-        format!("\\{}", &caps[1])
-    });
-    let halfwidth = fullwidth_sakura_re().replace_all(&unescaped, |caps: &regex::Captures| {
-        format!("\\{}", &caps[1])
-    });
-    let unescaped_brackets = escaped_bracket_re().replace_all(&halfwidth, "$1");
+    let step_a: std::borrow::Cow<'_, str> = if text.contains("\\\\") {
+        double_escaped_sakura_re().replace_all(text, |caps: &regex::Captures| {
+            format!("\\{}", &caps[1])
+        })
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let step_b: std::borrow::Cow<'_, str> = if step_a.contains('￥') || step_a.contains('＼') {
+        fullwidth_sakura_re().replace_all(&step_a, |caps: &regex::Captures| {
+            format!("\\{}", &caps[1])
+        })
+    } else {
+        step_a
+    };
+    let unescaped_brackets: std::borrow::Cow<'_, str> = if step_b.contains("\\[")
+        || step_b.contains("\\]")
+        || step_b.contains("\\(")
+        || step_b.contains("\\)")
+        || step_b.contains("\\（")
+        || step_b.contains("\\）")
+    {
+        escaped_bracket_re().replace_all(&step_b, "$1")
+    } else {
+        step_b
+    };
 
     // Strip speaker prefixes such as "さくら(\0): " or "\nうにゅう(\1): " safely without lookbehind.
+    let needs_prefix_strip = unescaped_brackets.contains(':')
+        || unescaped_brackets.contains('：')
+        || unescaped_brackets.contains('(')
+        || unescaped_brackets.contains('（');
+    if !needs_prefix_strip {
+        return strip_stage_emotion_tags(unescaped_brackets.trim());
+    }
     let mut out = String::with_capacity(unescaped_brackets.len());
     for (idx, line) in unescaped_brackets.split('\n').enumerate() {
         if idx > 0 {

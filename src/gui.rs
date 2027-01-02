@@ -1684,40 +1684,108 @@ fn blit_swash_image(
     let gw_u = gw as usize;
     let sx0_u = sx0 as usize;
     let sx1_u = sx1 as usize;
+    let span_px = sx1_u - sx0_u;
+    let dst_col_off = ((dst_x0 + sx0) as usize) * 4;
+    let dst_span_bytes = span_px * 4;
     match img.content {
         SwashContent::Mask => {
             let (r, g, b, _) = color.as_rgba_tuple();
+            let r32 = r as u32;
+            let g32 = g as u32;
+            let b32 = b as u32;
+            let solid = [r, g, b, 255];
             for sy in sy0..sy1 {
                 let src_start = (sy as usize) * gw_u + sx0_u;
-                let src_end = (sy as usize) * gw_u + sx1_u;
-                if src_end > img.data.len() {
+                let src_end = src_start + span_px;
+                let dst_start = ((dst_y0 + sy) as usize) * dst_stride + dst_col_off;
+                let dst_end = dst_start + dst_span_bytes;
+                if src_end > img.data.len() || dst_end > bmp.data.len() {
                     break;
                 }
-                let dy = (dst_y0 + sy) as usize;
-                let mut didx = dy * dst_stride + ((dst_x0 + sx0) as usize) * 4;
-                for &alpha in &img.data[src_start..src_end] {
-                    if alpha != 0 {
-                        bmp.blend_at_offset(didx, r, g, b, alpha);
+                for (&alpha, dp) in img.data[src_start..src_end]
+                    .iter()
+                    .zip(bmp.data[dst_start..dst_end].chunks_exact_mut(4))
+                {
+                    if alpha == 0 {
+                        continue;
                     }
-                    didx += 4;
+                    if alpha == 255 {
+                        dp.copy_from_slice(&solid);
+                        continue;
+                    }
+                    let da = dp[3] as u32;
+                    if da == 0 {
+                        dp[0] = r;
+                        dp[1] = g;
+                        dp[2] = b;
+                        dp[3] = alpha;
+                        continue;
+                    }
+                    let sa = alpha as u32;
+                    let inv_sa = 255 - sa;
+                    if da == 255 {
+                        let rx = r32 * sa + dp[0] as u32 * inv_sa + 128;
+                        let gx = g32 * sa + dp[1] as u32 * inv_sa + 128;
+                        let bx = b32 * sa + dp[2] as u32 * inv_sa + 128;
+                        dp[0] = ((rx + (rx >> 8)) >> 8) as u8;
+                        dp[1] = ((gx + (gx >> 8)) >> 8) as u8;
+                        dp[2] = ((bx + (bx >> 8)) >> 8) as u8;
+                    } else {
+                        let d_t = da * inv_sa + 128;
+                        let d_mul = (d_t + (d_t >> 8)) >> 8;
+                        let out_a = sa + d_mul;
+                        if out_a > 0 {
+                            dp[0] = ((r32 * sa + dp[0] as u32 * d_mul) / out_a).min(255) as u8;
+                            dp[1] = ((g32 * sa + dp[1] as u32 * d_mul) / out_a).min(255) as u8;
+                            dp[2] = ((b32 * sa + dp[2] as u32 * d_mul) / out_a).min(255) as u8;
+                            dp[3] = out_a.min(255) as u8;
+                        }
+                    }
                 }
             }
         }
         SwashContent::Color => {
             for sy in sy0..sy1 {
                 let src_start = ((sy as usize) * gw_u + sx0_u) * 4;
-                let src_end = ((sy as usize) * gw_u + sx1_u) * 4;
-                if src_end > img.data.len() {
+                let src_end = src_start + dst_span_bytes;
+                let dst_start = ((dst_y0 + sy) as usize) * dst_stride + dst_col_off;
+                let dst_end = dst_start + dst_span_bytes;
+                if src_end > img.data.len() || dst_end > bmp.data.len() {
                     break;
                 }
-                let dy = (dst_y0 + sy) as usize;
-                let mut didx = dy * dst_stride + ((dst_x0 + sx0) as usize) * 4;
-                for px in img.data[src_start..src_end].chunks_exact(4) {
-                    let alpha = px[3];
-                    if alpha != 0 {
-                        bmp.blend_at_offset(didx, px[0], px[1], px[2], alpha);
+                for (sp, dp) in img.data[src_start..src_end]
+                    .chunks_exact(4)
+                    .zip(bmp.data[dst_start..dst_end].chunks_exact_mut(4))
+                {
+                    let alpha = sp[3];
+                    if alpha == 0 {
+                        continue;
                     }
-                    didx += 4;
+                    if alpha == 255 || dp[3] == 0 {
+                        dp.copy_from_slice(sp);
+                        continue;
+                    }
+                    let sa = alpha as u32;
+                    let inv_sa = 255 - sa;
+                    let da = dp[3] as u32;
+                    if da == 255 {
+                        let rx = sp[0] as u32 * sa + dp[0] as u32 * inv_sa + 128;
+                        let gx = sp[1] as u32 * sa + dp[1] as u32 * inv_sa + 128;
+                        let bx = sp[2] as u32 * sa + dp[2] as u32 * inv_sa + 128;
+                        dp[0] = ((rx + (rx >> 8)) >> 8) as u8;
+                        dp[1] = ((gx + (gx >> 8)) >> 8) as u8;
+                        dp[2] = ((bx + (bx >> 8)) >> 8) as u8;
+                    } else {
+                        let d_t = da * inv_sa + 128;
+                        let d_mul = (d_t + (d_t >> 8)) >> 8;
+                        let out_a = sa + d_mul;
+                        if out_a > 0 {
+                            dp[0] = ((sp[0] as u32 * sa + dp[0] as u32 * d_mul) / out_a).min(255) as u8;
+                            dp[1] = ((sp[1] as u32 * sa + dp[1] as u32 * d_mul) / out_a).min(255) as u8;
+                            dp[2] = ((sp[2] as u32 * sa + dp[2] as u32 * d_mul) / out_a).min(255) as u8;
+                            dp[3] = out_a.min(255) as u8;
+                        }
+                    }
                 }
             }
         }
@@ -3452,6 +3520,7 @@ enum MenuCommand {
     ShowWorkspaceHub,
     ShowDelegationInbox,
     ShowPreflightPlan,
+    ShowAutonomyBudget,
     ShowRoutinesHub,
     ShowOrganizerHub,
     ShowMcpHub,
@@ -5688,6 +5757,45 @@ impl ServerBackend for GuiServerBackend {
         }
         Ok(val)
     }
+
+    fn get_sentinel_budget(&self) -> Value {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let snap = crate::agent_budget::current_global_budget_snapshot();
+        crate::agent_budget::budget_snapshot_json(&snap, lang)
+    }
+
+    fn on_sentinel_budget_action(
+        &self,
+        req: crate::sstp_server::SentinelBudgetActionReq,
+    ) -> Result<Value, String> {
+        let cfg = self.config_store.get();
+        let lang = crate::i18n::resolve_ui_lang(&cfg.ui_language);
+        let speak = req.speak;
+        let act = req.action.trim().to_ascii_lowercase();
+        let (val, script_opt) = crate::sstp_server::execute_sentinel_budget_action(lang, req)?;
+        if speak || act == "hub" {
+            if let Some(script) = script_opt {
+                if !script.is_empty() {
+                    let _ = self
+                        .proxy
+                        .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
+                }
+            }
+        }
+        if matches!(
+            act.as_str(),
+            "open_chalkboard" | "open_board" | "board" | "preset" | "grant" | "revoke"
+        ) {
+            let _ = self.proxy.send_event(UserEvent::AgentBoardUpdated {
+                open: matches!(act.as_str(), "open_chalkboard" | "open_board" | "board"),
+                close: false,
+                toggle_board: false,
+                toggle_engineer: None,
+            });
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -7290,6 +7398,21 @@ impl AppRuntime {
         let _ = crate::agent_secretary::set_plan_view(true, lang);
         self.open_chalkboard_window();
         self.redraw_chalkboard_window();
+    }
+
+    fn open_chalkboard_budget_view(&mut self) {
+        let _ = crate::agent_secretary::set_budget_view(true);
+        self.open_chalkboard_window();
+        self.redraw_chalkboard_window();
+    }
+
+    fn show_autonomy_budget_in_balloon(&mut self) {
+        let lang = self.effective_ui_lang();
+        let snap = crate::agent_budget::current_global_budget_snapshot();
+        let script = crate::agent_budget::build_budget_hub_script(&snap, lang);
+        let _ = self
+            .proxy
+            .send_event(UserEvent::PlayActionsNoBacklog(parse_dialogue(&script)));
     }
 
     fn show_preflight_plan_in_balloon(&mut self) {
@@ -9397,6 +9520,69 @@ impl AppRuntime {
                     }
                 }
             }
+            "budget" => {
+                let trimmed = parsed.args.trim();
+                let mut parts = trimmed.split_whitespace();
+                let sub = parts.next().unwrap_or("hub").to_ascii_lowercase();
+                if let Some(preset) = crate::agent_budget::BudgetPreset::parse(&sub) {
+                    let _ = crate::agent_secretary::grant_budget_preset_and_notify(preset, lang);
+                    self.open_chalkboard_budget_view();
+                    self.show_autonomy_budget_in_balloon();
+                } else {
+                    match sub.as_str() {
+                        "board" | "chalkboard" | "칠판" | "黒板" => {
+                            self.open_chalkboard_budget_view();
+                        }
+                        "revoke" | "off" | "stop" | "clear" | "철회" | "해제" | "撤回" => {
+                            let _ = crate::agent_secretary::revoke_budget_and_notify(
+                                "User slash /budget revoke",
+                            );
+                            self.redraw_chalkboard_window();
+                            self.show_autonomy_budget_in_balloon();
+                        }
+                        "grant" | "부여" | "허용" | "許可" => {
+                            let mins_tok = parts.next().unwrap_or("15");
+                            let ops_tok = parts.next().unwrap_or("5");
+                            let risk_tok = parts.next().unwrap_or("low");
+                            let mins = mins_tok
+                                .trim_end_matches('m')
+                                .parse::<u32>()
+                                .unwrap_or(15);
+                            let ops = ops_tok.parse::<u32>().unwrap_or(5);
+                            match crate::agent_budget::BudgetMaxRisk::parse(risk_tok) {
+                                Ok(max_risk) => {
+                                    if let Err(err) =
+                                        crate::agent_secretary::grant_budget_custom_and_notify(
+                                            max_risk, mins, ops, None,
+                                        )
+                                    {
+                                        let safe_err =
+                                            crate::agent_budget::sanitize_budget_text(&err, 80);
+                                        let sc = format!("\\0\\s[0]⚠ {safe_err}\\e");
+                                        let _ = self.proxy.send_event(
+                                            UserEvent::PlayActionsNoBacklog(parse_dialogue(&sc)),
+                                        );
+                                    } else {
+                                        self.open_chalkboard_budget_view();
+                                        self.show_autonomy_budget_in_balloon();
+                                    }
+                                }
+                                Err(err) => {
+                                    let safe_err =
+                                        crate::agent_budget::sanitize_budget_text(&err, 88);
+                                    let sc = format!("\\0\\s[0]⚡ {safe_err}\\e");
+                                    let _ = self.proxy.send_event(
+                                        UserEvent::PlayActionsNoBacklog(parse_dialogue(&sc)),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            self.show_autonomy_budget_in_balloon();
+                        }
+                    }
+                }
+            }
             _ => self.show_slash_palette_in_balloon(),
         }
         true
@@ -10488,6 +10674,10 @@ impl AppRuntime {
                 cmd: MenuCommand::ShowSentinelSecurity,
             });
             rows.push(MenuRow {
+                label: ui_s.menu_autonomy_budget.to_string(),
+                cmd: MenuCommand::ShowAutonomyBudget,
+            });
+            rows.push(MenuRow {
                 label: ui_s.menu_prompt_hub.to_string(),
                 cmd: MenuCommand::ShowPromptHub,
             });
@@ -11015,6 +11205,11 @@ impl AppRuntime {
             &view_sub,
             ui_s.menu_sentinel_security.trim(),
             MenuCommand::ShowSentinelSecurity,
+        );
+        add_item(
+            &view_sub,
+            ui_s.menu_autonomy_budget.trim(),
+            MenuCommand::ShowAutonomyBudget,
         );
         add_item(
             &view_sub,
@@ -12062,6 +12257,10 @@ impl AppRuntime {
             MenuCommand::ShowSentinelSecurity => {
                 self.show_sentinel_security_hub_in_balloon();
             }
+            MenuCommand::ShowAutonomyBudget => {
+                self.open_chalkboard_budget_view();
+                self.show_autonomy_budget_in_balloon();
+            }
             MenuCommand::ShowPromptHub => {
                 self.show_prompt_hub_in_balloon(0);
             }
@@ -12836,6 +13035,9 @@ impl AppRuntime {
                             | crate::agent_secretary::ChalkboardClickAction::ToggleSecurityView
                             | crate::agent_secretary::ChalkboardClickAction::ToggleInboxView
                             | crate::agent_secretary::ChalkboardClickAction::TogglePlanView
+                            | crate::agent_secretary::ChalkboardClickAction::ToggleBudgetView
+                            | crate::agent_secretary::ChalkboardClickAction::BudgetGrantPreset(_)
+                            | crate::agent_secretary::ChalkboardClickAction::BudgetRevoke
                             | crate::agent_secretary::ChalkboardClickAction::PlanToggleStep(_)
                             | crate::agent_secretary::ChalkboardClickAction::PlanExecute
                             | crate::agent_secretary::ChalkboardClickAction::PlanSelectAll
@@ -13645,6 +13847,38 @@ impl AppRuntime {
                             let _ = crate::agent_secretary::cancel_preflight_plan();
                             self.redraw_chalkboard_window();
                             self.show_preflight_plan_in_balloon();
+                        } else if cid == "__budget_open_board" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            self.open_chalkboard_budget_view();
+                        } else if cid == "__budget_preset_safe" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let lang = self.effective_ui_lang();
+                            let _ = crate::agent_secretary::grant_budget_preset_and_notify(
+                                crate::agent_budget::BudgetPreset::QuickSafe,
+                                lang,
+                            );
+                            self.redraw_chalkboard_window();
+                            self.show_autonomy_budget_in_balloon();
+                        } else if cid == "__budget_preset_work" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let lang = self.effective_ui_lang();
+                            let _ = crate::agent_secretary::grant_budget_preset_and_notify(
+                                crate::agent_budget::BudgetPreset::WorkSession,
+                                lang,
+                            );
+                            self.redraw_chalkboard_window();
+                            self.show_autonomy_budget_in_balloon();
+                        } else if cid == "__budget_revoke" {
+                            self.playback.sakura_choices.clear();
+                            self.playback.kero_choices.clear();
+                            let _ = crate::agent_secretary::revoke_budget_and_notify(
+                                "User balloon hub revoke",
+                            );
+                            self.redraw_chalkboard_window();
+                            self.show_autonomy_budget_in_balloon();
                         } else if cid == "__workspace_list__" {
                             self.playback.sakura_choices.clear();
                             self.playback.kero_choices.clear();
@@ -14401,6 +14635,11 @@ impl AppRuntime {
                                         crate::agent_inbox::export_inbox_digest_markdown(
                                             &store, ui_lang,
                                         )
+                                    } else if snap.budget_view {
+                                        crate::agent_budget::export_budget_markdown(
+                                            &snap.budget,
+                                            ui_lang,
+                                        )
                                     } else if snap.security_view {
                                         crate::agent_secretary::export_security_audit_markdown_from_snapshot(
                                             &snap, ui_lang,
@@ -14427,6 +14666,22 @@ impl AppRuntime {
                                 }
                                 crate::agent_secretary::ChalkboardClickAction::TogglePlanView => {
                                     let _ = crate::agent_secretary::toggle_plan_view(ui_lang);
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::ToggleBudgetView => {
+                                    let _ = crate::agent_secretary::toggle_budget_view();
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::BudgetGrantPreset(preset) => {
+                                    let _ = crate::agent_secretary::grant_budget_preset_and_notify(
+                                        preset, ui_lang,
+                                    );
+                                    need_redraw = true;
+                                }
+                                crate::agent_secretary::ChalkboardClickAction::BudgetRevoke => {
+                                    let _ = crate::agent_secretary::revoke_budget_and_notify(
+                                        "Chalkboard immediate revoke",
+                                    );
                                     need_redraw = true;
                                 }
                                 crate::agent_secretary::ChalkboardClickAction::PlanToggleStep(idx) => {
@@ -15355,49 +15610,24 @@ impl AppRuntime {
                     m.max_visible_rows = 24;
                     let (_, tools_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
                     let _ = tools_bmp.save_png(&proof_dir.join("proof-menu-tools-ko.png"));
-                    m.scroll_row = m.rows.len().saturating_sub(m.max_visible_rows);
-                    m.hovered_idx = m
-                        .rows
-                        .iter()
-                        .position(|r| matches!(r.cmd, MenuCommand::ShowOrganizerHub));
-                    let (_, tools_org_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
-                    let _ = tools_org_bmp
-                        .save_png(&proof_dir.join("proof-menu-tools-organizer-ko.png"));
-                    m.hovered_idx = m
-                        .rows
-                        .iter()
-                        .position(|r| matches!(r.cmd, MenuCommand::ShowMcpHub));
-                    let (_, tools_mcp_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
-                    let _ = tools_mcp_bmp
-                        .save_png(&proof_dir.join("proof-menu-tools-mcphub-ko.png"));
-                    m.hovered_idx = m
-                        .rows
-                        .iter()
-                        .position(|r| matches!(r.cmd, MenuCommand::ShowMemoryVault));
-                    let (_, tools_mem_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
-                    let _ = tools_mem_bmp
-                        .save_png(&proof_dir.join("proof-menu-tools-memory-ko.png"));
-                    m.hovered_idx = m
-                        .rows
-                        .iter()
-                        .position(|r| matches!(r.cmd, MenuCommand::ShowWorkspaceHub));
-                    let (_, tools_ws_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
-                    let _ = tools_ws_bmp
-                        .save_png(&proof_dir.join("proof-menu-tools-workspace-ko.png"));
-                    m.hovered_idx = m
-                        .rows
-                        .iter()
-                        .position(|r| matches!(r.cmd, MenuCommand::ShowDelegationInbox));
-                    let (_, tools_inbox_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
-                    let _ = tools_inbox_bmp
-                        .save_png(&proof_dir.join("proof-menu-tools-inbox-ko.png"));
-                    m.hovered_idx = m
-                        .rows
-                        .iter()
-                        .position(|r| matches!(r.cmd, MenuCommand::ShowPreflightPlan));
-                    let (_, tools_plan_bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
-                    let _ = tools_plan_bmp
-                        .save_png(&proof_dir.join("proof-menu-tools-plan-ko.png"));
+                    let proof_targets: &[(fn(&MenuCommand) -> bool, &str)] = &[
+                        (|c| matches!(c, MenuCommand::ShowOrganizerHub), "proof-menu-tools-organizer-ko.png"),
+                        (|c| matches!(c, MenuCommand::ShowMcpHub), "proof-menu-tools-mcphub-ko.png"),
+                        (|c| matches!(c, MenuCommand::ShowMemoryVault), "proof-menu-tools-memory-ko.png"),
+                        (|c| matches!(c, MenuCommand::ShowWorkspaceHub), "proof-menu-tools-workspace-ko.png"),
+                        (|c| matches!(c, MenuCommand::ShowDelegationInbox), "proof-menu-tools-inbox-ko.png"),
+                        (|c| matches!(c, MenuCommand::ShowPreflightPlan), "proof-menu-tools-plan-ko.png"),
+                        (|c| matches!(c, MenuCommand::ShowAutonomyBudget), "proof-menu-tools-budget-ko.png"),
+                    ];
+                    let max_scroll = m.rows.len().saturating_sub(m.max_visible_rows);
+                    for &(pred, fname) in proof_targets {
+                        m.hovered_idx = m.rows.iter().position(|r| pred(&r.cmd));
+                        if let Some(idx) = m.hovered_idx {
+                            m.scroll_row = idx.saturating_sub(m.max_visible_rows / 2).min(max_scroll);
+                        }
+                        let (_, bmp) = m.render_bitmap(&mut self.text_renderer, 2.0);
+                        let _ = bmp.save_png(&proof_dir.join(fname));
+                    }
                 }
                 self.expanded_menu_section = prev_sec;
 
@@ -15712,6 +15942,8 @@ impl AppRuntime {
                     inbox_items: Vec::new(),
                     plan_view: false,
                     preflight_plan: None,
+                    budget_view: false,
+                    budget: crate::agent_budget::BudgetSnapshot::default(),
                 };
                 let _ = crate::agent_secretary::render_chalkboard_into(
                     &mut cb_bmp,
@@ -15806,6 +16038,8 @@ impl AppRuntime {
                     inbox_items: Vec::new(),
                     plan_view: false,
                     preflight_plan: None,
+                    budget_view: false,
+                    budget: crate::agent_budget::BudgetSnapshot::default(),
                 };
                 let _ = crate::agent_secretary::render_chalkboard_into(
                     &mut cb_bmp,
@@ -15872,6 +16106,8 @@ impl AppRuntime {
                     inbox_items: Vec::new(),
                     plan_view: false,
                     preflight_plan: None,
+                    budget_view: false,
+                    budget: crate::agent_budget::BudgetSnapshot::default(),
                 };
                 let _ = crate::agent_secretary::render_chalkboard_into(
                     &mut cb_bmp,
@@ -16120,6 +16356,8 @@ impl AppRuntime {
                     inbox_items: demo_inbox_store.items.clone(),
                     plan_view: false,
                     preflight_plan: None,
+                    budget_view: false,
+                    budget: crate::agent_budget::BudgetSnapshot::default(),
                 };
                 let _ = crate::agent_secretary::render_chalkboard_into(
                     &mut cb_bmp,
@@ -16169,6 +16407,8 @@ impl AppRuntime {
                     inbox_items: Vec::new(),
                     plan_view: true,
                     preflight_plan: Some(demo_plan.clone()),
+                    budget_view: false,
+                    budget: crate::agent_budget::BudgetSnapshot::default(),
                 };
                 let _ = crate::agent_secretary::render_chalkboard_into(
                     &mut cb_bmp,
@@ -16181,7 +16421,55 @@ impl AppRuntime {
                     false,
                 );
                 let _ = cb_bmp.save_png(&proof_dir.join("proof-chalkboard-plan-ko.png"));
+
+                // SPEC-AGT-10: In-memory Sentinel Autonomy Budget Chalkboard & Zero-Scroll Balloon Hub proofs
+                let demo_budget = crate::agent_budget::demo_active_budget_snapshot(crate::i18n::UiLang::Ko);
+                let demo_budget_cb_snap = crate::agent_secretary::AgentBoardSnapshot {
+                    mission: demo_agent_snap.mission.clone(),
+                    engineer_mode_auto: true,
+                    recent_audit: Vec::new(),
+                    always_allowed: vec!["clipboard_triage_apply".to_string()],
+                    history_count: 2,
+                    history_index: None,
+                    viewing_history: false,
+                    history_pos: 1,
+                    history_total: 2,
+                    security_view: false,
+                    audit_total: 5,
+                    redacted_audit_count: 1,
+                    inbox_view: false,
+                    inbox_unread_only: false,
+                    inbox_unread_count: 2,
+                    inbox_pending_count: 1,
+                    inbox_items: Vec::new(),
+                    plan_view: false,
+                    preflight_plan: None,
+                    budget_view: true,
+                    budget: demo_budget.clone(),
+                };
+                let _ = crate::agent_secretary::render_chalkboard_into(
+                    &mut cb_bmp,
+                    &demo_budget_cb_snap,
+                    &mut self.text_renderer,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_W,
+                    crate::agent_secretary::CHALKBOARD_LOGICAL_H,
+                    2.0,
+                    crate::i18n::UiLang::Ko,
+                    false,
+                );
+                let _ = cb_bmp.save_png(&proof_dir.join("proof-chalkboard-budget-ko.png"));
                 drop(cb_bmp);
+
+                let budget_hub_script =
+                    crate::agent_budget::build_budget_hub_script(&demo_budget, crate::i18n::UiLang::Ko);
+                self.playback.enqueue(parse_dialogue(&budget_hub_script));
+                let _ = self.playback.fast_forward();
+                self.sync_balloons_to_playback();
+                if let Some(ref sb) = self.sakura_balloon {
+                    let _ = sb
+                        .last_render_bmp
+                        .save_png(&proof_dir.join("proof-budget-hub-ko.png"));
+                }
 
                 let plan_hub_script =
                     crate::agent_plan::build_plan_hub_script(Some(&demo_plan), crate::i18n::UiLang::Ko);
@@ -17418,6 +17706,62 @@ impl AppRuntime {
                 .contains("\"max_steps\"")
             {
                 return Err(format!("MCP nanikaai://agent/plan 응답 이상: {mcp_plan_res}"));
+            }
+
+            // SPEC-AGT-10 Live HTTP /api/sentinel/budget & MCP nanikaai://sentinel/budget check
+            let budget_get: Value = client
+                .get(format!(
+                    "http://127.0.0.1:{}/api/sentinel/budget",
+                    srv.http_port
+                ))
+                .send()
+                .map_err(|e| format!("HTTP GET /api/sentinel/budget 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("HTTP GET /api/sentinel/budget JSON 오류: {e}"))?;
+            if budget_get["ok"] != true
+                || budget_get["hard_circuit_breaker"]["enforced"] != true
+            {
+                return Err(format!("GET /api/sentinel/budget 응답 이상: {budget_get}"));
+            }
+            let budget_high_status = client
+                .post(format!(
+                    "http://127.0.0.1:{}/api/sentinel/budget",
+                    srv.http_port
+                ))
+                .json(&json!({
+                    "action": "grant",
+                    "max_risk": "high",
+                    "duration_mins": 15,
+                    "max_ops": 5
+                }))
+                .send()
+                .map_err(|e| format!("POST /api/sentinel/budget HIGH 차단 400 검증 실패: {e}"))?
+                .status();
+            if budget_high_status != reqwest::StatusCode::BAD_REQUEST {
+                return Err(format!(
+                    "POST /api/sentinel/budget HIGH 위험도 400 차단 실패: {budget_high_status}"
+                ));
+            }
+            let mcp_budget_res: Value = client
+                .post(format!("http://127.0.0.1:{}/mcp", srv.http_port))
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9909,
+                    "method": "resources/read",
+                    "params": { "uri": "nanikaai://sentinel/budget" }
+                }))
+                .send()
+                .map_err(|e| format!("MCP nanikaai://sentinel/budget 실패: {e}"))?
+                .json()
+                .map_err(|e| format!("MCP nanikaai://sentinel/budget JSON 오류: {e}"))?;
+            if !mcp_budget_res["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("\"hard_circuit_breaker\"")
+            {
+                return Err(format!(
+                    "MCP nanikaai://sentinel/budget 응답 이상: {mcp_budget_res}"
+                ));
             }
 
             // TCP SSTP/1.4 test

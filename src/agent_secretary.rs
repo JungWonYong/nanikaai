@@ -713,6 +713,10 @@ pub struct AgentBoardSnapshot {
     pub plan_view: bool,
     #[serde(default)]
     pub preflight_plan: Option<crate::agent_plan::PreflightPlan>,
+    #[serde(default)]
+    pub budget_view: bool,
+    #[serde(default)]
+    pub budget: crate::agent_budget::BudgetSnapshot,
 }
 
 #[derive(Debug, Clone)]
@@ -746,6 +750,7 @@ struct AgentRuntime {
     inbox_unread_only: bool,
     plan_view: bool,
     preflight_plan: Option<crate::agent_plan::PreflightPlan>,
+    budget_view: bool,
     storage_dir: Option<PathBuf>,
     last_exported_markdown: Option<String>,
     seq: u64,
@@ -833,6 +838,8 @@ impl AgentRuntime {
             inbox_items,
             plan_view: self.plan_view,
             preflight_plan: self.preflight_plan.clone(),
+            budget_view: self.budget_view,
+            budget: crate::agent_budget::current_global_budget_snapshot(),
         }
     }
 
@@ -858,6 +865,7 @@ impl AgentRuntime {
         self.history_cursor = None;
         self.security_view = false;
         self.plan_view = false;
+        self.budget_view = false;
         if matches!(
             self.mission.status,
             MissionStatus::Completed | MissionStatus::Cancelled | MissionStatus::Failed
@@ -1098,6 +1106,7 @@ pub fn save_mission_history_to(dir: &Path, history: &[AgentMission]) -> Result<b
 
 /// Configure `~/.nanikaai` storage directory and load persisted audit log, always-allowed policy, and mission history.
 pub fn set_agent_storage_dir(dir: PathBuf) {
+    crate::agent_budget::init_global_budget(&dir);
     let audit = load_audit_log_from(&dir);
     let policy = load_policy_from(&dir);
     let history = load_mission_history_from(&dir);
@@ -1110,6 +1119,7 @@ pub fn set_agent_storage_dir(dir: PathBuf) {
     g.history_cursor = None;
     g.preflight_plan = draft_plan;
     g.plan_view = false;
+    g.budget_view = false;
 }
 
 /// Step through persisted Chalkboard mission history (`delta > 0` = older, `delta < 0` = newer / Live).
@@ -1346,6 +1356,7 @@ pub fn set_security_view(enabled: bool) -> AgentBoardSnapshot {
         if enabled {
             g.inbox_view = false;
             g.plan_view = false;
+            g.budget_view = false;
         }
         g.snapshot()
     };
@@ -1357,11 +1368,131 @@ pub fn set_security_view(enabled: bool) -> AgentBoardSnapshot {
 pub fn toggle_security_view() -> AgentBoardSnapshot {
     let snap = {
         let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
-        g.security_view = !g.security_view;
-        if g.security_view {
+        if g.budget_view {
+            // Return from budget sub-view back to main mission board via header back button
+            g.budget_view = false;
+            g.security_view = false;
+        } else {
+            g.security_view = !g.security_view;
+            if g.security_view {
+                g.inbox_view = false;
+                g.plan_view = false;
+                g.budget_view = false;
+            }
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Enable or disable the Chalkboard's Sentinel Autonomy Budget view (`SPEC-AGT-10`).
+pub fn set_budget_view(enabled: bool) -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.budget_view = enabled;
+        if enabled {
+            g.security_view = false;
             g.inbox_view = false;
             g.plan_view = false;
         }
+        g.snapshot()
+    };
+    notify_agent_changed(enabled);
+    snap
+}
+
+/// Toggle between the Chalkboard's Sentinel Autonomy Budget view and Policy/Audit view (`SPEC-AGT-10`).
+pub fn toggle_budget_view() -> AgentBoardSnapshot {
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if g.budget_view {
+            g.budget_view = false;
+            g.security_view = true;
+            g.inbox_view = false;
+            g.plan_view = false;
+        } else {
+            g.budget_view = true;
+            g.security_view = false;
+            g.inbox_view = false;
+            g.plan_view = false;
+        }
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Grant a preset Sentinel Autonomy Budget lease, record audit & refresh Chalkboard (`SPEC-AGT-10`).
+pub fn grant_budget_preset_and_notify(
+    preset: crate::agent_budget::BudgetPreset,
+    lang: UiLang,
+) -> AgentBoardSnapshot {
+    let b = crate::agent_budget::grant_global_budget_preset(preset, lang);
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.record_audit(
+            "autonomy_budget",
+            "budget_granted",
+            &format!(
+                "{} ({}m / {} ops)",
+                preset.id(),
+                b.duration_mins,
+                b.max_ops
+            ),
+        );
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    snap
+}
+
+/// Grant a custom Sentinel Autonomy Budget lease (`SPEC-AGT-10`).
+pub fn grant_budget_custom_and_notify(
+    max_risk: crate::agent_budget::BudgetMaxRisk,
+    duration_mins: u32,
+    max_ops: u32,
+    label: Option<&str>,
+) -> Result<AgentBoardSnapshot, String> {
+    let b = crate::agent_budget::grant_global_budget(
+        max_risk,
+        duration_mins,
+        max_ops,
+        None,
+        label,
+    )?;
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.record_audit(
+            "autonomy_budget",
+            "budget_granted",
+            &format!(
+                "{} ({}m / {} ops)",
+                max_risk.as_str(),
+                b.duration_mins,
+                b.max_ops
+            ),
+        );
+        g.snapshot()
+    };
+    notify_agent_changed(false);
+    Ok(snap)
+}
+
+/// Immediately revoke the active Sentinel Autonomy Budget lease (`SPEC-AGT-10`).
+pub fn revoke_budget_and_notify(reason: &str) -> AgentBoardSnapshot {
+    let _ = crate::agent_budget::revoke_global_budget(reason);
+    let snap = {
+        let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+        g.record_audit(
+            "autonomy_budget",
+            "budget_revoked",
+            if reason.trim().is_empty() {
+                "Immediate user revoke (Fail-Closed)"
+            } else {
+                reason
+            },
+        );
         g.snapshot()
     };
     notify_agent_changed(false);
@@ -1376,6 +1507,7 @@ pub fn set_inbox_view(enabled: bool) -> AgentBoardSnapshot {
         if enabled {
             g.security_view = false;
             g.plan_view = false;
+            g.budget_view = false;
         }
         g.snapshot()
     };
@@ -1391,6 +1523,7 @@ pub fn toggle_inbox_view() -> AgentBoardSnapshot {
         if g.inbox_view {
             g.security_view = false;
             g.plan_view = false;
+            g.budget_view = false;
         }
         g.snapshot()
     };
@@ -1418,6 +1551,7 @@ pub fn set_plan_view(enabled: bool, lang: UiLang) -> AgentBoardSnapshot {
         if enabled {
             g.security_view = false;
             g.inbox_view = false;
+            g.budget_view = false;
             if g.preflight_plan.is_none() {
                 g.seq += 1;
                 let plan = crate::agent_plan::build_preset_preflight_plan(
@@ -1460,6 +1594,7 @@ pub fn stage_preset_preflight_plan(preset: SecretaryPreset, lang: UiLang) -> Age
         g.plan_view = true;
         g.security_view = false;
         g.inbox_view = false;
+        g.budget_view = false;
         g.record_audit("plan_stage", "staged", &title);
         g.snapshot()
     };
@@ -1486,6 +1621,7 @@ pub fn stage_custom_preflight_plan(
         g.plan_view = true;
         g.security_view = false;
         g.inbox_view = false;
+        g.budget_view = false;
         g.record_audit("plan_stage_custom", "staged", &clean_title);
         g.snapshot()
     };
@@ -1718,10 +1854,41 @@ pub fn execute_staged_preflight_plan(
                     None
                 };
 
+                let mut budget_auto_note: Option<String> = None;
                 let auto_allow = {
                     let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
                     g.always_allowed.contains("diary_sync")
+                } || {
+                    if let crate::agent_budget::BudgetEvalDecision::AutoApproved {
+                        remaining_ops,
+                        max_ops,
+                        ..
+                    } = crate::agent_budget::try_consume_global_budget(
+                        "diary_sync",
+                        StepPermission::WriteLocal,
+                        ApprovalRiskLevel::Medium,
+                        "task_diary",
+                        &plan.title,
+                    ) {
+                        budget_auto_note = Some(format!(
+                            "Auto-approved (Budget {remaining_ops}/{max_ops} left)"
+                        ));
+                        let _ = crate::agent_inbox::push_global_inbox_item(
+                            crate::agent_inbox::InboxSource::Mission,
+                            crate::agent_inbox::InboxSeverity::Completed,
+                            &plan.title,
+                            &format!("Autonomy Budget auto-approved diary_sync ({remaining_ops}/{max_ops} left)"),
+                            "/budget",
+                        );
+                        true
+                    } else {
+                        false
+                    }
                 };
+                if let Some(ref bnote) = budget_auto_note {
+                    let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    g.record_audit("diary_sync", "budget_auto", bnote);
+                }
 
                 let mut steps = Vec::with_capacity(plan.steps.len());
                 let mut m_status = MissionStatus::Completed;
@@ -1872,10 +2039,45 @@ pub fn execute_staged_preflight_plan(
                 } else {
                     quick_capture::parse_brain_dump(&redacted, Some(&plan.title), CaptureTarget::Auto)
                 };
+                let mut budget_auto_note: Option<String> = None;
                 let auto_allow = {
                     let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
                     g.always_allowed.contains("quick_capture")
+                } || {
+                    if parsed.is_ok() {
+                        if let crate::agent_budget::BudgetEvalDecision::AutoApproved {
+                            remaining_ops,
+                            max_ops,
+                            ..
+                        } = crate::agent_budget::try_consume_global_budget(
+                            "quick_capture",
+                            StepPermission::WriteLocal,
+                            ApprovalRiskLevel::Medium,
+                            "diary_and_memos",
+                            &plan.title,
+                        ) {
+                            budget_auto_note = Some(format!(
+                                "Auto-approved (Budget {remaining_ops}/{max_ops} left)"
+                            ));
+                            let _ = crate::agent_inbox::push_global_inbox_item(
+                                crate::agent_inbox::InboxSource::Mission,
+                                crate::agent_inbox::InboxSeverity::Completed,
+                                &plan.title,
+                                &format!("Autonomy Budget auto-approved quick_capture ({remaining_ops}/{max_ops} left)"),
+                                "/budget",
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 };
+                if let Some(ref bnote) = budget_auto_note {
+                    let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    g.record_audit("quick_capture", "budget_auto", bnote);
+                }
                 let mut steps = Vec::with_capacity(plan.steps.len());
                 let mut m_status = MissionStatus::Completed;
                 let mut pend: Option<PendingApproval> = None;
@@ -2091,10 +2293,41 @@ pub fn execute_staged_preflight_plan(
                     done_tasks,
                     total_tasks
                 );
+                let mut budget_auto_note: Option<String> = None;
                 let auto_allow = {
                     let g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
                     g.always_allowed.contains("wrapup_export")
+                } || {
+                    if let crate::agent_budget::BudgetEvalDecision::AutoApproved {
+                        remaining_ops,
+                        max_ops,
+                        ..
+                    } = crate::agent_budget::try_consume_global_budget(
+                        "wrapup_export",
+                        StepPermission::WriteLocal,
+                        ApprovalRiskLevel::Low,
+                        "clipboard",
+                        &plan.title,
+                    ) {
+                        budget_auto_note = Some(format!(
+                            "Auto-approved (Budget {remaining_ops}/{max_ops} left)"
+                        ));
+                        let _ = crate::agent_inbox::push_global_inbox_item(
+                            crate::agent_inbox::InboxSource::Mission,
+                            crate::agent_inbox::InboxSeverity::Completed,
+                            &plan.title,
+                            &format!("Autonomy Budget auto-approved wrapup_export ({remaining_ops}/{max_ops} left)"),
+                            "/budget",
+                        );
+                        true
+                    } else {
+                        false
+                    }
                 };
+                if let Some(ref bnote) = budget_auto_note {
+                    let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    g.record_audit("wrapup_export", "budget_auto", bnote);
+                }
                 let mut steps = Vec::with_capacity(plan.steps.len());
                 let mut m_status = MissionStatus::Completed;
                 let mut pend: Option<PendingApproval> = None;
@@ -2236,8 +2469,30 @@ pub fn execute_staged_preflight_plan(
                     } else {
                         "custom_plan_write"
                     };
+                    let budget_ok = if ps.permission.requires_approval()
+                        && !always.contains(act_key)
+                        && pend.is_none()
+                    {
+                        matches!(
+                            crate::agent_budget::try_consume_global_budget(
+                                act_key,
+                                ps.permission,
+                                ps.risk_level,
+                                if ps.permission == StepPermission::ExternalCall {
+                                    "external"
+                                } else {
+                                    "local"
+                                },
+                                &ps.title,
+                            ),
+                            crate::agent_budget::BudgetEvalDecision::AutoApproved { .. }
+                        )
+                    } else {
+                        false
+                    };
                     if ps.permission.requires_approval()
                         && !always.contains(act_key)
+                        && !budget_ok
                         && pend.is_none()
                     {
                         m_status = MissionStatus::WaitingApproval;
@@ -2917,7 +3172,61 @@ pub fn request_step_approval_with_preview(
     let snap = {
         let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
         let clean_key = clean_line(action_key, 48);
-        let auto_allowed = !permission.requires_approval() || g.always_allowed.contains(&clean_key);
+        let scope_str = target_scope
+            .map(|s| clean_line(s, 36))
+            .unwrap_or_default();
+        let clean_summary = redact_agent_secrets(&clean_line(summary, 110));
+        let clean_payload = redact_agent_secrets(&clean_line(payload_preview.unwrap_or(""), 120));
+        let clean_preview_lines: Vec<ApprovalDiffLine> = preview_lines
+            .into_iter()
+            .take(6)
+            .map(|l| ApprovalDiffLine::new(l.kind, &l.text))
+            .filter(|l| !l.text.is_empty())
+            .collect();
+        let step_title = g
+            .mission
+            .steps
+            .iter()
+            .find(|s| s.id == step_id)
+            .map(|s| s.title.clone())
+            .ok_or_else(|| format!("step_id {step_id} not found"))?;
+        let candidate_pending = PendingApproval {
+            step_id,
+            action_key: clean_key.clone(),
+            title: step_title.clone(),
+            summary: clean_summary.clone(),
+            permission,
+            payload_preview: clean_payload.clone(),
+            preview_lines: clean_preview_lines.clone(),
+            reversible,
+            target_scope: scope_str.clone(),
+        };
+        let risk_assess = assess_pending_approval(&candidate_pending, UiLang::En);
+        let mut budget_auto_note: Option<String> = None;
+        let auto_allowed = if !permission.requires_approval() || g.always_allowed.contains(&clean_key)
+        {
+            true
+        } else {
+            match crate::agent_budget::try_consume_global_budget(
+                &clean_key,
+                permission,
+                risk_assess.level,
+                &scope_str,
+                &clean_summary,
+            ) {
+                crate::agent_budget::BudgetEvalDecision::AutoApproved {
+                    remaining_ops,
+                    max_ops,
+                    ..
+                } => {
+                    budget_auto_note = Some(format!(
+                        "Auto-approved (Budget {remaining_ops}/{max_ops} left)"
+                    ));
+                    true
+                }
+                _ => false,
+            }
+        };
         let step = g
             .mission
             .steps
@@ -2927,7 +3236,11 @@ pub fn request_step_approval_with_preview(
         step.permission = permission;
         if auto_allowed {
             step.status = StepStatus::Done;
-            step.result = redact_agent_secrets(&clean_line(summary, 90));
+            step.result = if let Some(ref bn) = budget_auto_note {
+                bn.clone()
+            } else {
+                redact_agent_secrets(&clean_line(summary, 90))
+            };
             g.mission.updated_at = now_stamp();
             if g.mission
                 .steps
@@ -2936,34 +3249,23 @@ pub fn request_step_approval_with_preview(
             {
                 g.mission.status = MissionStatus::Completed;
             }
-            g.record_audit(&clean_key, "auto_allowed", summary);
+            if let Some(ref bn) = budget_auto_note {
+                g.record_audit(&clean_key, "budget_auto", bn);
+                let _ = crate::agent_inbox::push_global_inbox_item(
+                    crate::agent_inbox::InboxSource::Mission,
+                    crate::agent_inbox::InboxSeverity::Completed,
+                    &g.mission.title,
+                    &format!("{clean_key}: {bn}"),
+                    "/budget",
+                );
+            } else {
+                g.record_audit(&clean_key, "auto_allowed", summary);
+            }
         } else {
-            let title = step.title.clone();
             step.status = StepStatus::WaitingApproval;
             g.mission.status = MissionStatus::WaitingApproval;
             g.mission.updated_at = now_stamp();
-            let clean_preview_lines: Vec<ApprovalDiffLine> = preview_lines
-                .into_iter()
-                .take(6)
-                .map(|l| ApprovalDiffLine::new(l.kind, &l.text))
-                .filter(|l| !l.text.is_empty())
-                .collect();
-            g.mission.pending_approval = Some(PendingApproval {
-                step_id,
-                action_key: clean_key.clone(),
-                title,
-                summary: redact_agent_secrets(&clean_line(summary, 110)),
-                permission,
-                payload_preview: redact_agent_secrets(&clean_line(
-                    payload_preview.unwrap_or(""),
-                    120,
-                )),
-                preview_lines: clean_preview_lines,
-                reversible,
-                target_scope: target_scope
-                    .map(|s| clean_line(s, 36))
-                    .unwrap_or_default(),
-            });
+            g.mission.pending_approval = Some(candidate_pending);
             g.deferred_op = Some(DeferredWriteOp::GenericAck {
                 ok_note: redact_agent_secrets(&clean_line(summary, 90)),
             });
@@ -3041,7 +3343,37 @@ pub fn run_secretary_preset(
             let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
             g.seq += 1;
             let action_key = "diary_sync";
-            let auto_allow = g.always_allowed.contains(action_key);
+            let mut budget_auto_note: Option<String> = None;
+            let auto_allow = g.always_allowed.contains(action_key)
+                || match crate::agent_budget::try_consume_global_budget(
+                    action_key,
+                    StepPermission::WriteLocal,
+                    ApprovalRiskLevel::Medium,
+                    "task_diary",
+                    &title,
+                ) {
+                    crate::agent_budget::BudgetEvalDecision::AutoApproved {
+                        remaining_ops,
+                        max_ops,
+                        ..
+                    } => {
+                        budget_auto_note = Some(format!(
+                            "Auto-approved (Budget {remaining_ops}/{max_ops} left)"
+                        ));
+                        true
+                    }
+                    _ => false,
+                };
+            if let Some(ref bnote) = budget_auto_note {
+                g.record_audit(action_key, "budget_auto", bnote);
+                let _ = crate::agent_inbox::push_global_inbox_item(
+                    crate::agent_inbox::InboxSource::Mission,
+                    crate::agent_inbox::InboxSeverity::Completed,
+                    &title,
+                    bnote,
+                    "/budget",
+                );
+            }
             let mut steps = vec![
                 MissionStep {
                     id: 1,
@@ -3182,7 +3514,38 @@ pub fn run_secretary_preset(
             let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
             g.seq += 1;
             let action_key = "quick_capture";
-            let auto_allow = g.always_allowed.contains(action_key);
+            let mut budget_auto_note: Option<String> = None;
+            let auto_allow = g.always_allowed.contains(action_key)
+                || (parsed.is_ok()
+                    && match crate::agent_budget::try_consume_global_budget(
+                        action_key,
+                        StepPermission::WriteLocal,
+                        ApprovalRiskLevel::Medium,
+                        "diary_and_memos",
+                        &title,
+                    ) {
+                        crate::agent_budget::BudgetEvalDecision::AutoApproved {
+                            remaining_ops,
+                            max_ops,
+                            ..
+                        } => {
+                            budget_auto_note = Some(format!(
+                                "Auto-approved (Budget {remaining_ops}/{max_ops} left)"
+                            ));
+                            true
+                        }
+                        _ => false,
+                    });
+            if let Some(ref bnote) = budget_auto_note {
+                g.record_audit(action_key, "budget_auto", bnote);
+                let _ = crate::agent_inbox::push_global_inbox_item(
+                    crate::agent_inbox::InboxSource::Mission,
+                    crate::agent_inbox::InboxSeverity::Completed,
+                    &title,
+                    bnote,
+                    "/budget",
+                );
+            }
 
             match parsed {
                 Ok(plan) => {
@@ -3465,7 +3828,37 @@ pub fn run_secretary_preset(
             let mut g = global_agent_slot().lock().unwrap_or_else(|e| e.into_inner());
             g.seq += 1;
             let action_key = "wrapup_export";
-            let auto_allow = g.always_allowed.contains(action_key);
+            let mut budget_auto_note: Option<String> = None;
+            let auto_allow = g.always_allowed.contains(action_key)
+                || match crate::agent_budget::try_consume_global_budget(
+                    action_key,
+                    StepPermission::WriteLocal,
+                    ApprovalRiskLevel::Low,
+                    "clipboard",
+                    &title,
+                ) {
+                    crate::agent_budget::BudgetEvalDecision::AutoApproved {
+                        remaining_ops,
+                        max_ops,
+                        ..
+                    } => {
+                        budget_auto_note = Some(format!(
+                            "Auto-approved (Budget {remaining_ops}/{max_ops} left)"
+                        ));
+                        true
+                    }
+                    _ => false,
+                };
+            if let Some(ref bnote) = budget_auto_note {
+                g.record_audit(action_key, "budget_auto", bnote);
+                let _ = crate::agent_inbox::push_global_inbox_item(
+                    crate::agent_inbox::InboxSource::Mission,
+                    crate::agent_inbox::InboxSeverity::Completed,
+                    &title,
+                    bnote,
+                    "/budget",
+                );
+            }
 
             let mut steps = vec![
                 MissionStep {
@@ -4057,6 +4450,9 @@ pub struct ChalkboardHitMap {
     pub security_toggle: LogicalRect,
     pub inbox_toggle: LogicalRect,
     pub plan_toggle: LogicalRect,
+    pub budget_toggle: Option<LogicalRect>,
+    pub budget_presets: Vec<(crate::agent_budget::BudgetPreset, LogicalRect)>,
+    pub budget_revoke: Option<LogicalRect>,
     pub plan_step_toggles: Vec<(usize, LogicalRect)>,
     pub plan_execute: Option<LogicalRect>,
     pub plan_select_all: Option<LogicalRect>,
@@ -4085,6 +4481,9 @@ pub enum ChalkboardClickAction {
     ToggleSecurityView,
     ToggleInboxView,
     TogglePlanView,
+    ToggleBudgetView,
+    BudgetGrantPreset(crate::agent_budget::BudgetPreset),
+    BudgetRevoke,
     PlanToggleStep(usize),
     PlanExecute,
     PlanSelectAll,
@@ -4123,6 +4522,21 @@ impl ChalkboardHitMap {
         }
         if self.plan_toggle.contains(lx, ly) {
             return ChalkboardClickAction::TogglePlanView;
+        }
+        if let Some(r) = self.budget_toggle {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::ToggleBudgetView;
+            }
+        }
+        if let Some(r) = self.budget_revoke {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::BudgetRevoke;
+            }
+        }
+        for (preset, r) in &self.budget_presets {
+            if r.contains(lx, ly) {
+                return ChalkboardClickAction::BudgetGrantPreset(*preset);
+            }
         }
         if let Some(r) = self.plan_execute {
             if r.contains(lx, ly) {
@@ -4378,7 +4792,11 @@ pub fn render_chalkboard_into(
         w: 48.0,
         h: 24.0,
     };
-    let sec_w = if snap.security_view { 52.0 } else { 44.0 };
+    let sec_w = if snap.security_view || snap.budget_view || snap.budget.active {
+        52.0
+    } else {
+        44.0
+    };
     let sec_rect = LogicalRect {
         x: md_rect.x - 4.0 - sec_w,
         y: board_y + 10.0,
@@ -4453,19 +4871,23 @@ pub fn render_chalkboard_into(
         [244, 250, 240, 255],
     );
 
-    let sec_bg = if snap.security_view {
+    let sec_bg = if snap.security_view || snap.budget_view {
         [52, 116, 148, 240]
+    } else if snap.budget.active {
+        [32, 134, 116, 240]
     } else if !snap.always_allowed.is_empty() {
         [136, 92, 42, 235]
     } else {
         [44, 84, 66, 220]
     };
-    let sec_lbl = if snap.security_view {
+    let sec_lbl = if snap.security_view || snap.budget_view {
         match lang {
             UiLang::Ko => "← 작업".to_string(),
             UiLang::Ja => "← 作業".to_string(),
             UiLang::En => "← Work".to_string(),
         }
+    } else if snap.budget.active {
+        format!("⏱{}/{}", snap.budget.remaining_ops, snap.budget.max_ops)
     } else {
         format!("🛡 {}", snap.always_allowed.len())
     };
@@ -4578,6 +5000,7 @@ pub fn render_chalkboard_into(
     let mut hist_next_rect: Option<LogicalRect> = None;
     let mut hist_live_rect: Option<LogicalRect> = None;
     let controls_left_x = if !snap.security_view
+        && !snap.budget_view
         && !snap.inbox_view
         && !snap.plan_view
         && snap.history_total > 0
@@ -4709,6 +5132,12 @@ pub fn render_chalkboard_into(
             UiLang::Ja => "📥 委任通知インボックス",
             UiLang::En => "📥 Delegation Inbox",
         }
+    } else if snap.budget_view {
+        match lang {
+            UiLang::Ko => "⏱ Sentinel 자율성 버짓",
+            UiLang::Ja => "⏱ Sentinel 自律性バジェット",
+            UiLang::En => "⏱ Sentinel Autonomy Budget",
+        }
     } else if snap.security_view {
         match lang {
             UiLang::Ko => "🛡 Sentinel 보안 정책 · 감사 로그",
@@ -4743,6 +5172,20 @@ pub fn render_chalkboard_into(
             UiLang::Ja => format!("[未確認 {}件]", snap.inbox_unread_count),
             UiLang::En => format!("[Unread: {}]", snap.inbox_unread_count),
         }
+    } else if snap.budget_view {
+        if snap.budget.active {
+            match lang {
+                UiLang::Ko => format!("[활성 {}/{}]", snap.budget.remaining_ops, snap.budget.max_ops),
+                UiLang::Ja => format!("[有効 {}/{}]", snap.budget.remaining_ops, snap.budget.max_ops),
+                UiLang::En => format!("[ON {}/{}]", snap.budget.remaining_ops, snap.budget.max_ops),
+            }
+        } else {
+            match lang {
+                UiLang::Ko => "[OFF·잠금]".to_string(),
+                UiLang::Ja => "[OFF·保護]".to_string(),
+                UiLang::En => "[OFF·Safe]".to_string(),
+            }
+        }
     } else if snap.security_view {
         match lang {
             UiLang::Ko => format!("[상시허가 {}건]", snap.always_allowed.len()),
@@ -4776,6 +5219,12 @@ pub fn render_chalkboard_into(
         } else {
             [152, 242, 186, 255]
         }
+    } else if snap.budget_view {
+        if snap.budget.active {
+            [136, 246, 212, 255]
+        } else {
+            [212, 232, 222, 245]
+        }
     } else if snap.security_view {
         if snap.always_allowed.is_empty() {
             [152, 242, 186, 255]
@@ -4794,7 +5243,12 @@ pub fn render_chalkboard_into(
         }
     };
 
-    let status_w = if snap.security_view || snap.inbox_view || snap.plan_view || snap.viewing_history {
+    let status_w = if snap.security_view
+        || snap.budget_view
+        || snap.inbox_view
+        || snap.plan_view
+        || snap.viewing_history
+    {
         86.0
     } else {
         76.0
@@ -4843,6 +5297,9 @@ pub fn render_chalkboard_into(
         security_toggle: sec_rect,
         inbox_toggle: inbox_rect,
         plan_toggle: plan_rect,
+        budget_toggle: None,
+        budget_presets: Vec::new(),
+        budget_revoke: None,
         plan_step_toggles: Vec::new(),
         plan_execute: None,
         plan_select_all: None,
@@ -5514,6 +5971,414 @@ pub fn render_chalkboard_into(
                 );
             }
         }
+    } else if snap.budget_view {
+        // === SPEC-AGT-10: Sentinel Autonomy Budget & Scoped Session Trust Lease Console ===
+        let top_y = board_y + 49.0;
+        let b = &snap.budget;
+
+        // Top row: Sub-view title + 1-click switch to Policy & Audit view
+        let switch_w = 132.0;
+        let switch_r = LogicalRect {
+            x: inner_x + inner_w - switch_w,
+            y: top_y - 1.0,
+            w: switch_w,
+            h: 23.0,
+        };
+        hit.budget_toggle = Some(switch_r);
+        let switch_lbl = match lang {
+            UiLang::Ko => "🔐 상시정책·감사 →",
+            UiLang::Ja => "🔐 常時方針・監査 →",
+            UiLang::En => "🔐 Policy & Audit →",
+        };
+        draw_chalk_button(
+            canvas,
+            text_renderer,
+            switch_r,
+            switch_lbl,
+            [44, 88, 108, 235],
+            [236, 248, 255, 255],
+            s,
+        );
+
+        let sub_hdr = match lang {
+            UiLang::Ko => "⏱ 일시 세션 신뢰 리스 (시간·횟수 만료 시 자동 Fail-Closed 복귀)",
+            UiLang::Ja => "⏱ 一時セッション信頼リース（時間・回数満了で自動Fail-Closed復帰）",
+            UiLang::En => "⏱ Scoped Session Trust Lease (Auto Fail-Closed on expiry)",
+        };
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            sub_hdr,
+            sc(inner_x),
+            sc(top_y + 2.0),
+            (inner_w - switch_w - 10.0).max(160.0) * s,
+            11.4 * s,
+            [176, 244, 224, 255],
+        );
+
+        // Hero Status Card (Active Lease vs OFF Fail-Closed)
+        let card_y = top_y + 28.0;
+        let card_h = 84.0;
+        let (card_bg, border_col) = if b.active {
+            ([24, 72, 64, 232], [116, 242, 204, 225])
+        } else {
+            ([28, 56, 46, 224], [176, 214, 194, 185])
+        };
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(inner_x - 2.0),
+            sc(card_y),
+            sc(inner_w + 4.0),
+            sc(card_h),
+            sc(8.0),
+            card_bg,
+        );
+        draw_chalk_dashed_line(
+            &mut canvas.data,
+            w,
+            h,
+            sc(inner_x + 4.0),
+            sc(card_y + 2.0),
+            sc(inner_w - 8.0),
+            sc(1.5).max(1),
+            border_col,
+        );
+
+        if b.active {
+            let scope_badge = b
+                .max_risk
+                .map(|r| r.badge(lang))
+                .unwrap_or("LOW");
+            let pill_w = 82.0;
+            fill_rounded_rect(
+                &mut canvas.data,
+                w,
+                h,
+                sc(inner_x + 8.0),
+                sc(card_y + 9.0),
+                sc(pill_w),
+                sc(20.0),
+                sc(5.0),
+                [36, 146, 114, 245],
+            );
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                scope_badge,
+                sc(inner_x + 14.0),
+                sc(card_y + 11.5),
+                (pill_w - 10.0) * s,
+                10.5 * s,
+                [242, 255, 250, 255],
+            );
+
+            // Red 1-Click Emergency Revoke button on the right
+            let rev_w = 104.0;
+            let rev_r = LogicalRect {
+                x: inner_x + inner_w - rev_w - 6.0,
+                y: card_y + 9.0,
+                w: rev_w,
+                h: 25.0,
+            };
+            hit.budget_revoke = Some(rev_r);
+            let rev_lbl = match lang {
+                UiLang::Ko => "× 즉시 철회",
+                UiLang::Ja => "× 即時撤回",
+                UiLang::En => "× Revoke Now",
+            };
+            draw_chalk_button(
+                canvas,
+                text_renderer,
+                rev_r,
+                rev_lbl,
+                [168, 56, 56, 245],
+                [255, 244, 244, 255],
+                s,
+            );
+
+            let title_x = inner_x + pill_w + 16.0;
+            let title_w = (rev_r.x - title_x - 8.0).max(120.0);
+            let rem_time = b.remaining_time_compact(lang);
+            let lease_line = match lang {
+                UiLang::Ko => format!("남은 횟수 {}/{}회 · 잔여 {}", b.remaining_ops, b.max_ops, rem_time),
+                UiLang::Ja => format!("残り {}/{}回 · 残時間 {}", b.remaining_ops, b.max_ops, rem_time),
+                UiLang::En => format!("Left {}/{} ops · {}", b.remaining_ops, b.max_ops, rem_time),
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                &lease_line,
+                sc(title_x),
+                sc(card_y + 11.0),
+                title_w * s,
+                12.2 * s,
+                [248, 255, 250, 255],
+            );
+
+            // Quota progress bar
+            let qbar_y = card_y + 39.0;
+            let qbar_w = inner_w - 16.0;
+            fill_rounded_rect(
+                &mut canvas.data,
+                w,
+                h,
+                sc(inner_x + 8.0),
+                sc(qbar_y),
+                sc(qbar_w),
+                sc(9.0),
+                sc(4.0),
+                [18, 44, 38, 230],
+            );
+            let ratio = if b.max_ops > 0 {
+                (b.remaining_ops as f32 / b.max_ops as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if ratio > 0.0 {
+                fill_rounded_rect(
+                    &mut canvas.data,
+                    w,
+                    h,
+                    sc(inner_x + 9.0),
+                    sc(qbar_y + 1.0),
+                    sc(((qbar_w - 2.0) * ratio).max(8.0)),
+                    sc(7.0),
+                    sc(3.5),
+                    [110, 238, 194, 245],
+                );
+            }
+
+            let cb_blocks = b
+                .lease
+                .as_ref()
+                .map(|l| l.circuit_breaker_blocks)
+                .unwrap_or(0);
+            let exp_hhmm = b
+                .lease
+                .as_ref()
+                .map(|l| l.expires_at_label.as_str())
+                .unwrap_or("--:--");
+            let meta_line = match lang {
+                UiLang::Ko => format!(
+                    "만료 시각 {} · 이번 세션 자동승인 {}건 · 고위험 차단 {}건 · 누적 자동승인 {}건",
+                    exp_hhmm, b.used_ops, cb_blocks, b.total_auto_approved_lifetime
+                ),
+                UiLang::Ja => format!(
+                    "満了 {} · 自動承認 {}件 · 高リスク遮断 {}件 · 累計自動承認 {}件",
+                    exp_hhmm, b.used_ops, cb_blocks, b.total_auto_approved_lifetime
+                ),
+                UiLang::En => format!(
+                    "Expires {} · Auto-approved {} · High blocked {} · Lifetime {}",
+                    exp_hhmm, b.used_ops, cb_blocks, b.total_auto_approved_lifetime
+                ),
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                &meta_line,
+                sc(inner_x + 8.0),
+                sc(card_y + 56.0),
+                (inner_w - 16.0) * s,
+                10.6 * s,
+                [198, 240, 224, 240],
+            );
+        } else {
+            let off_title = match lang {
+                UiLang::Ko => "🛡 자율성 버짓: OFF (기본 Fail-Closed 안전 잠금 상태)",
+                UiLang::Ja => "🛡 自律性バジェット: OFF（デフォルト Fail-Closed 保護中）",
+                UiLang::En => "🛡 Autonomy Budget: OFF (Fail-Closed Safety Default)",
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                off_title,
+                sc(inner_x + 10.0),
+                sc(card_y + 12.0),
+                (inner_w - 20.0) * s,
+                12.5 * s,
+                [182, 246, 206, 255],
+            );
+            let off_desc = match lang {
+                UiLang::Ko => "현재 모든 로컬 쓰기·외부 호출은 1클릭 수동 승인을 거칩니다. 아래 프리셋으로 시간·횟수 제한 신뢰를 부여할 수 있습니다.",
+                UiLang::Ja => "現在すべての書込・外部呼出は1クリック手動承認で保護中です。下のプリセットで時間・回数制限リースを開始できます。",
+                UiLang::En => "All local write & external calls require 1-click approval. Click a preset below for a temporary time & quota lease.",
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                off_desc,
+                sc(inner_x + 10.0),
+                sc(card_y + 38.0),
+                (inner_w - 20.0) * s,
+                10.8 * s,
+                [214, 234, 222, 235],
+            );
+        }
+
+        // Permanent Hard Circuit Breaker Banner
+        let cb_y = card_y + card_h + 7.0;
+        let cb_h = 28.0;
+        fill_rounded_rect(
+            &mut canvas.data,
+            w,
+            h,
+            sc(inner_x - 2.0),
+            sc(cb_y),
+            sc(inner_w + 4.0),
+            sc(cb_h),
+            sc(6.0),
+            [70, 38, 36, 230],
+        );
+        let cb_txt = match lang {
+            UiLang::Ko => "⚡ 하드 서킷 브레이커 상시 활성: HIGH 위험도 · 외부호출(ExternalCall) · 민감경로는 항상 수동 승인 강제",
+            UiLang::Ja => "⚡ ハードサーキット常時有効: HIGHリスク・外部呼出・機密パスは常に手動承認を強制",
+            UiLang::En => "⚡ Hard Circuit Breaker ALWAYS ON: HIGH risk, ExternalCall & sensitive paths always require manual approval",
+        };
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            cb_txt,
+            sc(inner_x + 8.0),
+            sc(cb_y + 6.5),
+            (inner_w - 16.0) * s,
+            10.2 * s,
+            [255, 206, 178, 255],
+        );
+
+        // 3 One-Click Preset Grant Buttons
+        let pbtn_y = cb_y + cb_h + 8.0;
+        let pbtn_h = 28.0;
+        let pgap = 8.0;
+        let pbtn_w = (inner_w - pgap * 2.0) / 3.0;
+        for (idx, preset) in crate::agent_budget::BudgetPreset::ALL.iter().enumerate() {
+            let pr = LogicalRect {
+                x: inner_x + idx as f32 * (pbtn_w + pgap),
+                y: pbtn_y,
+                w: pbtn_w,
+                h: pbtn_h,
+            };
+            let is_cur = b.active
+                && b.lease
+                    .as_ref()
+                    .and_then(|l| l.preset_id.as_deref())
+                    == Some(preset.id());
+            let bg = if is_cur {
+                [38, 134, 112, 245]
+            } else if idx == 0 {
+                [42, 102, 76, 235]
+            } else if idx == 1 {
+                [52, 98, 132, 235]
+            } else {
+                [76, 86, 128, 235]
+            };
+            draw_chalk_button(
+                canvas,
+                text_renderer,
+                pr,
+                preset.short_button(lang),
+                bg,
+                [246, 252, 248, 255],
+                s,
+            );
+            hit.budget_presets.push((*preset, pr));
+        }
+
+        // Recent Budget Activity Log (up to 3 rows)
+        let ev_hdr_y = pbtn_y + pbtn_h + 10.0;
+        let ev_hdr = match lang {
+            UiLang::Ko => format!("📜 최근 자율성 버짓 활동 ({}건 · 시크릿 자동 마스킹)", b.recent_events.len()),
+            UiLang::Ja => format!("📜 最近の自律性バジェット履歴（{}件・機密マスク済）", b.recent_events.len()),
+            UiLang::En => format!("📜 Recent Budget Activity ({} · secret-masked)", b.recent_events.len()),
+        };
+        draw_chalk_text(
+            canvas,
+            text_renderer,
+            &ev_hdr,
+            sc(inner_x),
+            sc(ev_hdr_y),
+            inner_w * s,
+            11.4 * s,
+            [184, 232, 252, 255],
+        );
+
+        let ev_list_y = ev_hdr_y + 21.0;
+        let ev_row_h = 26.0;
+        let max_ev = (((presets_y - 8.0 - ev_list_y) / ev_row_h).floor() as usize).clamp(1, 3);
+        if b.recent_events.is_empty() {
+            let empty_ev = match lang {
+                UiLang::Ko => "• 기록된 버짓 활동이 없습니다. 위 프리셋이나 /budget 명령으로 시작해 보세요.",
+                UiLang::Ja => "• バジェット履歴はまだありません。上のプリセットや /budget で開始できます。",
+                UiLang::En => "• No budget events yet. Click a preset above or run /budget.",
+            };
+            draw_chalk_text(
+                canvas,
+                text_renderer,
+                empty_ev,
+                sc(inner_x + 4.0),
+                sc(ev_list_y + 4.0),
+                inner_w * s,
+                10.8 * s,
+                [198, 220, 208, 225],
+            );
+        } else {
+            for (idx, ev) in b.recent_events.iter().take(max_ev).enumerate() {
+                let ey = ev_list_y + idx as f32 * ev_row_h;
+                let (rbg, tag_col) = match ev.kind {
+                    crate::agent_budget::BudgetEventKind::CircuitBreakerBlocked => {
+                        ([66, 36, 38, 215], [255, 166, 146, 255])
+                    }
+                    crate::agent_budget::BudgetEventKind::AutoApproved => {
+                        ([26, 60, 48, 210], [148, 244, 188, 255])
+                    }
+                    crate::agent_budget::BudgetEventKind::Granted => {
+                        ([28, 56, 68, 210], [156, 228, 255, 255])
+                    }
+                    _ => ([44, 52, 46, 200], [238, 214, 152, 255]),
+                };
+                fill_rounded_rect(
+                    &mut canvas.data,
+                    w,
+                    h,
+                    sc(inner_x - 2.0),
+                    sc(ey),
+                    sc(inner_w + 4.0),
+                    sc(ev_row_h - 4.0),
+                    sc(5.0),
+                    rbg,
+                );
+                let left_meta = truncate_chars(
+                    &format!(
+                        "{} [{}] {}",
+                        ev.timestamp,
+                        ev.kind.as_str(),
+                        truncate_chars(&ev.action_key, 14)
+                    ),
+                    34,
+                );
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    &left_meta,
+                    sc(inner_x + 6.0),
+                    sc(ey + 4.0),
+                    (inner_w * 0.44) * s,
+                    10.2 * s,
+                    tag_col,
+                );
+                draw_chalk_text(
+                    canvas,
+                    text_renderer,
+                    &truncate_chars(&ev.detail, 38),
+                    sc(inner_x + inner_w * 0.48),
+                    sc(ey + 4.0),
+                    (inner_w * 0.50) * s,
+                    10.2 * s,
+                    [224, 240, 232, 235],
+                );
+            }
+        }
     } else if snap.security_view {
         // === SPEC-AGT-06: Inline Sentinel Policy & Secret-Masked Audit Inspector ===
         let sec_hdr_y = board_y + 50.0;
@@ -5522,14 +6387,45 @@ pub fn render_chalkboard_into(
             UiLang::Ja => format!("🔐 有効な常時許可ポリシー（{}件・agent_policy.json）", snap.always_allowed.len()),
             UiLang::En => format!("🔐 Active Always-Allow Policies ({} · agent_policy.json)", snap.always_allowed.len()),
         };
+        let bswitch_w = 112.0;
+        let clr_reserve = if snap.always_allowed.is_empty() { 0.0 } else { 102.0 };
+        let bswitch_r = LogicalRect {
+            x: inner_x + inner_w - clr_reserve - bswitch_w,
+            y: sec_hdr_y - 1.0,
+            w: bswitch_w,
+            h: 24.0,
+        };
+        hit.budget_toggle = Some(bswitch_r);
+        let bswitch_lbl = if snap.budget.active {
+            format!("⏱ 버짓 {}/{}", snap.budget.remaining_ops, snap.budget.max_ops)
+        } else {
+            match lang {
+                UiLang::Ko => "⏱ 자율 버짓 →".to_string(),
+                UiLang::Ja => "⏱ 自律予算 →".to_string(),
+                UiLang::En => "⏱ Budget →".to_string(),
+            }
+        };
+        draw_chalk_button(
+            canvas,
+            text_renderer,
+            bswitch_r,
+            &bswitch_lbl,
+            if snap.budget.active {
+                [34, 134, 114, 240]
+            } else {
+                [44, 92, 108, 235]
+            },
+            [240, 252, 248, 255],
+            s,
+        );
         draw_chalk_text(
             canvas,
             text_renderer,
             &pol_hdr,
             sc(inner_x),
             sc(sec_hdr_y + 2.0),
-            (inner_w - 110.0).max(180.0) * s,
-            13.0 * s,
+            (inner_w - clr_reserve - bswitch_w - 10.0).max(160.0) * s,
+            12.4 * s,
             [255, 226, 146, 255],
         );
 
@@ -5714,7 +6610,10 @@ pub fn render_chalkboard_into(
                     "rejected" | "revoked" | "cleared" | "blocked" => [255, 168, 138, 255],
                     _ => [174, 224, 250, 255],
                 };
-                let left_meta = format!("{} [{}] {}", a.timestamp, a.decision, truncate_chars(&a.action_key, 18));
+                let left_meta = truncate_chars(
+                    &format!("{} [{}] {}", a.timestamp, a.decision, truncate_chars(&a.action_key, 13)),
+                    36,
+                );
                 draw_chalk_text(
                     canvas,
                     text_renderer,
@@ -5722,18 +6621,18 @@ pub fn render_chalkboard_into(
                     sc(inner_x + 6.0),
                     sc(ay + 5.0),
                     (inner_w * 0.52) * s,
-                    10.8 * s,
+                    10.6 * s,
                     dec_col,
                 );
-                let right_detail = truncate_chars(&redact_agent_secrets(&a.detail), 34);
+                let right_detail = truncate_chars(&redact_agent_secrets(&a.detail), 30);
                 draw_chalk_text(
                     canvas,
                     text_renderer,
                     &right_detail,
-                    sc(inner_x + inner_w * 0.53),
+                    sc(inner_x + inner_w * 0.56),
                     sc(ay + 5.0),
-                    (inner_w * 0.45) * s,
-                    10.8 * s,
+                    (inner_w * 0.42) * s,
+                    10.6 * s,
                     if has_redact { [255, 212, 146, 255] } else { [214, 232, 222, 235] },
                 );
             }
@@ -6084,7 +6983,13 @@ pub fn render_chalkboard_into(
         let hint_x = r3.x + r3.w + 10.0;
         let hint_w = inner_x + inner_w - hint_x - 2.0;
         if hint_w >= 120.0 {
-            let safety_note = if assess.secret_redacted {
+            let safety_note = if assess.level == ApprovalRiskLevel::High && snap.budget.active {
+                match lang {
+                    UiLang::Ko => "⚡ 서킷 브레이커: 버짓 차단",
+                    UiLang::Ja => "⚡ サーキット遮断: 手動必須",
+                    UiLang::En => "⚡ Circuit Breaker: Manual",
+                }
+            } else if assess.secret_redacted {
                 match lang {
                     UiLang::Ko => "🛡 시크릿 자동 마스킹됨",
                     UiLang::Ja => "🛡 機密自動マスク済",

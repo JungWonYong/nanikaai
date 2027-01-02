@@ -4750,8 +4750,8 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
     assert_eq!(disc["protocol_version"], MCP_PROTOCOL_VERSION);
     assert_eq!(disc["transport"], "streamable-http");
     assert_eq!(disc["loopback_only"], true);
-    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 32);
-    assert_eq!(disc["resource_count"], 25);
+    assert!(disc["tool_count"].as_u64().unwrap_or(0) >= 33);
+    assert_eq!(disc["resource_count"], 26);
     assert_eq!(
         disc["client_config"]["mcpServers"]["nanikaai"]["url"],
         format!("{base}/mcp")
@@ -5007,7 +5007,7 @@ fn spec_srv_05_local_mcp_streamable_http_server_and_guardrails() {
         .expect("resources/list")
         .json()
         .expect("res_list json");
-    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 25);
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 26);
 
     let res_cal: Value = client
         .post(format!("{base}/mcp"))
@@ -7278,7 +7278,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
     use std::sync::Arc;
 
     // 1. Offline parsing, multilingual fuzzy search, Tab autocomplete, inline hint & tag guard
-    assert_eq!(SLASH_COMMANDS.len(), 25);
+    assert_eq!(SLASH_COMMANDS.len(), 26);
     assert_eq!(autocomplete_slash_input("/po"), Some("/pomo ".to_string()));
     assert_eq!(autocomplete_slash_input("/환경"), Some("/ambient ".to_string()));
     assert_eq!(autocomplete_slash_input("/br"), Some("/brief".to_string()));
@@ -7367,7 +7367,7 @@ fn spec_ui_08_slash_command_palette_offline_exec_api_and_mcp() {
         .json()
         .unwrap();
     assert_eq!(cat["ok"], true);
-    assert_eq!(cat["count"], 25);
+    assert_eq!(cat["count"], 26);
 
     // POST /api/commands dry_run
     let dry: Value = client
@@ -10940,6 +10940,8 @@ fn spec_agt_08_delegation_notification_inbox_and_unread_digest() {
         inbox_items: demo_store.items.clone(),
         plan_view: false,
         preflight_plan: None,
+        budget_view: false,
+        budget: nanikaai::agent_budget::BudgetSnapshot::default(),
     };
     let mut tr = TextRenderer::new();
     let mut bmp = RgbaBitmap::new_transparent(16, 16);
@@ -11310,6 +11312,8 @@ fn spec_agt_09_chalkboard_preflight_plan_editor_and_step_toggles() {
         inbox_items: Vec::new(),
         plan_view: true,
         preflight_plan: Some(demo_plan.clone()),
+        budget_view: false,
+        budget: nanikaai::agent_budget::BudgetSnapshot::default(),
     };
     let mut tr = TextRenderer::new();
     let mut bmp = RgbaBitmap::new_transparent(16, 16);
@@ -11541,6 +11545,402 @@ fn spec_agt_09_chalkboard_preflight_plan_editor_and_step_toggles() {
 
     let _ = cancel_preflight_plan();
     assert!(current_agent_snapshot().preflight_plan.is_none());
+    handle.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn spec_agt_10_sentinel_autonomy_budget_and_hard_circuit_breaker() {
+    use nanikaai::agent_budget::{
+        build_budget_hub_script, current_global_budget_snapshot, demo_active_budget_snapshot,
+        export_budget_markdown, load_budget_store_from, BudgetMaxRisk, BudgetPreset,
+        MAX_BUDGET_MINUTES, MAX_BUDGET_OPS,
+    };
+    use nanikaai::agent_secretary::{
+        acquire_test_lock, clear_always_allowed_policy, current_agent_snapshot,
+        grant_budget_custom_and_notify, grant_budget_preset_and_notify, render_chalkboard_into,
+        request_step_approval_with_preview, revoke_budget_and_notify, set_agent_storage_dir,
+        set_budget_view, start_custom_mission, toggle_budget_view, AgentBoardSnapshot,
+        AgentMission, ChalkboardClickAction, LogicalRect, MissionStatus, StepPermission,
+        StepStatus, CHALKBOARD_LOGICAL_H, CHALKBOARD_LOGICAL_W, CHALKBOARD_MIN_H,
+        CHALKBOARD_MIN_W,
+    };
+    use nanikaai::gui::TextRenderer;
+    use nanikaai::i18n::UiLang;
+    use nanikaai::shell_parser::RgbaBitmap;
+    use nanikaai::slash_commands::{
+        autocomplete_slash_input, parse_slash_command, SLASH_COMMANDS,
+    };
+    use nanikaai::sstp_server::{
+        execute_sentinel_budget_action, start_dual_server, SentinelBudgetActionReq, ServerBackend,
+    };
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::sync::Arc;
+
+    let _lock = acquire_test_lock();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nanikaai_spec_agt_10_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    set_agent_storage_dir(tmp_dir.clone());
+    let _ = clear_always_allowed_policy(None);
+    let _ = revoke_budget_and_notify("clean test start");
+
+    // 1. Default OFF (Fail-Closed) + 26th slash command /budget + Tab autocomplete
+    assert!(SLASH_COMMANDS.len() >= 26);
+    assert!(SLASH_COMMANDS.iter().any(|c| c.name == "budget"));
+    let parsed = parse_slash_command("/버짓 work").expect("ko alias /버짓");
+    assert_eq!(parsed.command, "budget");
+    assert_eq!(parsed.args, "work");
+    let tab = autocomplete_slash_input("/bud").expect("Tab completion /bud");
+    assert_eq!(tab, "/budget ");
+
+    let init_snap = current_global_budget_snapshot();
+    assert!(!init_snap.active);
+
+    // 2. Grant Low+Medium budget (2 ops, 15 min) & verify persistence
+    let granted_snap = grant_budget_custom_and_notify(BudgetMaxRisk::Medium, 15, 2, Some("QA Sprint"))
+        .expect("grant medium 15m 2 ops");
+    assert!(granted_snap.budget.active);
+    assert_eq!(granted_snap.budget.remaining_ops, 2);
+    assert_eq!(granted_snap.budget.max_risk, Some(BudgetMaxRisk::Medium));
+    let persisted = load_budget_store_from(&tmp_dir);
+    assert!(persisted.lease.as_ref().is_some_and(|l| l.active && l.max_ops == 2));
+
+    // 3. Sentinel Integration: Medium local write auto-approved & decrements quota (2 -> 1),
+    //    while High-risk ExternalCall triggers Hard Circuit Breaker & pauses for manual approval!
+    let _ = start_custom_mission(
+        "Autonomy Budget Integration Test",
+        &[
+            "Local Diary Write".to_string(),
+            "External MCP Call".to_string(),
+        ],
+        StepPermission::WriteLocal,
+        None,
+        UiLang::Ko,
+    );
+    let after_med = request_step_approval_with_preview(
+        1,
+        "diary_sync",
+        "Save 2 tasks to local Task Diary",
+        StepPermission::WriteLocal,
+        Some("task_diary"),
+        Vec::new(),
+        true,
+        Some("local"),
+    )
+    .expect("medium step");
+    assert_eq!(after_med.mission.steps[0].status, StepStatus::Done);
+    assert!(after_med.mission.pending_approval.is_none());
+    assert_eq!(after_med.budget.remaining_ops, 1);
+
+    // High-risk ExternalCall must ALWAYS trip Hard Circuit Breaker -> WaitingApproval & quota intact (still 1)
+    let after_high = request_step_approval_with_preview(
+        2,
+        "mcp_ext:deploy",
+        "Invoke external deployment MCP tool",
+        StepPermission::ExternalCall,
+        Some("external_mcp"),
+        Vec::new(),
+        false,
+        Some("external"),
+    )
+    .expect("high step");
+    assert_eq!(after_high.mission.status, MissionStatus::WaitingApproval);
+    assert_eq!(after_high.mission.steps[1].status, StepStatus::WaitingApproval);
+    assert!(after_high.mission.pending_approval.is_some());
+    assert_eq!(after_high.budget.remaining_ops, 1);
+    assert!(after_high.budget.total_circuit_breaker_blocks_lifetime >= 1);
+
+    // 4. Chalkboard Budget View rendering & non-overlap hit-test at 680x500 AND minimum 520x400
+    let rects_overlap = |a: LogicalRect, b: LogicalRect| -> bool {
+        a.w > 0.0
+            && a.h > 0.0
+            && b.w > 0.0
+            && b.h > 0.0
+            && a.x < b.x + b.w
+            && a.x + a.w > b.x
+            && a.y < b.y + b.h
+            && a.y + a.h > b.y
+    };
+    let demo_budget = demo_active_budget_snapshot(UiLang::Ko);
+    let md = export_budget_markdown(&demo_budget, UiLang::Ko);
+    assert!(md.contains("Hard Circuit Breaker"));
+    for lang in [UiLang::Ko, UiLang::Ja, UiLang::En] {
+        let sc = build_budget_hub_script(&demo_budget, lang);
+        assert!(!sc.contains('✕'));
+        assert!(!sc.contains('✗'));
+        assert!(!sc.contains("]\\n\\q["));
+        assert!((1..=4).contains(&sc.matches("\\q[").count()));
+    }
+
+    let _ = set_budget_view(true);
+    assert!(current_agent_snapshot().budget_view);
+    let switched_to_sec = toggle_budget_view();
+    assert!(switched_to_sec.security_view && !switched_to_sec.budget_view);
+
+    let budget_cb_snap = AgentBoardSnapshot {
+        mission: AgentMission::default(),
+        engineer_mode_auto: false,
+        recent_audit: Vec::new(),
+        always_allowed: vec!["clipboard_triage_apply".to_string()],
+        history_count: 2,
+        history_index: None,
+        viewing_history: false,
+        history_pos: 1,
+        history_total: 2,
+        security_view: false,
+        audit_total: 4,
+        redacted_audit_count: 1,
+        inbox_view: false,
+        inbox_unread_only: false,
+        inbox_unread_count: 2,
+        inbox_pending_count: 1,
+        inbox_items: Vec::new(),
+        plan_view: false,
+        preflight_plan: None,
+        budget_view: true,
+        budget: demo_budget.clone(),
+    };
+    let mut tr = TextRenderer::new();
+    let mut bmp = RgbaBitmap::new_transparent(16, 16);
+    for (w, h) in [
+        (CHALKBOARD_LOGICAL_W, CHALKBOARD_LOGICAL_H),
+        (CHALKBOARD_MIN_W, CHALKBOARD_MIN_H),
+    ] {
+        let hit =
+            render_chalkboard_into(&mut bmp, &budget_cb_snap, &mut tr, w, h, 1.0, UiLang::Ko, false);
+        assert!(!rects_overlap(hit.plan_toggle, hit.inbox_toggle));
+        assert!(!rects_overlap(hit.inbox_toggle, hit.security_toggle));
+        assert!(!rects_overlap(hit.security_toggle, hit.md_copy));
+        assert!(!rects_overlap(hit.md_copy, hit.close));
+        let sw_r = hit.budget_toggle.expect("budget_toggle switch rect");
+        let rev_r = hit.budget_revoke.expect("budget_revoke rect");
+        assert!(!rects_overlap(sw_r, rev_r));
+        assert_eq!(hit.budget_presets.len(), 3);
+        assert!(!rects_overlap(hit.budget_presets[0].1, hit.budget_presets[1].1));
+        assert!(!rects_overlap(hit.budget_presets[1].1, hit.budget_presets[2].1));
+        assert_eq!(
+            hit.hit_test((sw_r.x + 10.0) as f64, (sw_r.y + 8.0) as f64),
+            ChalkboardClickAction::ToggleBudgetView
+        );
+        assert_eq!(
+            hit.hit_test((rev_r.x + 10.0) as f64, (rev_r.y + 8.0) as f64),
+            ChalkboardClickAction::BudgetRevoke
+        );
+        assert_eq!(
+            hit.hit_test(
+                (hit.budget_presets[0].1.x + 10.0) as f64,
+                (hit.budget_presets[0].1.y + 8.0) as f64
+            ),
+            ChalkboardClickAction::BudgetGrantPreset(BudgetPreset::QuickSafe)
+        );
+    }
+
+    // 5. Live HTTP /api/sentinel/budget, /api/commands (/budget), and MCP nanikaai_sentinel_budget (33rd) + nanikaai://sentinel/budget (26th)
+    struct Agt10Backend;
+    impl ServerBackend for Agt10Backend {
+        fn get_health(&self) -> Value {
+            json!({"ok": true})
+        }
+        fn get_skins(&self) -> Value {
+            json!({})
+        }
+        fn get_providers(&self) -> Value {
+            json!({})
+        }
+        fn get_settings(&self) -> Value {
+            json!({})
+        }
+        fn on_update_settings(
+            &self,
+            _p: nanikaai::sstp_server::SettingsPatchReq,
+        ) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_speak(&self, s: &str) -> Vec<nanikaai::dialogue_parser::DialogueAction> {
+            nanikaai::dialogue_parser::parse_dialogue(s)
+        }
+        fn on_chat(&self, _m: &str) -> nanikaai::agent_engine::AgentReply {
+            nanikaai::agent_engine::AgentReply {
+                raw_reply: "\\0ok\\e".to_string(),
+                actions: nanikaai::dialogue_parser::parse_dialogue("\\0ok\\e"),
+                used_model: "ollama/gemma4:e4b".to_string(),
+                tools_used: Vec::new(),
+                offline_fallback: false,
+            }
+        }
+        fn on_event(&self, _e: &str, _d: &str) -> nanikaai::agent_engine::AgentReply {
+            self.on_chat("")
+        }
+        fn on_switch_skin(&self, _s: Option<String>, _b: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn on_switch_provider(&self, _p: String, _m: Option<String>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn get_sentinel_budget(&self) -> Value {
+            let snap = current_global_budget_snapshot();
+            nanikaai::agent_budget::budget_snapshot_json(&snap, UiLang::Ko)
+        }
+        fn on_sentinel_budget_action(&self, req: SentinelBudgetActionReq) -> Result<Value, String> {
+            execute_sentinel_budget_action(UiLang::Ko, req).map(|(v, _)| v)
+        }
+    }
+
+    let _ = revoke_budget_and_notify("reset before HTTP");
+    let mut handle = start_dual_server(Arc::new(Agt10Backend), 0, 0).expect("dual server");
+    let base = format!("http://127.0.0.1:{}", handle.http_port);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    // GET /api/sentinel/budget
+    let get_b: Value = client
+        .get(format!("{base}/api/sentinel/budget"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(get_b["ok"], true);
+    assert_eq!(get_b["active"], false);
+    assert_eq!(get_b["hard_circuit_breaker"]["enforced"], true);
+    assert_eq!(get_b["limits"]["max_minutes"].as_u64(), Some(MAX_BUDGET_MINUTES as u64));
+    assert_eq!(get_b["limits"]["max_ops"].as_u64(), Some(MAX_BUDGET_OPS as u64));
+
+    // POST /api/sentinel/budget HIGH risk MUST return 400 Bad Request
+    let bad_high = client
+        .post(format!("{base}/api/sentinel/budget"))
+        .json(&json!({ "action": "grant", "max_risk": "high", "duration_mins": 15, "max_ops": 5 }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_high.status().as_u16(), 400);
+
+    // Out-of-bounds duration/ops MUST return 400 Bad Request
+    let bad_mins = client
+        .post(format!("{base}/api/sentinel/budget"))
+        .json(&json!({ "action": "grant", "max_risk": "low", "duration_mins": 999, "max_ops": 5 }))
+        .send()
+        .unwrap();
+    assert_eq!(bad_mins.status().as_u16(), 400);
+
+    // Grant preset via POST /api/sentinel/budget
+    let preset_res: Value = client
+        .post(format!("{base}/api/sentinel/budget"))
+        .json(&json!({ "action": "preset", "preset": "work_session", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(preset_res["ok"], true);
+    assert_eq!(preset_res["active"], true);
+    assert_eq!(preset_res["remaining_ops"], 10);
+
+    // Dry-run check: Medium local -> would_auto_approve=true; High/External -> circuit_breaker_triggered=true
+    let chk_med: Value = client
+        .post(format!("{base}/api/sentinel/budget"))
+        .json(&json!({
+            "action": "check",
+            "action_key": "diary_sync",
+            "permission": "write_local",
+            "risk_level": "medium"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(chk_med["evaluation"]["would_auto_approve"], true);
+    let chk_high: Value = client
+        .post(format!("{base}/api/sentinel/budget"))
+        .json(&json!({
+            "action": "check",
+            "action_key": "mcp_ext:write",
+            "permission": "external_call",
+            "risk_level": "high"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(chk_high["evaluation"]["would_auto_approve"], false);
+    assert_eq!(chk_high["evaluation"]["circuit_breaker_triggered"], true);
+
+    // /budget revoke via POST /api/commands
+    let slash_rev: Value = client
+        .post(format!("{base}/api/commands"))
+        .json(&json!({ "command": "/budget revoke", "lang": "ko" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(slash_rev["ok"], true);
+    assert_eq!(slash_rev["result"]["active"], false);
+
+    // MCP tools/list >= 33, resources/list >= 26, tools/call nanikaai_sentinel_budget, resources/read nanikaai://sentinel/budget
+    let mcp_tools: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 801, "method": "tools/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let tools_arr = mcp_tools["result"]["tools"].as_array().unwrap();
+    assert!(tools_arr.len() >= 33);
+    assert!(tools_arr.iter().any(|t| t["name"] == "nanikaai_sentinel_budget"));
+
+    let mcp_res_list: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 802, "method": "resources/list" }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_arr = mcp_res_list["result"]["resources"].as_array().unwrap();
+    assert!(res_arr.len() >= 26);
+    assert!(res_arr.iter().any(|r| r["uri"] == "nanikaai://sentinel/budget"));
+
+    let mcp_call: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 803,
+            "method": "tools/call",
+            "params": {
+                "name": "nanikaai_sentinel_budget",
+                "arguments": { "action": "preset", "preset": "quick_safe", "lang": "ko" }
+            }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let call_txt = mcp_call["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(call_txt.contains("\"active\": true"));
+    assert!(call_txt.contains("\"remaining_ops\": 5"));
+
+    let mcp_read: Value = client
+        .post(format!("{base}/mcp"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 804,
+            "method": "resources/read",
+            "params": { "uri": "nanikaai://sentinel/budget" }
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let res_txt = mcp_read["result"]["contents"][0]["text"].as_str().unwrap_or("");
+    assert!(res_txt.contains("\"hard_circuit_breaker\""));
+    assert!(res_txt.contains("\"active\": true"));
+
+    let _ = grant_budget_preset_and_notify(BudgetPreset::QuickSafe, UiLang::Ko);
+    let _ = revoke_budget_and_notify("cleanup");
+    assert!(!current_global_budget_snapshot().active);
     handle.stop();
     let _ = fs::remove_dir_all(&tmp_dir);
 }
